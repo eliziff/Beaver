@@ -78,16 +78,7 @@ fn dispatch(op: &str, call: &Call, bytes: &[u8], progress: Progress) -> CoreResu
         "nativeBuildFeatures" => done(value(engine::native_build_features())),
         "structureCompositionBlocks" => done(legal_structure::structure_composition_blocks(call.get("request")?).and_then(value)),
         "applyStructureComposition" => done(legal_structure::apply_structure_composition(call.get("request")?).and_then(value)),
-        "projectStructureComposition" => done(legal_structure::project_structure_composition(call.get("request")?).and_then(value)),
         "resolveCompositionAnnotations" => done(legal_structure::resolve_composition_annotations(call.get("request")?).and_then(value)),
-        "captureCompositionNativeFacts" => done(legal_structure::capture_composition_native_facts(call.get("request")?).and_then(value)),
-        "hydrateCompositionNativeFacts" => done(legal_structure::hydrate_composition_native_facts(call.get("request")?).and_then(value)),
-        "remapCompositionNativeFacts" => done(legal_structure::remap_composition_native_facts(call.get("request")?).and_then(value)),
-        "applySourceOperations" => done(legal_structure::apply_source_operations(call.get("request")?).and_then(value)),
-        "moveSourceUnits" => done(legal_structure::move_source_units(call.get("request")?).and_then(value)),
-        "correctSourceText" => done(legal_structure::correct_source_text(call.get("request")?).and_then(value)),
-        "applyStructureAnnotations" => done(legal_structure::apply_structure_annotations(call.get("request")?).and_then(value)),
-        "assembleStructureAnnotations" => done(legal_structure::assemble_structure_annotations(call.get("structure")?).and_then(value)),
         "releaseDocument" => {
             let handle = doc()?;
             documents().1.remove(&handle);
