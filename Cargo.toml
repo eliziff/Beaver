@@ -8,6 +8,7 @@
 resolver = "2"
 members = [
     "native/legal-structure-node",
+    "native/page-truth",
 ]
 # The workspaces these depend on stay their own (cargo would otherwise take any path dependency in
 # this folder as a member); Rust packages of other products and the benchmark owners' copies build
@@ -30,6 +31,7 @@ legal-text = { path = "common-law-cite/crates/legal-text" }
 legal-structure = { path = "legal-structure" }
 legal-layout = { path = "legal-structure/layout" }
 legal-structure-model = { path = "legal-structure/model" }
+legal-locator = { path = "legal-structure/locator" }
 legal-structure-features = { path = "legal-structure/features" }
 
 [profile.dev]
