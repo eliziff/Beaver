@@ -35,7 +35,7 @@ opt-level = 3
 [profile.dev.package.hayro]
 opt-level = 3
 
-# Built for speed: what ships (the addon, the page's engine) is optimized across crates, as one unit.
+# Optimize the release across crates.
 [profile.release]
 debug = 0
 strip = true
