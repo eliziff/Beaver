@@ -46,7 +46,5 @@ python experiments/footnote-gold/import_olj.py --pdfs <directory of DATASET_ARTI
 - `positions`: references whose one of two preceding words matches the gold line;
 - `pairs`: reference page and value with the label page and value.
 
-Matched notes also report whether the body start agrees with the gold label line.
-Summaries go to `benchmarks/local-data/olj-footnote-gold/score/`; `--against` prints
-precision/recall deltas over the documents both runs scored and how many read the
-same recognized lines.
+Matched notes also report whether the body start agrees with the gold label line. `--against` prints precision,
+recall and F1 deltas over the articles both summaries scored; `--show` lists each article's false and missed notes.
