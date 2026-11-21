@@ -23,8 +23,10 @@ members = [
     "native/legal-structure-node",
     "native/alr-verifier",
     "native/structure-tools",
-    # (The A2AJ gold steps, fetching and aligning: the private benchmarks repo's. A glob, so a checkout without it builds.)
+    # (The private benchmarks repo's: the A2AJ gold steps, fetching and aligning, and the Alberta title summary's grader.
+    # Globs, so a checkout without it builds.)
     "benchmarks/local-data/a2aj-gold*",
+    "benchmarks/local-data/alberta-title-summary*",
     "native/page-truth",
     "native/document-formats",
     "native/engine-bytes",

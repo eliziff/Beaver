@@ -15,23 +15,23 @@ use std::path::Path;
 
 const BLOCK: usize = 64;
 const HEADING: i64 = 3;
-const LINE_HEADS: [&str; 5] = ["role", "marked", "start", "successor", "predecessor"];
+const LINE_HEADS: [&str; 7] = ["role", "marked", "start", "successor", "predecessor", "table_col", "speaker"];
 const STAGES: [&str; 5] = ["detect", "templates", "order", "headings", "bodies"];
 const TREE_INPUTS: [&str; 11] = ["templates", "anchors", "family", "value", "prefix", "section", "x0", "size", "looks", "pages", "roles"];
 /// A pack file's layout: a change to what a pack holds bumps it, so the kept packs are written again.
-const LAYOUT: u32 = 1;
+const LAYOUT: u32 = 2;
 
 /// The stages each head reads: a head is fitted where any of its stages is.
 fn head_stages(head: &str) -> &'static [&'static str] {
     match head {
-        "role" | "marked" | "start" | "successor" | "predecessor" => &["detect", "templates"],
-        "goes_on" | "note_of" | "order" => &["detect", "templates", "order"],
+        "role" | "marked" | "start" | "successor" | "predecessor" | "table_col" | "speaker" => &["detect", "templates"],
+        "goes_on" | "note_of" | "order" | "doc_kind" => &["detect", "templates", "order"],
         "heading" => &["detect", "templates", "order", "headings"],
         _ => &["detect", "templates", "order", "bodies"],
     }
 }
 
-const HEADS: [&str; 10] = ["role", "marked", "start", "successor", "predecessor", "goes_on", "note_of", "order", "heading", "body"];
+const HEADS: [&str; 13] = ["role", "marked", "start", "successor", "predecessor", "table_col", "speaker", "goes_on", "note_of", "order", "doc_kind", "heading", "body"];
 
 /// What the fit is packed for: its packs' sizes, the giants' windows, the screening share, the stages fitted, the epochs
 /// and their silver share and giants' rhythm.
@@ -128,10 +128,12 @@ struct Arrays {
     templates: Vec<i64>,
     rows: Vec<f32>,
     free: Vec<bool>,
-    lines: [Vec<i64>; 5],
+    lines: [Vec<i64>; 7],
     region_lines: Vec<i64>,
     line_region: Vec<i64>,
     region_role: Vec<i64>,
+    region_start: Vec<i64>,
+    region_doc_kind: Vec<i64>,
     region_pages: Vec<i64>,
     region_boxes: Vec<f32>,
     goes_on: Vec<i64>,
@@ -172,9 +174,13 @@ fn read_arrays(dump: &Path, doc: &Doc, width: usize, t0_width: usize) -> Result<
         })
     };
     let n_all = get(&inputs, "pages", &doc.sha)?.shape[0];
+    let m_all = get(&targets, "region_role", &doc.sha)?.shape[0];
+    let opt_t = |name: &str, len: usize| -> Vec<i64> {
+        targets.get(name).map_or_else(|| vec![-100i64; len], Tensor::i64s)
+    };
     let mut a = Arrays {
         n: n_all,
-        m: get(&targets, "region_role", &doc.sha)?.shape[0],
+        m: m_all,
         own: get(&inputs, "own", &doc.sha)?.bytes.iter().map(|&b| b as i8).collect(),
         shape: get(&inputs, "shape", &doc.sha)?.bytes.iter().map(|&b| b as i8).collect(),
         tokens: get(&inputs, "tokens", &doc.sha)?.i64s(),
@@ -186,10 +192,12 @@ fn read_arrays(dump: &Path, doc: &Doc, width: usize, t0_width: usize) -> Result<
         templates: i("templates")?,
         rows: get(&inputs, "template_rows", &doc.sha)?.f32s(),
         free: tb("free")?,
-        lines: [t("role")?, t("marked")?, t("start")?, t("successor")?, t("predecessor")?],
+        lines: [t("role")?, t("marked")?, t("start")?, t("successor")?, t("predecessor")?, opt_t("table_col", n_all), opt_t("speaker", n_all)],
         region_lines: t("region_lines")?,
         line_region: t("line_region")?,
         region_role: t("region_role")?,
+        region_start: opt_t("region_start", m_all),
+        region_doc_kind: opt_t("region_doc_kind", m_all),
         region_pages: t("region_pages")?,
         region_boxes: tf("region_boxes")?,
         goes_on: t("goes_on")?,
@@ -225,11 +233,11 @@ fn read_arrays(dump: &Path, doc: &Doc, width: usize, t0_width: usize) -> Result<
         }
         a.free = a.free[lo..hi].to_vec();
         for (h, v) in a.lines.iter_mut().enumerate() {
-            *v = v[lo..hi].iter().map(|&g| if h >= 3 && g >= 0 { g - lo as i64 } else { g }).collect();
+            *v = v[lo..hi].iter().map(|&g| if matches!(h, 3 | 4) && g >= 0 { g - lo as i64 } else { g }).collect();
         }
         a.n = hi - lo;
         a.m = 0;
-        for v in [&mut a.region_lines, &mut a.line_region, &mut a.region_role, &mut a.region_pages, &mut a.goes_on, &mut a.note_of,
+        for v in [&mut a.region_lines, &mut a.line_region, &mut a.region_role, &mut a.region_start, &mut a.region_doc_kind, &mut a.region_pages, &mut a.goes_on, &mut a.note_of,
             &mut a.region_order, &mut a.pair_i, &mut a.pair_j] {
             v.clear();
         }
@@ -262,10 +270,12 @@ fn padding(lines: usize, regions: usize, rows: usize, width: usize, t0_width: us
         templates: vec![0; lines],
         rows: vec![0.0; rows.max(1) * ROW],
         free: vec![false; lines],
-        lines: [none(lines), none(lines), none(lines), none(lines), none(lines)],
+        lines: [none(lines), none(lines), none(lines), none(lines), none(lines), none(lines), none(lines)],
         region_lines: (0..regions as i64).collect(),
         line_region: (0..regions as i64).collect(),
         region_role: vec![0; regions],
+        region_start: none(regions),
+        region_doc_kind: none(regions),
         region_pages: (0..regions as i64).collect(),
         region_boxes: [0.0, 0.0, 1.0, 1.0].repeat(regions),
         goes_on: none(regions),
@@ -433,7 +443,7 @@ fn pack(docs: &[Arrays], real: usize, options: &Options, width: usize, t0_width:
     let line_doc: Vec<usize> = (0..k).flat_map(|d| std::iter::repeat(d).take(n[d])).collect();
     let (mut line_gold, mut line_weight): (Vec<Vec<i64>>, Vec<Vec<f32>>) = (Vec::new(), Vec::new());
     for (h, name) in LINE_HEADS.iter().enumerate() {
-        let gold = if h >= 3 { cat(&|d| offset(&docs[d].lines[h], line0[d])) } else { cat(&|d| docs[d].lines[h].clone()) };
+        let gold = if matches!(h, 3 | 4) { cat(&|d| offset(&docs[d].lines[h], line0[d])) } else { cat(&|d| docs[d].lines[h].clone()) };
         out.push(t_i64(name, vec![total], &gold));
         let known: Vec<bool> = gold.iter().map(|&g| g >= 0).collect();
         let weight = share(&known, &line_doc, k);
@@ -524,6 +534,12 @@ fn pack(docs: &[Arrays], real: usize, options: &Options, width: usize, t0_width:
     let region_valid: Vec<bool> = (0..k).flat_map(|d| { let real = m[d]; (0..blocks[d]).map(move |x| x < real) }).collect();
     out.push(t_bool("region_valid", vec![regions_total], &region_valid));
     out.push(t_i64("region_role", vec![regions_total], &to_blocks(&|d| docs[d].region_role.clone(), 0)));
+    for (name, field) in [("region_start", 0usize), ("region_doc_kind", 1)] {
+        let gold = to_blocks(&|d| if field == 0 { docs[d].region_start.clone() } else { docs[d].region_doc_kind.clone() }, -100);
+        out.push(t_i64(name, vec![regions_total], &gold));
+        let known: Vec<bool> = gold.iter().map(|&g| g >= 0).collect();
+        out.push(t_f32(&format!("w.{name}"), vec![regions_total], &share(&known, &region_doc, k)));
+    }
     let mut region_lines = cat(&|d| offset(&docs[d].region_lines, line0[d]));
     let mut line_region = cat(&|d| offset(&docs[d].line_region, region0[d]));
     let mut pair_i = cat(&|d| offset(&docs[d].pair_i, region0[d]));

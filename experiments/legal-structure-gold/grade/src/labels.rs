@@ -25,7 +25,7 @@ const STREAMS: usize = 6;
 const UNMARKED_BODY: i64 = 101;
 /// The labelling rule's version: a dump's kept labels are read back only where it is the one they were made by. A change
 /// to what `rows` gives a line bumps it.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 
 /// What the gold prints that a row's numbers cannot hold, placed on the parse's lines: each unit's printed markers in
 /// the order they print, and each note's paired reference marks. Each one: the row of the unit's (the note's) first

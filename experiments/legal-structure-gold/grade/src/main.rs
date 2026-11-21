@@ -568,8 +568,33 @@ fn fill_dump(dump: &Path, sha256: &str, ids: &[String], rows: &[[i64; 10]], plac
             Some((at(0)?, at(1)?, at(2)?))
         }).collect()
     }).collect();
+    let cells: Vec<[i64; 4]> = placed
+        .cells
+        .iter()
+        .filter_map(|&[row, col, s, e]| {
+            usize::try_from(row).ok().map(line_of).filter(|&k| k >= 0).map(|k| [k, col, s, e])
+        })
+        .collect();
+    let speakers: Vec<[i64; 4]> = placed
+        .speakers
+        .iter()
+        .filter_map(|&[row, s, e, z]| {
+            usize::try_from(row).ok().map(line_of).filter(|&k| k >= 0).map(|k| [k, s, e, z])
+        })
+        .collect();
+    let docs: Vec<(i64, String)> = placed
+        .documents
+        .iter()
+        .filter_map(|(row, kind)| {
+            if *row < 0 {
+                Some((-1, kind.clone()))
+            } else {
+                usize::try_from(*row).ok().map(line_of).filter(|&k| k >= 0).map(|k| (k, kind.clone()))
+            }
+        })
+        .collect();
     let inputs: Vec<legalpdf::tensors::Tensor> = entry.part("inputs").into_values().collect();
-    let (targets, summary) = doc_targets::targets(&gold, &pages, &note_refs, &ranks, &references, &note_numbers, &inputs);
+    let (targets, summary) = doc_targets::targets(&gold, &pages, &note_refs, &ranks, &references, &note_numbers, &cells, &speakers, &docs, &inputs);
     entry.set_part("targets", targets);
     meta["summary"] = summary;
     // What the targets were made from (the gold file's size and time) and the labels themselves, for the next pass.

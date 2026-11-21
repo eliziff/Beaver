@@ -84,6 +84,9 @@ pub fn targets(
     ranks: &[i64],
     references: &[Vec<(u32, u32, u32)>],
     note_numbers: &[i64],
+    cells: &[[i64; 4]],
+    speakers: &[[i64; 4]],
+    documents: &[(i64, String)],
     inputs: &[Tensor],
 ) -> (Vec<Tensor>, serde_json::Value) {
     let n = gold.len();
@@ -119,6 +122,30 @@ pub fn targets(
             }
         })
         .collect();
+    let mut cell_cols: Vec<Vec<i64>> = vec![Vec::new(); n];
+    for &[line, col, _, _] in cells {
+        if (0..n as i64).contains(&line) {
+            cell_cols[line as usize].push(col);
+        }
+    }
+    let table_col: Vec<i64> = (0..n)
+        .map(|k| {
+            if regions[k] >= 0
+                && cell_cols[k].len() == 1
+                && (0..TABLE_COLS as i64).contains(&cell_cols[k][0])
+            {
+                cell_cols[k][0]
+            } else {
+                -100
+            }
+        })
+        .collect();
+    let mut has_speaker = vec![false; n];
+    for &[line, _, _, _] in speakers {
+        if (0..n as i64).contains(&line) {
+            has_speaker[line as usize] = true;
+        }
+    }
     // Each labelled line's unit (the index of the unit's first line): a line opens a unit, goes on with the unit open in
     // its stream, or resumes the unit its pointer names.
     let mut units = vec![-1i64; n];
@@ -247,6 +274,47 @@ pub fn targets(
     // A gold that gives its body no depths (A2AJ's alignments) says only that its numbered paragraphs are the court's
     // numbering at the body's top, each one's left sibling among the nodes from the paragraph before it.
     let partial = !opening.is_empty() && !opening.iter().any(|&i| depths[ordered[i]] > 0);
+    let hand_gold = !partial && !free.iter().any(|&f| f);
+    let speaker: Vec<i64> = (0..n)
+        .map(|k| {
+            if hand_gold && regions[k] >= 0 {
+                i64::from(has_speaker[k])
+            } else {
+                -100
+            }
+        })
+        .collect();
+    let kind_id = |name: &str| -> i64 {
+        DOC_KINDS
+            .iter()
+            .position(|&k| k == name)
+            .filter(|&i| i > 0)
+            .map_or(-100, |i| i as i64)
+    };
+    let mut doc_at: HashMap<usize, i64> = HashMap::new();
+    let mut root_kind = -100i64;
+    for (line, name) in documents {
+        if *line < 0 {
+            root_kind = kind_id(name);
+        } else {
+            doc_at.insert(*line as usize, kind_id(name));
+        }
+    }
+    let mut active_doc_kind = vec![-100i64; n];
+    let mut cur_kind = root_kind;
+    for k in 0..n {
+        if let Some(&k_kind) = doc_at.get(&k) {
+            cur_kind = k_kind;
+        } else if start[k] == 1 {
+            cur_kind = -100;
+        }
+        active_doc_kind[k] = cur_kind;
+    }
+    let region_start: Vec<i64> = ordered.iter().map(|&r| start[r]).collect();
+    let region_doc_kind: Vec<i64> = ordered
+        .iter()
+        .map(|&r| if regions[r] >= 0 { active_doc_kind[r] } else { -100 })
+        .collect();
     let (bodies, body_parent, body_sibling, body_sibling_from, body_gap) = if partial {
         let h = opening.len();
         let (mut parent, mut sibling, mut from, mut gap) = (
@@ -487,12 +555,15 @@ pub fn targets(
         ("role", any(&role)),
         ("marked", any(&marked)),
         ("start", any(&start)),
+        ("table_col", any(&table_col)),
+        ("speaker", any(&speaker)),
         ("goes_on", any(&goes_on)),
         ("note_of", any(&note_of)),
+        ("order", any(&region_order)),
+        ("doc_kind", any(&region_doc_kind)),
         ("successor", any(&successor)),
         ("predecessor", any(&predecessor)),
         ("regions", m > 0),
-        ("order", any(&region_order)),
         ("heading", headings.len() >= 2),
         ("body", bodies.len() >= 2),
     ]
@@ -514,6 +585,8 @@ pub fn targets(
         Tensor::flags("free", &free),
         is("marked", &marked),
         is("start", &start),
+        is("table_col", &table_col),
+        is("speaker", &speaker),
         is("successor", &successor),
         is("predecessor", &predecessor),
         us("regions", &ordered),
@@ -521,6 +594,8 @@ pub fn targets(
         is("goes_on", &goes_on),
         is("note_of", &note_of),
         is("region_role", &region_role),
+        is("region_start", &region_start),
+        is("region_doc_kind", &region_doc_kind),
         us("headings", &headings),
         is("heading_parent", &heading_parent),
         is("heading_sibling", &heading_sibling),

@@ -27,7 +27,7 @@ $root = (Resolve-Path "$PSScriptRoot\..\..\..").Path
 
 function Remote([string]$Script) {
   $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($Script))
-  ssh -o BatchMode=yes $Desktop "powershell -NoProfile -NonInteractive -EncodedCommand $encoded" 2>$null
+  ssh -o BatchMode=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=40 $Desktop "powershell -NoProfile -NonInteractive -InputFormat None -OutputFormat Text -EncodedCommand $encoded" 2>$null
 }
 
 # What each repo contributes: its files git tracks or would track, within the paths the build reads: this repo's
@@ -43,8 +43,9 @@ $parts = @(
   # The browser engine's build (it reads scripts/cargo.mjs above), so the desktop builds the page's engine too.
   @{ Repo = 'AuthoritiesHelper'; Paths = @('modern/html/build-engine.mjs') }
 )
-if (Test-Path "$root\benchmarks\local-data\a2aj-gold") {
-  $parts += @{ Repo = 'benchmarks/local-data'; Paths = @('a2aj-gold') }
+if (Test-Path "$root\benchmarks\local-data") {
+  $localData = @('a2aj-gold', 'alberta-title-summary') | Where-Object { Test-Path "$root\benchmarks\local-data\$_" }
+  if ($localData.Count) { $parts += @{ Repo = 'benchmarks/local-data'; Paths = $localData } }
 }
 $list = "$env:TEMP\desktop-build-files.txt"
 $files = foreach ($part in $parts) {
