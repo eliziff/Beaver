@@ -1,0 +1,26 @@
+[package]
+name = "legal-assembly"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "The PDFs Beaver writes on the parser's page writer: books of authorities, court records, a source set from its text"
+
+[features]
+binding-types = ["dep:ts-rs", "engine-bytes/binding-types"]
+
+[dependencies]
+engine-bytes = { path = "../engine-bytes" }
+legal-structure.workspace = true
+legal-structure-features.workspace = true
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order", "float_roundtrip"] }
+unicode-normalization = "0.1"
+# A source set from its Markdown (statute.rs) reads it as GitHub does, tables included.
+pulldown-cmark = { version = "0.13", default-features = false }
+ts-rs = { version = "12", optional = true, features = ["serde-json-impl"] }
+
+# The parser's page writer, with the features the engine takes it with on each target (one build of it).
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+legalpdf = { package = "legal-pdf-parser", path = "../../legal-pdf-parser", features = ["full", "binding-types"] }
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+legalpdf = { package = "legal-pdf-parser", path = "../../legal-pdf-parser", features = ["pdf", "binding-types"] }

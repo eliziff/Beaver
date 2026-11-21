@@ -30,7 +30,7 @@ export const researchConceptKey = (name: string) => name.normalize("NFKC").toLow
   .replace(/\s+/gu, " ");
 
 type ModelNode = { id?: string; name: string; definition?: string; color?: string | null; members?: string[]; children?: ModelNode[] };
-const modelNode: z.ZodType<ModelNode> = z.lazy(() => z.object({ id: z.string().uuid().optional(), name: textField(200),
+const modelNode: z.ZodType<ModelNode> = z.lazy(() => z.object({ id: z.guid().optional(), name: textField(200),
   definition: z.string().trim().max(20_000).optional(), color: z.string().regex(/^#[a-f0-9]{6}$/iu).nullable().optional(),
   members: z.array(textField(200)).max(25_000).optional(), children: z.array(modelNode).max(100).optional(),
 }).strict());

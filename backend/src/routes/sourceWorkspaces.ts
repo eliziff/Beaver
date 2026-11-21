@@ -34,7 +34,7 @@ const query = z.object({ version_id: id, working_revision: revision,
 }).strict().refine((input) => Boolean(input.text) !== Boolean(input.rules?.length),
   "Supply either text or capture rules");
 
-const tableInput = z.object({ selection: researchSelectionSchema.optional(), tableId: id.optional(),
+const tableFields = z.object({ selection: researchSelectionSchema.optional(), tableId: id.optional(),
   columnIndex: z.number().int().min(0).max(10_000).optional(),
   chatId: id.optional(), messageIds: z.array(id).min(1).max(100).optional(),
   rows: z.enum(["sources", "passages"]).optional(), labelId: id.optional(),
@@ -43,10 +43,11 @@ const tableInput = z.object({ selection: researchSelectionSchema.optional(), tab
   request: textField(4_000).optional(), model: textField(200).optional(),
   reasoningEffort: textField(20).optional(),
   repropose: z.boolean().optional(),
-}).strict().refine((input) => !input.messageIds || !!input.chatId, "Select a chat for the chosen messages");
-const labelInput = tableInput.innerType().omit({ design: true })
+}).strict();
+const tableInput = tableFields.refine((input) => !input.messageIds || !!input.chatId, "Select a chat for the chosen messages");
+const labelInput = tableFields.omit({ design: true })
   .extend({ design: researchLabelDesignSchema.optional(), currentDesign: researchLabelDesignSchema.optional(),
-    proposalId: z.string().uuid().optional(), conversationId: id.optional() }).strict()
+    proposalId: z.guid().optional(), conversationId: id.optional() }).strict()
   .refine((input) => !input.messageIds || !!input.chatId, "Select a chat for the chosen messages")
   .refine((input) => !(input.request && input.design), "Describe a label set or apply a proposed one");
 

@@ -124,7 +124,7 @@ export const publicEvent = z.discriminatedUnion("type", [
   z.object({ type: z.literal("turn_queued"), jobId: id }).strict(),
   z.object({ type: z.literal("chat_id"), chatId: id, transcriptVersion: integer.optional() }).strict(),
   z.object({ type: z.literal("transcript_version"), transcriptVersion: integer }).strict(),
-  z.object({ type: z.literal("client_tool_call"), callId: id, name: id, input: z.record(z.unknown()) }).strict(),
+  z.object({ type: z.literal("client_tool_call"), callId: id, name: id, input: z.record(z.string(), z.unknown()) }).strict(),
   z.object({ type: z.literal("reasoning_delta"), text: z.string().max(65_536) }).strict(),
   z.object({ type: z.literal("reasoning_block_end") }).strict(),
   z.object({ type: z.literal("content_final"), text: longText, citations }).strict(),

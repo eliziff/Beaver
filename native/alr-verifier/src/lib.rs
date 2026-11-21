@@ -8,7 +8,7 @@ mod sheet;
 mod workbook;
 
 use indexmap::IndexMap;
-use legal_structure::citations::source::SourcePart;
+use legal_citations::source::SourcePart;
 use legal_structure::{DocumentQuery, DocumentStructure};
 use legal_structure_features::{BriefAuthority, BriefOccurrence, BriefUnit, QuoteContext};
 use serde::{Deserialize, Serialize};
@@ -47,7 +47,7 @@ pub struct Request {
     #[serde(default)]
     pub canlii_index: bool,
     /// Where the host's journal files are, for an article's page at its cited printed page.
-    pub journals: Option<legal_structure_features::journal_store::JournalStores>,
+    pub journals: Option<legal_structure_stores::journal_store::JournalStores>,
     /// What makes a diagnostics file's signature its own (the time it is written).
     #[serde(default)]
     pub stamp: String,

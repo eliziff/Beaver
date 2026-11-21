@@ -397,11 +397,14 @@ fn features<'a>(
             }
         }
     }
+    // A unit is the text it holds: a piece of blank space (the gap between two columns' words a line was read in, a
+    // line number's gap) is no part of it, as it is none of the coverage's or the order's above.
+    let texted = |&(origin, a, b): &Piece| witness(origin).get(a..b).is_some_and(|text| text.iter().any(|c| !c.is_whitespace()));
     for first in &keys {
         let g = groups[first];
         let kind = alias(&g.kind).to_owned();
         for s in &g.spans {
-            result.roles.extend(span_pieces(s).into_iter().map(|p| (p, kind.clone())));
+            result.roles.extend(span_pieces(s).into_iter().filter(texted).map(|p| (p, kind.clone())));
         }
         // A line number once: a line holding only its number is its own unit, and its block's line numbers name the
         // same span again.
@@ -430,7 +433,11 @@ fn features<'a>(
                 }
                 parts.extend(groups[&cursor].spans.iter().copied());
             }
-            let mut found: Vec<Piece> = parts.iter().flat_map(span_pieces).collect();
+            let mut found: Vec<Piece> = parts.iter().flat_map(span_pieces).filter(texted).collect();
+            // (A unit of no text, a gold line typed over nothing, is no unit.)
+            if found.is_empty() {
+                continue;
+            }
             result.joins.extend(found.windows(2).map(|w| (w[0], w[1])));
             // A unit is the text it holds: the order its pieces are read in is the joins' and the reading order's to
             // score, so a hanging marker read after its text costs there, not here.
@@ -504,7 +511,7 @@ fn features<'a>(
     for &n in &side.reading_order {
         let Some(owner) = by_line.get(&n) else { continue };
         let start = owner.map_or(Document::Root, |d| document(side.documents[d].line));
-        result.document_ownership.extend(pieces(n).into_iter().map(|p| (p, start.clone())));
+        result.document_ownership.extend(pieces(n).into_iter().filter(texted).map(|p| (p, start.clone())));
     }
     for (kind, layer) in &side.links {
         for (&from, &to) in layer {

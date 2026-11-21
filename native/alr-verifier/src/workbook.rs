@@ -132,7 +132,7 @@ pub fn write(workbook: &Workbook) -> Result<Vec<u8>, String> {
     let default = Format::new();
     let mut book = rust_xlsxwriter::Workbook::new();
     let mut relinked = Vec::new();
-    book.set_properties(&DocProperties::new().set_title(workbook.title).set_author("Beaver"));
+    book.set_properties(&DocProperties::new().set_title(workbook.title).set_author("ALR Quote Verifier"));
     for sheet in &workbook.sheets {
         let worksheet = book.add_worksheet();
         worksheet.set_name(sheet.name).map_err(failed)?;

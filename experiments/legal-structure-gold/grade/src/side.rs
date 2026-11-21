@@ -122,15 +122,19 @@ fn held_before(held: &[bool]) -> Vec<usize> {
     before
 }
 
-/// The scorer's kinds for the gold's typed regions; the rest are running text (block quotes, notes and tables inside
-/// their annotations, list items with a list_item locator).
+/// The scorer's kinds for the gold's typed regions; the rest are running text (block quotes, in the body or in a note,
+/// notes and tables inside their annotations, list items with a list_item locator).
 fn kind_of(region: &str) -> &str {
     match region {
         "title" | "heading" | "caption" | "headnote" | "marginal_note" | "furniture" | "page_label" | "line_label" | "contents" => region,
-        // A block quotation inside a note is scored as note until the parser tells them apart.
-        "note_quote" => "note",
         _ => "text",
     }
+}
+
+/// The regions whose units a printed marker is scored on: the body's units, a quotation's and a heading (what
+/// `Side::of_gold` gives a marker; a parse's marker elsewhere is not scored either).
+fn marked_region(region: &str) -> bool {
+    matches!(region, "text" | "provision" | "list_item" | "quote" | "heading")
 }
 
 /// The part a continuation names at `at`: the one opening there, else the one holding it, else the first with text on
@@ -146,6 +150,21 @@ fn named(parts: &[&[Span]], (line, offset): At) -> Option<usize> {
 
 fn own(region: &str) -> bool {
     matches!(region, "furniture" | "page_label" | "line_label")
+}
+
+/// The units a gold's documents open on, each with the document's type: a unit marked as starting one, or where that
+/// unit holds no text (`texted`), the next that does (a start on nothing passes on, with its type).
+pub fn document_starts(units: &[crate::gold::Unit], texted: impl Fn(usize) -> bool) -> Vec<(usize, Option<String>)> {
+    let (mut opened, mut pending): (Vec<(usize, Option<String>)>, Option<Option<String>>) = (Vec::new(), None);
+    for (u, unit) in units.iter().enumerate() {
+        if unit.starts_document {
+            pending = Some(unit.document_type.clone());
+        }
+        if texted(u) {
+            opened.extend(pending.take().map(|kind| (u, kind)));
+        }
+    }
+    opened
 }
 
 impl Side {
@@ -184,7 +203,9 @@ impl Side {
         let span = |s: &SourceSpan| -> Result<Span, String> {
             Ok(Span { line: *index.get(&s.line_id).ok_or_else(|| format!("Absent source line {}", s.line_id))?, start: s.start, end: s.end })
         };
-        let spans = |found: &[SourceSpan]| found.iter().map(span).collect::<Result<Vec<Span>, String>>();
+        // (A span of no characters holds nothing: a unit, a cell or a marker typed over none has none, and a unit
+        // without text stands nowhere and separates nothing.)
+        let spans = |found: &[SourceSpan]| found.iter().filter(|s| s.start < s.end).map(span).collect::<Result<Vec<Span>, String>>();
         let cut: Vec<(Vec<Span>, Vec<Span>)> = gold.line_labels().iter().map(|(labels, kept)| Ok((spans(labels)?, spans(kept)?))).collect::<Result<_, String>>()?;
         // Reading order: the typed order; a line never typed keeps its place after the typed line before it in the
         // extraction.
@@ -318,14 +339,14 @@ impl Side {
         // Each is of the type the document pass gave its first unit (the source's own takes the type given before any
         // start).
         let mut documents = Vec::new();
-        let opened: Vec<usize> = (0..units.len()).filter(|&u| !parts[u].is_empty() && units[u].starts_document).collect();
+        let opened = document_starts(units, |u| !parts[u].is_empty());
         if let Some(start) = parts.iter().filter_map(|found| found.first().map(|part| part[0])).min_by_key(|s| at(s)) {
-            let first_type = units.iter().take(opened.first().copied().unwrap_or(units.len()).max(1)).find_map(|u| u.document_type.clone());
+            let first_type = units.iter().take(opened.first().map_or(units.len(), |&(u, _)| u).max(1)).find_map(|u| u.document_type.clone());
             documents.push(Document { line: start.line, opening: start.at(), root: true, kind: first_type });
-            for &u in &opened {
+            for (u, kind) in opened {
                 let opening = parts[u][0][0];
                 if opening != start {
-                    documents.push(Document { line: opening.line, opening: opening.at(), root: false, kind: units[u].document_type.clone() });
+                    documents.push(Document { line: opening.line, opening: opening.at(), root: false, kind });
                 }
             }
         }
@@ -517,7 +538,15 @@ impl Side {
         }
         // A display quotation is a passage, not a reproduced document: long quotation nodes (a book of authorities'
         // reprinted decisions) type nothing.
-        let quote_ranges: Vec<ScalarRange> = structure.nodes.iter().filter(|node| node.kind == NodeKind::Quote && node.line_ids.len() <= 60).flat_map(membership).collect();
+        // One the parser states is set in a note (`note_quotation`) is a note's quotation. (Each kind's ranges together.)
+        let quotations = |of_note: bool| {
+            let mut ranges: Vec<ScalarRange> = structure.nodes.iter()
+                .filter(|node| node.kind == NodeKind::Quote && (node.grammar.as_deref() == Some("note_quotation")) == of_note && (of_note || node.line_ids.len() <= 60))
+                .flat_map(membership).collect();
+            ScalarRange::normalize_union(&mut ranges);
+            ranges
+        };
+        let (quote_ranges, note_quote_ranges) = (quotations(false), quotations(true));
         let rank = |index: usize| (candidates[index].2, candidates[index].3, index);
         let mut owner_endpoints = HashMap::<usize, Vec<usize>>::new();
         for &offset in &endpoints {
@@ -578,8 +607,13 @@ impl Side {
             let share = spoken as f64 / written.len().max(1) as f64;
             (numbered && share >= 0.02) || (spoken >= 20 && share >= 0.08)
         };
+        let speakers_stated = structure.nodes.iter().any(|node| node.markup_attributes.contains_key("speakers"));
         let mut read: Vec<(Block, Option<&StructureNode>)> = Vec::new();
         for (owner, found) in parts {
+            // Text no node holds is in no block, as a gold's text no unit types is in none: the parse says nothing of it.
+            if owner.is_none() {
+                continue;
+            }
             let node = owner.map(|index| candidates[index].0);
             let role = node.and_then(|node| node.role).unwrap_or(match node.map(|node| node.kind) {
                 Some(NodeKind::Heading) => PrimaryRole::Heading,
@@ -608,8 +642,16 @@ impl Side {
                 // A level or depth the parser states (its outline's own, gaps and all) beside the tree's.
                 let stated = |key: &str| node.markup_attributes.get(key).and_then(|v| v.parse::<usize>().ok());
                 (block.heading_level, block.depth) = (stated("heading_level"), stated("depth"));
-                if let Some(marker) = node.marker_range.filter(|_| !matches!(node.kind, NodeKind::Footnote | NodeKind::Endnote)) {
-                    block.marker = line_spans(&[marker])?.into_iter().filter_map(|mut mark| {
+                // Every marker the node states it prints (`markers`, each one's range), else its marker range.
+                let markers: Vec<ScalarRange> = match node.markup_attributes.get("markers") {
+                    Some(stated) => stated.split(' ').filter_map(|one| {
+                        let (start, end) = one.split_once('-')?;
+                        Some(ScalarRange { start: start.parse().ok()?, end: end.parse().ok()? })
+                    }).collect(),
+                    None => node.marker_range.into_iter().collect(),
+                };
+                if !markers.is_empty() && !matches!(node.kind, NodeKind::Footnote | NodeKind::Endnote) {
+                    block.marker = line_spans(&markers)?.into_iter().filter_map(|mut mark| {
                         let span = found.iter().find(|span| span.line == mark.line)?;
                         mark.start = mark.start.max(span.start);
                         mark.end = mark.end.min(span.end);
@@ -617,8 +659,16 @@ impl Side {
                     }).collect();
                 }
             }
-            // A transcript's turn opens with its speaker's label ("Q.", "MR. SMITH:").
-            if transcript && role == PrimaryRole::Text {
+            // A transcript's turn opens with its speaker's label ("Q.", "MR. SMITH:"): the labels a parse states on its nodes
+            // (`speakers`, each one's range), where it states any; else read off a transcript's text here.
+            if speakers_stated {
+                let stated: Vec<ScalarRange> = node.and_then(|node| node.markup_attributes.get("speakers")).into_iter()
+                    .flat_map(|all| all.split(' ')).filter_map(|one| {
+                        let (start, end) = one.split_once('-')?;
+                        Some(ScalarRange { start: start.parse().ok()?, end: end.parse().ok()? })
+                    }).collect();
+                block.speaker = line_spans(&stated)?.into_iter().filter(|label| found.iter().any(|span| span.line == label.line)).collect();
+            } else if transcript && role == PrimaryRole::Text {
                 let first = found[0];
                 let opening: String = lines[first.line].text.iter().skip(first.start).take(first.end - first.start).collect();
                 let at = |bytes: usize| first.start + opening[..bytes].chars().count();
@@ -627,11 +677,19 @@ impl Side {
             }
             // A paragraph or item set inside a display quotation is another text's words, numbered or not: a quote block,
             // as the gold types quoted paragraphs one at a time.
-            let quoted = node.is_some_and(|node| !matches!(node.kind, NodeKind::Heading | NodeKind::Footnote | NodeKind::Endnote)
-                && node.role != Some(PrimaryRole::Heading)
-                // (A quotation's ranges are its lines: what they cover together.)
-                && 2 * quote_ranges.iter().map(|quote| quote.end.min(node.range.end).saturating_sub(quote.start.max(node.range.start)))
-                    .sum::<usize>() > node.range.end.saturating_sub(node.range.start));
+            // (A quotation's ranges are its lines, a node's its own text: quoted where they cover most of it. Its
+            // envelope would count what stands between its lines, a page's notes and head or a column read before it.)
+            let covered = |quotes: &[ScalarRange]| node.is_some_and(|node| {
+                let own = membership(node);
+                let within: usize = own.iter().map(|part| {
+                    let from = quotes.partition_point(|quote| quote.end <= part.start);
+                    quotes[from..].iter().take_while(|quote| quote.start < part.end)
+                        .map(|quote| quote.end.min(part.end) - quote.start.max(part.start)).sum::<usize>()
+                }).sum();
+                !matches!(node.kind, NodeKind::Heading | NodeKind::Footnote | NodeKind::Endnote) && node.role != Some(PrimaryRole::Heading)
+                    && 2 * within > own.iter().map(|part| part.end.saturating_sub(part.start)).sum::<usize>()
+            });
+            let (quoted, note_quoted) = (covered(&quote_ranges), covered(&note_quote_ranges));
             // A passage the parser read wholly as a contents list is contents, whatever its kind.
             let contents = node.is_some_and(|node| node.grammar.as_deref() == Some("contents") && role == PrimaryRole::Text);
             let role_name = serde_json::to_value(role).unwrap().as_str().unwrap().to_owned();
@@ -643,12 +701,18 @@ impl Side {
             block.region = node.map(|node| match node.kind {
                 NodeKind::Footnote | NodeKind::Endnote => "note".to_owned(),
                 NodeKind::Quote => "quote".to_owned(),
+                // (A table's row is a table unit, whether its grid holds a cell of it or not.)
+                NodeKind::Row => "table".to_owned(),
+                _ if note_quoted => "note_quote".to_owned(),
                 _ if quoted => "quote".to_owned(),
                 NodeKind::ListItem => "list_item".to_owned(),
                 NodeKind::Section if node.role == Some(PrimaryRole::Text) => "provision".to_owned(),
                 _ if contents => "contents".to_owned(),
                 _ => role_name.clone(),
             });
+            if !block.region.as_deref().is_some_and(marked_region) {
+                block.marker.clear();
+            }
             block.spans = found;
             read.push((block, node));
         }

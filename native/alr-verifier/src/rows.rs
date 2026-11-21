@@ -10,9 +10,9 @@ use crate::{
     Question, QuoteCheck, Read, Request, Source, Written,
 };
 use legal_structure_features::{BriefAuthority as Authority, BriefOccurrence as Occurrence};
-use legal_structure::citations::short_forms::{reanchor_reference, reference_info, supra_hint, ReferenceInfo};
-use legal_structure::citations::source::{fragment_locator, FragmentLocator, SourceFields};
-use legal_structure::citations::url::{
+use legal_citations::short_forms::{reanchor_reference, reference_info, supra_hint, ReferenceInfo};
+use legal_citations::source::{fragment_locator, FragmentLocator, SourceFields};
+use legal_citations::url::{
     canlii_pages, canlii_pdf_page, canlii_pinpoint_url, decision_canlii_page, legislation_canlii_page, passage_anchor, same_page,
     without_text_fragment,
 };
@@ -180,7 +180,7 @@ struct Quoted { check: QuoteCheck, quote: String, raw: String }
 struct Reader<'a> {
     draft: &'a Draft,
     canlii_index: bool,
-    journals: Option<&'a legal_structure_features::journal_store::JournalStores>,
+    journals: Option<&'a legal_structure_stores::journal_store::JournalStores>,
     ranges: Vec<Range>,
     unit_start: HashMap<&'a str, usize>,
 }
@@ -217,7 +217,7 @@ impl<'a> Reader<'a> {
         if let Some(identity) = identity.filter(|identity| identity.provider == "journal") {
             let external = identity.external_url.clone().unwrap_or_default();
             let page = field.page_pinpoints.first().zip(self.journals).and_then(|(page, stores)|
-                legal_structure_features::journal_store::page_link(stores, &identity.stable_source_id, page).ok().flatten());
+                legal_structure_stores::journal_store::page_link(stores, &identity.stable_source_id, page).ok().flatten());
             return Plan::Made(page.unwrap_or(external));
         }
         if let (Some(authority), Some(identity)) = (authority, identity.filter(|identity| identity.provider == "a2aj")) {
@@ -257,7 +257,7 @@ impl<'a> Reader<'a> {
 /// style of cause, and of its citations the Supreme Court Reports one, whose page is the report's PDF where no
 /// paragraph is pinpointed.
 fn indexed_case(text: &str, pinpoint: Option<&String>) -> Option<IndexedCase> {
-    use legal_structure::citations::{Citation, Form, Format, PinpointKind};
+    use legal_citations::{Citation, Form, Format, PinpointKind};
     let cites = legal_structure::read_citations(text);
     let court = |cite: &Citation| cite.court.as_ref().map(|court| court.text.chars().filter(|c| !c.is_whitespace() && *c != '.').collect::<String>().to_uppercase());
     let full = cites.iter().filter(|cite| cite.form == Form::Full && cite.fields.year.is_some() && cite.style.as_ref().is_some_and(|style| !style.text.is_empty()))

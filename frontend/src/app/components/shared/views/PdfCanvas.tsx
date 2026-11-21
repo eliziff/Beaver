@@ -17,6 +17,23 @@ export type PdfByteSource = (signal: AbortSignal, onError: (error: Error) => voi
     { data: Uint8Array } | { range: import("pdfjs-dist").PDFDataRangeTransport;
         rangeChunkSize: number; disableStream: true; disableAutoFetch: true }>;
 
+/** The options a viewer's document is opened with: the supplied font bytes (CSS font substitutions bypass the embedded
+ *  font loader). */
+const viewerOptions = () => ({...PDF_DOCUMENT_OPTIONS, standardFontDataUrl:STANDARD_FONT_DATA_URL, useSystemFonts:false});
+// A PDF opened before a viewer shows it (a brief as it is chosen, while it is read: the open took the review about
+// 0.4 s after the reading was done), by its bytes' hash. The viewer shown the same bytes takes it; one never taken is
+// closed.
+const ahead = new Map<string, { task: import("pdfjs-dist").PDFDocumentLoadingTask; unclaimed: number }>();
+const hashOf = async (bytes: Uint8Array) => Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes as BufferSource)),
+    (byte) => byte.toString(16).padStart(2, "0")).join("");
+export async function openPdfAhead(file: Blob) {
+    const bytes = new Uint8Array(await file.arrayBuffer()), [lib, hash] = await Promise.all([getPdfJs(), hashOf(bytes)]);
+    if (ahead.has(hash)) return;
+    const task = openPdfDocument(lib, {data:bytes}, viewerOptions());
+    void task.promise.catch(() => undefined);
+    ahead.set(hash, { task, unclaimed: window.setTimeout(() => { ahead.delete(hash); void task.destroy(); }, 120_000) });
+}
+
 export interface PdfCanvasProps {
     pageLabels?: readonly (string | null)[];
     /** Only PDFs whose labels this product authored may use their embedded /PageLabels directly. */
@@ -140,9 +157,10 @@ export function PdfCanvas({source, bytes, loading = false, error, quotes = [], l
             if (signal.aborted) return;
             const {PDFViewer, EventBus} = await import("pdfjs-dist/legacy/web/pdf_viewer.mjs");
             if (signal.aborted) return;
-            task = openPdfDocument(lib, input, {...PDF_DOCUMENT_OPTIONS,
-                // Use the supplied font bytes: CSS font substitutions bypass the embedded font loader.
-                standardFontDataUrl:STANDARD_FONT_DATA_URL, useSystemFonts:false});
+            const hash = ahead.size && "data" in input ? await hashOf(input.data) : "", opened = ahead.get(hash);
+            if (signal.aborted) return;
+            if (opened) { ahead.delete(hash); clearTimeout(opened.unclaimed); }
+            task = opened?.task ?? openPdfDocument(lib, input, viewerOptions());
             const pdf = await task.promise;
             if (signal.aborted) return;
             if (!Number.isSafeInteger(pdf.numPages) || pdf.numPages < 1 || pdf.numPages > 2000)

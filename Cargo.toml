@@ -1,3 +1,17 @@
+# The stack's shared crates, each with one set of features whichever member asks for it: a crate is compiled once for a
+# target, not once for each member's own subset (the parser's features differ by target, so each member names them).
+# The TypeScript derives (binding-types) are in every build, so exporting the types builds nothing a second way.
+[workspace.dependencies]
+legal-structure = { path = "legal-structure", features = ["structure-inference", "citator", "journal", "document-query", "binding-types"] }
+legal-structure-features = { path = "legal-structure/features", features = ["canada", "canlii", "citator", "document-query", "foreign-case", "structure-inference", "quote-verification", "binding-types"] }
+legal-structure-model = { path = "legal-structure/model" }
+legal-citations = { path = "common-law-cite/crates/legal-citations" }
+# The citation engine's data, which only programs link (its src/lib.rs).
+legal-citations-data = { path = "common-law-cite/crates/legal-citations-data" }
+legal-citations-model = { path = "common-law-cite/crates/legal-citations-model" }
+legal-structure-stores = { path = "legal-structure/stores" }
+legal-structure-markup = { path = "legal-structure/markup", features = ["binding-types"] }
+
 # The native consumers of the parser stack build as one workspace: one Cargo.lock resolves every
 # third-party crate once, so the addon and the grader share each dependency's
 # build in the one target folder (.cargo/config.toml) and never link one another's. The parser
@@ -9,14 +23,18 @@ members = [
     "native/legal-structure-node",
     "native/alr-verifier",
     "native/structure-tools",
-    "native/a2aj-gold",
+    # (The A2AJ gold steps, fetching and aligning: the private benchmarks repo's. A glob, so a checkout without it builds.)
+    "benchmarks/local-data/a2aj-gold*",
     "native/page-truth",
+    "native/document-formats",
+    "native/engine-bytes",
+    "native/legal-assembly",
     "experiments/legal-structure-gold/grade",
 ]
 # The workspaces these depend on stay their own (cargo would otherwise take any path dependency in
 # this folder as a member); Rust packages of other products and the benchmark owners' copies build
 # on their own.
-exclude = ["legal-pdf-parser", "legal-structure", "common-law-cite", "AuthoritiesHelper", "benchmarks", "legal-pinpointer"]
+exclude = ["legal-pdf-parser", "legal-structure", "common-law-cite", "AuthoritiesHelper", "benchmarks/docx_corpus", "legal-pinpointer"]
 
 [patch.crates-io]
 hayro-jpeg2000 = { git = "https://github.com/LaurenzV/hayro.git", rev = "ff7e2e407f6b9c429b44dc29a851180727892b6c" }
@@ -25,6 +43,13 @@ diff-match-patch-rs = { path = "common-law-cite/crates/legal-citations/vendor/di
 
 [profile.dev]
 debug = 0
+
+# Build scripts and proc macros run optimized in every profile: the citation registry's build script parses the registry
+# and works out the grammar's screens.
+[profile.dev.build-override]
+opt-level = 3
+[profile.release.build-override]
+opt-level = 3
 
 # Debug SIMD raster compositing took minutes per page in a live stack sample: the renderer is
 # optimised even in development builds.
@@ -37,13 +62,25 @@ opt-level = 3
 [profile.dev.package.hayro]
 opt-level = 3
 
-# What ships is optimized across crates, as one unit: the parse measured about 10% faster so (915 structure gold documents,
-# 2026-11-15); the ALR suite and a cold page import, dominated by other work, showed no change. Quick rebuilds: `iterate`.
+# What ships is optimized across crates (thin LTO), its code generated in parallel. Fat LTO in one codegen unit made
+# every release build of the engine about 10 minutes on the desktop, a one-file edit included (6 crates compiled,
+# 2026-11-15), for ALR's suite about 1% faster (35.7s against 36.1s, 4 articles x4, engines alternating).
+# Quick rebuilds: `iterate`.
 [profile.release]
 debug = 0
 strip = true
-lto = "fat"
-codegen-units = 1
+lto = "thin"
+codegen-units = 16
+
+# The browser engine a page ships (build-engine.mjs --release): release without cross-crate optimization. A browser
+# compiles each of the engine's functions as it is first called, and cross-crate inlining (as binaryen's -O3, which the
+# page's engine no longer runs through) leaves fewer, larger ones: a page's first import took 3.58 s with them and 2.84 s
+# without, and under Node the first, second and third parses of one PDF 2.16, 0.89 and 0.64 s against 1.64, 0.57 and
+# 0.55 s; the inlined engine is ahead (about 8%) only from the tenth parse on (2026-11-17). Optimized for size it is
+# slower throughout.
+[profile.page]
+inherits = "release"
+lto = false
 
 # Built to rebuild: an edit's build in under a minute, its code slower than release's (no cross-crate optimization).
 [profile.iterate]

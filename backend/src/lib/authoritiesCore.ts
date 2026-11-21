@@ -7,8 +7,9 @@ import { reject } from "./applicationError";
 import { attachAuthorityPdf, authoritiesReview, authorityPdfCaption, updateAuthoritiesDraft } from "./authoritiesActions";
 import type { AuthoritySourceLanguage, AuthoritiesDraft } from "./authoritiesDomain";
 import { carriedLinks } from "./authoritiesLinkPropagation";
-import { sourcePageLabels, type SourcePdfReference } from "./authoritiesPageLabels";
+import { pageReading, sourcePageLabels, type SourcePdfReference } from "./authoritiesPageLabels";
 import { validateAuthoritiesPdf } from "./authoritiesPdf";
+import { instrumentReading } from "./authorityPdfText";
 import { sha256 } from "./hash";
 import type { WorkProductInput } from "./workProduct";
 
@@ -23,14 +24,14 @@ export async function attachAuthorityFile(current: AuthoritiesDraft, input: {
   authorityId: string; language: AuthoritySourceLanguage; autoFetched?: boolean; filename: string; bytes: Buffer;
   keep: () => Promise<KeptPdf>;
 }) {
-  const pageCount = await validateAuthoritiesPdf(input.bytes);
   if (!Object.hasOwn(current.authorities, input.authorityId)) reject(400, "This authority no longer exists.");
+  const pageCount = await validateAuthoritiesPdf(input.bytes, instrumentReading(current.authorities[input.authorityId]));
   const checked = await authorityPdfCaption(current, input.authorityId, input.bytes, input.autoFetched);
   const pdf = await input.keep(), sourceSha256 = sha256(input.bytes);
-  const pageLabels = await sourcePageLabels(checked, input.authorityId, { sourceSha256 },
+  const pages = await sourcePageLabels(pageReading(checked, input.authorityId), { sourceSha256 },
     input.bytes, pdf.reference);
   return attachAuthorityPdf(checked, checked.authorities[input.authorityId], pdf.binding,
-    pdf.filename ?? input.filename, sourceSha256, input.language, { pageCount, pageLabels });
+    pdf.filename ?? input.filename, sourceSha256, input.language, { pageCount, ...pages });
 }
 
 /** The draft its brief read afresh gives, keeping what was decided on it: the links given to citations are carried to

@@ -25,15 +25,33 @@ const STREAMS: usize = 6;
 const UNMARKED_BODY: i64 = 101;
 /// The labelling rule's version: a dump's kept labels are read back only where it is the one they were made by. A change
 /// to what `rows` gives a line bumps it.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
+
+/// What the gold prints that a row's numbers cannot hold, placed on the parse's lines: each unit's printed markers in
+/// the order they print, and each note's paired reference marks. Each one: the row of the unit's (the note's) first
+/// line, the row of the line it stands on, and its first and past-last UTF-16 code unit there.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub struct Placed {
+    pub markers: Vec<[i64; 4]>,
+    pub references: Vec<[i64; 4]>,
+    /// Each table row's cells: the row of the line a cell's text stands on, the cell's column, and its first and
+    /// past-last UTF-16 code unit there.
+    pub cells: Vec<[i64; 4]>,
+    /// Each label that opens a speaker's turn: the row of its line, its first and past-last UTF-16 code unit, and 0.
+    pub speakers: Vec<[i64; 4]>,
+    /// The documents' types as the gold's document pass gave them: the source's own (row -1), and each document a unit
+    /// opens under it (the row of that unit's first line; no type: empty).
+    pub documents: Vec<(i64, String)>,
+}
 
 /// A level (or depth) as a step from the one before it in its document, the first stepping from 1: 10 plus the change.
 fn step(previous: Option<usize>, level: usize) -> usize {
     DEEPEST + 1 + level.clamp(1, DEEPEST) - previous.unwrap_or(1)
 }
 
-/// The parse's line ids (`id@0`) in its reading order, and each line's row.
-pub fn rows(gold: &Gold, reference: &Side, candidate: &Side, alignment: &Alignment, machine_aligned: bool) -> (Vec<String>, Vec<[i64; 10]>) {
+/// The parse's line ids (`id@0`) in its reading order, each line's row, and the gold's markers and reference marks as
+/// they stand on those lines (`Placed`).
+pub fn rows(gold: &Gold, reference: &Side, candidate: &Side, alignment: &Alignment, machine_aligned: bool) -> (Vec<String>, Vec<[i64; 10]>, Placed) {
     let region_index = |name: &str| legalpdf::REGIONS.iter().position(|r| *r == name).unwrap_or(0);
     let regions = gold.regions();
     let units = &gold.units;
@@ -64,9 +82,18 @@ pub fn rows(gold: &Gold, reference: &Side, candidate: &Side, alignment: &Alignme
     // The source's own document opens at its first unit in the gold's reading; every other unit starting a document
     // opens one under it.
     let root = stretches.iter().enumerate()
-        .flat_map(|(n, found)| found.iter().map(move |&(a, _, u)| ((reference.positions[n], a), u)))
+        .flat_map(|(n, found)| found.iter().filter(|&&(a, b, _)| a < b).map(move |&(a, _, u)| ((reference.positions[n], a), u)))
         .min().map(|(_, u)| u);
-    let opens_document = |u: usize| units.get(u).is_some_and(|unit| unit.starts_document) && Some(u) != root;
+    // The units documents open on, each with the document's type, as the scorer reads the gold's: a start on a unit of no
+    // text passes to the next with text.
+    let mut texted = vec![false; units.len()];
+    for &(a, b, u) in stretches.iter().flatten() {
+        if a < b && u < units.len() {
+            texted[u] = true;
+        }
+    }
+    let documents = crate::side::document_starts(units, |u| texted[u]);
+    let opens_document = |u: usize| Some(u) != root && documents.iter().any(|&(start, _)| start == u);
     let marked = |u: usize| units.get(u).is_some_and(|unit| unit.lines.iter().any(|&t| gold.typed[t].markers.iter().any(|m| !m.is_empty())));
     let level_of = |u: usize| units.get(u).filter(|_| regions[u] == "heading").and_then(|unit| unit.level.or(unit.depth));
     let depth_of = |u: usize| units.get(u).filter(|_| regions[u] != "heading").and_then(|unit| unit.depth);
@@ -157,5 +184,72 @@ pub fn rows(gold: &Gold, reference: &Side, candidate: &Side, alignment: &Alignme
             rows[first][9] = at as i64;
         }
     }
-    (ids, rows)
+    // A gold span on the parse's lines: each parse line owning some of its characters (`Alignment::owners`), with the
+    // stretch of that line they cover, in UTF-16 code units.
+    let row_of: HashMap<usize, usize> = candidate.reading_order.iter().enumerate().map(|(k, &c)| (c, k)).collect();
+    let units16 = |c: usize, at: usize| candidate.lines[c].text.iter().take(at).map(|ch| ch.len_utf16()).sum::<usize>() as i64;
+    let place = |span: &crate::gold::SourceSpan| -> Vec<(i64, i64, i64)> {
+        let Some(&n) = reference.index.get(&span.line_id) else { return Vec::new() };
+        let owners = &alignment.owners[n];
+        let mut found: Vec<(usize, usize, usize)> = Vec::new();
+        for &(c, at) in owners[span.start.min(owners.len())..span.end.min(owners.len())].iter().flatten() {
+            match found.last_mut() {
+                Some(last) if last.0 == c => (last.1, last.2) = (last.1.min(at), last.2.max(at)),
+                _ => found.push((c, at, at)),
+            }
+        }
+        found.into_iter().filter_map(|(c, first, last)| Some((*row_of.get(&c)? as i64, units16(c, first), units16(c, last + 1)))).collect()
+    };
+    let mut placed = Placed::default();
+    let mut opened: Vec<(usize, usize)> = first_here.iter().map(|(&u, &first)| (u, first)).collect();
+    opened.sort_unstable();
+    for (u, first) in opened {
+        let Some(unit) = units.get(u) else { continue };
+        // Every printed marker the unit opens with, on whichever of its lines; a note's label is its first line's first
+        // (`Side::of_gold`).
+        let printed: Vec<&crate::gold::SourceSpan> = if regions[u] == "note" {
+            unit.lines.first().and_then(|&t| gold.typed[t].markers.first()).into_iter().flatten().collect()
+        } else {
+            unit.lines.iter().flat_map(|&t| gold.typed[t].markers.iter().flatten()).collect()
+        };
+        for span in printed {
+            placed.markers.extend(place(span).into_iter().map(|(row, start, end)| [first as i64, row, start, end]));
+        }
+    }
+    for pair in &gold.notes {
+        let (Some(note), Some(k)) = (pair.note, pair.reference) else { continue };
+        let Some(&first) = first_here.get(&note) else { continue };
+        for span in gold.typed[pair.line].references.get(k).map_or(&[][..], |r| &r.spans) {
+            placed.references.extend(place(span).into_iter().map(|(row, start, end)| [first as i64, row, start, end]));
+        }
+    }
+    // A table row's cells by column, as the scorer reads the gold's (`Side::of_gold`): a typed line of the row with one
+    // cell where the row's first line had several is a value wrapped onto the next line, in the row's last column.
+    for unit in units.iter().filter(|unit| unit.lines.first().is_some_and(|&t| gold.typed[t].region == "table")) {
+        let columns = unit.lines.first().and_then(|&t| gold.typed[t].cells.as_ref()).map_or(0, Vec::len);
+        for &t in &unit.lines {
+            let cells = gold.typed[t].cells.iter().flatten().collect::<Vec<_>>();
+            let wrapped = columns >= 2 && cells.len() == 1;
+            for (c, found) in cells.into_iter().enumerate() {
+                let column = if wrapped { columns - 1 } else { c } as i64;
+                let on_lines: Vec<(i64, i64, i64)> = found.iter().flat_map(&place).collect();
+                // (A cell of no text is a cell still, of its row's width: it stands on its typed line with no span.)
+                if on_lines.is_empty() {
+                    placed.cells.extend(gold.typed[t].spans.iter().flat_map(&place).next().map(|(row, ..)| [row, column, 0, 0]));
+                }
+                placed.cells.extend(on_lines.into_iter().map(|(row, start, end)| [row, column, start, end]));
+            }
+        }
+    }
+    for span in gold.typed.iter().flat_map(|typed| &typed.speaker) {
+        placed.speakers.extend(place(span).into_iter().map(|(row, start, end)| [row, start, end, 0]));
+    }
+    // The documents, as the scorer reads the gold's (`Side::of_gold`): the source's own takes the type given before any
+    // start; each unit opening one under it gives its own.
+    let own = units.iter().take(documents.first().map_or(units.len(), |&(u, _)| u).max(1)).find_map(|unit| unit.document_type.clone());
+    placed.documents.extend(own.map(|kind| (-1, kind)));
+    for (u, kind) in documents.iter().filter(|&&(u, _)| Some(u) != root) {
+        placed.documents.extend(first_here.get(u).map(|&first| (first as i64, kind.clone().unwrap_or_default())));
+    }
+    (ids, rows, placed)
 }

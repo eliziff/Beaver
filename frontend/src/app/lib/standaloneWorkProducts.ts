@@ -703,7 +703,8 @@ function openDatabase() {
 export async function clearStandaloneData() {
   for (const key of Object.keys(localStorage)) if (key.startsWith(`${PAGE_STORE}.`)) localStorage.removeItem(key);
   const names = (await indexedDB.databases()).map(({ name }) => name ?? "")
-    .filter((name) => name.startsWith(`${PAGE_STORE}-`) || name === "authorities-parse-cache" || name === "authorities-browser-ocr");
+    .filter((name) => name.startsWith(`${PAGE_STORE}-`) || name === "authorities-parse-cache" || name === "authorities-browser-ocr" ||
+      name === "authorities-engine-image");
   await Promise.all(names.map((name) => new Promise<void>((resolve, reject) => {
     const deleting = indexedDB.deleteDatabase(name);
     deleting.onsuccess = () => resolve();

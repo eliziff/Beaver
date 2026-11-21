@@ -6,7 +6,7 @@ import type { AuthoritiesAction, AuthoritiesBuildReceipt, AuthoritiesBuildSettin
 import type { OutputFolderPort } from "@/app/components/shared/OutputFolderSetting";
 import type { FilingContact } from "../../../../shared/user-preferences.mjs";
 import type { PdfProgress } from "@/app/lib/pdfPreparation";
-import type { PdfPages, PdfRecognizedText } from "@/app/lib/api/documents";
+import type { PdfRecognizedText } from "@/app/lib/api/documents";
 
 /** `autoFetched`: found by auto-fetch rather than chosen, so its citation is checked before it is attached. */
 export type AuthoritiesFile = { file: File; input?: WorkProductInput; autoFetched?: boolean };
@@ -58,7 +58,9 @@ export interface AuthoritiesHost {
    *  the last one it saved. */
   prepareSources(product: AuthoritiesProduct, signal?: AbortSignal,
     authorityId?: string, progress?: (message: string) => void,
-    apply?: (actions: unknown[]) => Promise<AuthoritiesProduct>): Promise<AuthoritiesProduct>;
+    apply?: (actions: unknown[]) => Promise<AuthoritiesProduct>,
+    /** With `apply`: every source found or not, its steps applied; page maps may still follow. */
+    found?: () => void): Promise<AuthoritiesProduct>;
   /** Gathering's steps (`prepareSources`' `apply`) applied to the draft as it is now, which keeps its step. */
   applyGathered?(id: string, revision: number, actions: unknown[]): Promise<AuthoritiesProduct>;
   /** A reopened draft with each decision rebuilt from text, because its publisher blocked the original,
@@ -108,8 +110,6 @@ export interface AuthoritiesHost {
   attachLibraryPdf?(id: string, revision: number, document: Document,
     target: AuthoritiesLibraryPdfTarget): Promise<AuthoritiesProduct>;
   readSource?(draft: AuthoritiesProduct, role: string, signal?: AbortSignal): Promise<Blob>;
-  /** A source PDF's pages as the engine reads them without recognition: how many, and which (from 1) need it. */
-  sourcePages?(draft: AuthoritiesProduct, role: string, signal?: AbortSignal): Promise<PdfPages>;
   readSourceText?(draft: AuthoritiesProduct, role: string, signal?: AbortSignal, pages?: number[]): Promise<PdfRecognizedText>;
   /** Where each quotation stands in a source PDF as the engine reads it: its page (from 1) and rectangles, or null. */
   sourceQuotes?(draft: AuthoritiesProduct, role: string, quotes: string[], signal?: AbortSignal): Promise<Array<number | null>>;

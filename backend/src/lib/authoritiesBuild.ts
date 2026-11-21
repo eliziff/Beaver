@@ -30,13 +30,17 @@ import type { OutlineEntry } from "mike/shared/engine-types/OutlineEntry";
 import type { PassageTarget } from "mike/shared/engine-types/PassageTarget";
 import type { ResolvedWorkProductInput, WorkProductBuildReceipt,
   WorkProductInput } from "./workProduct";
-import { authorityCitation, authorityProcedure, tabLabel, tabNumber, tabReference } from "mike/shared/authorities-order.mjs";
+import { authorityCitation, authorityCitations, authorityProcedure, tabLabel, tabNumber, tabReference } from "mike/shared/authorities-order.mjs";
 import { urlHostname } from "mike/shared/runtime/canliiPageUrls.mjs";
 import { assembleFinalAuthoritiesPdf, assertBriefPdfMatches, briefOccurrencePages, filingLinkUrl,
   filingTabText } from "./authoritiesFinalPdf";
 import { authoritiesBriefPdf, authorityExcerpt, authorityTabbed, courtExtract, excerptContext,
   freeDatabaseCase, STATUTE_EXCERPT_PAGES } from "mike/shared/authorities-sources.mjs";
 
+// A draft's citations by authority, read once a draft: a book of 120 authorities read every unit of the brief for each.
+const citedIn = new WeakMap<object, ReturnType<typeof authorityCitations>>();
+const citedOf = (draft: Parameters<typeof authorityCitations>[0]) =>
+  citedIn.get(draft) ?? citedIn.set(draft, authorityCitations(draft)).get(draft)!;
 export type { AuthoritiesBuildReceipt, AuthoritiesOutputRole };
 export type AuthoritiesBuildArtifact = {
   role: AuthoritiesOutputRole;
@@ -273,7 +277,7 @@ function freePublicDatabaseReference(authority: AuthorityIdentity) {
 function groupedEntries(draft: AuthoritiesDraft, purpose: "table" | "book") {
   const planned = authorityProcedure(draft);
   const entry = ({ id, tab }: typeof planned[number]): Entry => {
-    const authority = draft.authorities[id], { text, italic } = authorityCitation(draft, authority);
+    const authority = draft.authorities[id], { text, italic } = authorityCitation(draft, authority, citedOf(draft));
     return { authority, name: text, italic, citedAt: citedAt(draft, authority.id),
     tab, sourceUrl: authoritySourceLink(authority) }; };
   // A table in alphabetical order lists each group as Word sorts the brief's table: by the full citation.
@@ -373,7 +377,7 @@ function nativeMark(draft: AuthoritiesDraft, authority: AuthorityIdentity,
   unitId: string, offset: number): DocxAuthorityMark {
   const citation = authority.citation.trim();
   const shortName = (authority.displayName ?? authority.name ?? citation).trim();
-  const { text: longName, italic } = authorityCitation(draft, authority);
+  const { text: longName, italic } = authorityCitation(draft, authority, citedOf(draft));
   return { unitId, offset, longName, italic, shortName: shortName || citation,
     category: authority.kind === "case" ? 1 : authority.kind === "legislation" ? 2
       : authority.kind === "commentary" ? 5 : 3 };
@@ -775,7 +779,7 @@ export async function buildAuthorities(input: AuthoritiesBuildInput): Promise<Au
     bilingualEnactments: strictBook && !!profile.requirements?.bilingualEnactments,
     unlinkedPdfTableSources: !input.draft.settings.allowIncomplete && !!profile.requirements?.unlinkedPdfTableSources,
   };
-  const owed = (authority: AuthorityIdentity) => authorityCitation(input.draft, authority).text;
+  const owed = (authority: AuthorityIdentity) => authorityCitation(input.draft, authority, citedOf(input.draft)).text;
   const sourceMessage = {
     missing: (authority: AuthorityIdentity) =>
       `Attach a complete PDF or exclude ${owed(authority)} before building this ${profile.label} book.`,

@@ -31,7 +31,7 @@ function Remote([string]$Script) {
 }
 
 $parts = @(
-  @{ Repo = '.'; Paths = @('Cargo.toml', 'Cargo.lock', '.cargo', 'native/legal-structure-node', 'native/structure-tools', 'native/a2aj-gold', 'native/vendor', 'native/page-truth', 'experiments/legal-structure-gold/grade') },
+  @{ Repo = '.'; Paths = @('Cargo.toml', 'Cargo.lock', '.cargo', 'native/legal-structure-node', 'native/structure-tools', 'native/vendor', 'native/page-truth', 'experiments/legal-structure-gold/grade') },
   @{ Repo = 'legal-pdf-parser'; Paths = @() },
   @{ Repo = 'legal-structure'; Paths = @() },
   @{ Repo = 'common-law-cite'; Paths = @() }

@@ -60,4 +60,8 @@ export function authorityCitation(
       authoritySpan: { start: number; end: number; text: string }; coreSpan: { start: number; text: string } } | undefined> },
   authority: { id: string; kind: string; citation: string; name?: string | null; displayName?: string | null;
     sourceIdentity?: { citationForms?: string[] } | null },
+  /** The draft's citations by authority (`authorityCitations`), where every authority's citation is asked for. */
+  cited?: ReturnType<typeof authorityCitations>,
 ): { text: string; italic: number; lead: number; cited: number };
+/** Each authority's citations in a draft's brief, in the brief's order, by its id. */
+export function authorityCitations(draft: Parameters<typeof authorityCitation>[0]): Map<string | null, unknown[]>;

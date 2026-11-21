@@ -5,7 +5,7 @@ import { applicationScope } from "../lib/applicationError";
 import { asyncRoute } from "../lib/asyncRoute";
 import type { createOrganizationApplication } from "../lib/organizationApplication";
 
-const id = z.string().uuid(), name = z.string().trim().min(1).max(160);
+const id = z.guid(), name = z.string().trim().min(1).max(160);
 const kind = z.enum(["project", "workflow", "chat", "review"]);
 const orgRole = z.enum(["admin", "member"]);
 const grant = z.object({ email: z.string().trim().email().max(320),

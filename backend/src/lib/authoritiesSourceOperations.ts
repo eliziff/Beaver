@@ -2,16 +2,16 @@
  *  attached, its quotations checked and the verifier's workbook and Word copy written. The book of authorities' own
  *  operations are authoritiesOperations.ts's, which an app that builds no book (the ALR Quote Verifier) never loads. */
 import { decodePdfProfileSelection } from "./documentStore";
-import { pdfPages, pdfTextLayer, preparePdf } from "./sourceDocument";
+import { pdfTextLayer, preparePdf } from "./sourceDocument";
 import { pdfQuotePages } from "./pdfQuotes";
 import { wordToPdfAvailable } from "./convert";
 import { reject } from "./applicationError";
 import { attachedAuthoritySources, createAuthoritiesDraft, decodeAuthoritiesDraft,
-  type AuthoritiesDraft } from "./authoritiesDomain";
+  type AuthoritiesAction, type AuthoritiesDraft } from "./authoritiesDomain";
 import { importStandaloneAuthoritiesFile } from "./authoritiesImport";
 import { reviewAuthoritiesDiscrepancies } from "./authoritiesDiscrepancy";
 import { applyAuthoritiesInitialSettings, applyAuthoritiesUserAction, folderPdfAuthority,
-  readPinpoints } from "./authoritiesActions";
+  readPinpoints, updateAuthoritiesDraftAll } from "./authoritiesActions";
 import { authorityReferenceText, authoritySourceServices, resolveAuthoritySources,
   type SourceServices } from "./authoritiesSourceResolution";
 import { prepareAuthoritiesCorrection } from "./authoritiesCorrection";
@@ -84,7 +84,9 @@ export function inRuns<T extends Record<string, (...args: any[]) => Promise<unkn
 }
 export type OperationContext = { signal: AbortSignal; progress?: (message: string) => void; quoteProgress?: (value: unknown) => void;
   /** Gathering's steps as it makes them, for a host that applies each as it comes. */
-  sourceProgress?: (value: unknown) => void };
+  sourceProgress?: (value: unknown) => void;
+  /** Runs an operation where its host runs it best: in the browser, on the runtime that owns the source it reads. */
+  elsewhere?: (operation: string, input: Record<string, unknown>) => Promise<AuthoritiesRuntimeResult> };
 /** An app's AI run mode for the verifier, from the request it was sent (an app that connects models supplies one). */
 export type VerifierModel = (request: unknown, progress: (message: string) => void) =>
   { model: AlrModel; stats: unknown } | null;
@@ -144,13 +146,6 @@ export function createAuthoritiesSourceOperations({ services = authoritySourceSe
         typeof input.author === "string" && input.author.trim() ? input.author.trim().slice(0, 100) : "Beaver");
       return fileResult({ writes: written.writes, written: written.written }, [{ role: "docx",
         filename: state.import.kind === "document" ? state.import.filename : file.filename, mimeType: DOCX, bytes: written.bytes }]);
-    },
-    // The PDF's pages as the engine finds them without recognition: how many, and which (from 1) need recognizing. Its
-    // extraction alone answers that; its structure is read when the book needs it.
-    "source-pages": async (input: AuthoritiesOperationInput, context: OperationContext): Promise<AuthoritiesRuntimeResult> => {
-      const { bytes, reference } = authoritySource(input);
-      const pages = await pdfPages({ ...reference, bytes, signal: context.signal });
-      return value({ pageCount: pages.pageCount, pagesNeedingOcr: pages.pagesNeedingOcr.map(page => page + 1) });
     },
     // Where each quotation stands in the PDF as the engine reads it without recognition: its page and rectangles.
     "source-quotes": async (input: AuthoritiesOperationInput, context: OperationContext): Promise<AuthoritiesRuntimeResult> => {
@@ -228,9 +223,21 @@ export function createAuthoritiesSourceOperations({ services = authoritySourceSe
     "sources": async (input: AuthoritiesOperationInput, context: OperationContext): Promise<AuthoritiesRuntimeResult> => {
       const current = draft(input?.draft);
       const onlyAuthorityId = input?.authorityId === undefined ? undefined : text(input.authorityId, 200);
+      // A page that applies each step as it comes is given them as they are made (`sourceProgress`), as a book's
+      // gathering gives them: its rows fill as each authority's source is found.
+      const step = context.sourceProgress;
       const found = await resolveAuthoritySources(current, services, context.signal, onlyAuthorityId, context.progress,
-        citedCases);
+        citedCases, step && ((actions) => step({ actions })));
+      step?.({ actions: [], found: true });
       return value(found.stage === current.stage ? found : { ...found, stage: current.stage });
+    },
+    // The steps gathering made (its `sourceProgress`), applied to the draft as it is now, which stays at its step as
+    // gathering's own draft does.
+    "apply-actions": async (input: AuthoritiesOperationInput): Promise<AuthoritiesRuntimeResult> => {
+      const current = draft(input?.draft), actions = json(input?.actions, "actions");
+      if (!Array.isArray(actions) || actions.length > 1_000) reject(400, "Invalid actions");
+      const applied = updateAuthoritiesDraftAll(current, actions as AuthoritiesAction[]);
+      return value(applied.stage === current.stage ? applied : { ...applied, stage: current.stage });
     },
     // The other citations of a citation's authority that a link given to it would carry to (authoritiesLinkPropagation.ts).
     "link-propagation": async (input: AuthoritiesOperationInput, context: OperationContext): Promise<AuthoritiesRuntimeResult> =>

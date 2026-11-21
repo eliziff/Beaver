@@ -58,6 +58,7 @@ export const OPERATIONS = {
   documentTableCells: { args: ["document"], mode: "now" },
   citationExtract: { args: ["text", "options", "offsetUnit"], mode: "now" },
   registerExtents: { args: ["pack"], mode: "now" },
+  citationWarmStep: { args: ["step"], mode: "now" },
   citationKeyForText: { args: ["text"], mode: "now" },
   matchesReporterHeader: { args: ["text", "citations"], mode: "now" },
   caseNamesAgree: { args: ["written", "other"], mode: "now" },

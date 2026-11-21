@@ -20,6 +20,9 @@
 
 #![cfg_attr(target_arch = "wasm32", allow(dead_code, unused_imports))]
 
+// The citation engine's data (legal-citations-data): this program runs the citation engine, whose data the program supplies.
+use legal_citations_data as _;
+use legal_citations as _;
 #[cfg(target_arch = "wasm32")]
 fn main() {}
 
@@ -30,10 +33,9 @@ fn main() {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod corpus {
-    use a2aj_gold::gold_store::{gold_lines, gold_sources, items, list_item, rows_of, GoldLine};
+    use legal_structure_stores::gold_store::{gold_lines, gold_sources, items, list_item, rows_of, GoldLine};
     use flate2::read::GzDecoder;
     use legal_structure::{NodeKind, ScalarText};
-    use legal_structure_node::engine;
     use rusqlite::{types::Value as Sql, Connection, OpenFlags};
     use serde_json::{json, Value};
     use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};

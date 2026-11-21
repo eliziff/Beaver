@@ -1,5 +1,5 @@
 import type { PdfProgress } from "@/app/lib/pdfPreparation";
-import type { PdfPages, PdfRecognizedText } from "@/app/lib/api/documents";
+import type { PdfRecognizedText } from "@/app/lib/api/documents";
 import { attachedAuthoritySources, authoritiesInputPlan, authorityExcerpt } from "../../../../shared/authorities-sources.mjs";
 import { oneAtATime } from "../../../../shared/one-at-a-time.mjs";
 import type { AuthoritiesProduct } from "./types";
@@ -58,6 +58,9 @@ async function findSourceIssues(state: AuthoritiesDraft) {
     (entry): entry is readonly [string, AuthoritiesSourceIssue] => !!entry,
   ));
 }
+
+/** The least time between two saves of the sources a gathering finds (prepareSources). */
+const APPLY_EVERY_MS = 400;
 
 // Each draft as this page last saved or read it: a change starts from it rather than reading the
 // whole draft back. A revision saved elsewhere meanwhile still fails the save, which reads afresh.
@@ -340,28 +343,49 @@ export const standaloneAuthoritiesHost: AuthoritiesHost = {
     const state = structuredClone(product.state); state.bindings[role] = resolved.input;
     return save(id, revision, await refreshImported(state, resolved.file));
   },
-  async prepareSources(selected, signal, authorityId, progress, apply) {
+  async prepareSources(selected, signal, authorityId, progress, apply, found) {
     signal?.throwIfAborted();
     const product = await currentProduct(selected.id, selected.revision);
     if (apply) {
       // Each step applied as it comes, in order, its PDF kept first: a source is saved and shown as soon as it is
-      // here, and nothing is saved at the end that was not applied as it came.
-      const bindings = new Map<string, WorkProductInput>();
-      let applied: Promise<AuthoritiesProduct | undefined> = Promise.resolve(undefined);
+      // here, and nothing is saved at the end that was not applied as it came. The steps that arrive while one is
+      // being saved are saved together (120 authorities: 240 saves of the whole draft took 10 s after the last arrived).
+      // A save starts no sooner than APPLY_EVERY_MS after the one before it: each sends the whole draft to the runtime
+      // and back, saves it and draws it (59 of them for 120 authorities, a third of what the page allocated while
+      // gathering). The step that says every source is found is never kept waiting.
+      const bindings = new Map<string, WorkProductInput>(), arrived: AuthoritiesSourceStep[] = [];
+      let applied: Promise<AuthoritiesProduct | undefined> = Promise.resolve(undefined), last: AuthoritiesProduct | undefined;
+      let appliedAt = -APPLY_EVERY_MS, hurry: (() => void) | undefined;
       const sourceProgress = (step: AuthoritiesSourceStep) => {
+        if (step.found) hurry?.();
+        if (arrived.push(step) > 1) return;
         applied = applied.then(async () => {
-          const pdf = step.attachment;
-          if (pdf && !bindings.has(pdf.sourceSha256)) {
-            const binding = await retainStandaloneFile(new File([pdf.bytes.slice().buffer as ArrayBuffer], pdf.filename,
-              { type: "application/pdf", lastModified: 0 }));
-            if (binding.lastSeen.sha256 !== pdf.sourceSha256) throw new Error(`The downloaded bytes do not match ${pdf.filename}.`);
-            bindings.set(pdf.sourceSha256, binding);
+          const wait = appliedAt + APPLY_EVERY_MS - performance.now();
+          if (wait > 0 && !arrived.some((step) => step.found)) await new Promise<void>((resolve) => {
+            hurry = resolve; setTimeout(resolve, wait);
+          });
+          hurry = undefined; appliedAt = performance.now();
+          const actions: unknown[] = [];
+          const save = async () => { if (actions.length) last = await apply(actions.splice(0)); };
+          for (const step of arrived.splice(0)) {
+            const pdf = step.attachment;
+            if (pdf && !bindings.has(pdf.sourceSha256)) {
+              const binding = await retainStandaloneFile(new File([pdf.bytes.slice().buffer as ArrayBuffer], pdf.filename,
+                { type: "application/pdf", lastModified: 0 }));
+              if (binding.lastSeen.sha256 !== pdf.sourceSha256) throw new Error(`The downloaded bytes do not match ${pdf.filename}.`);
+              bindings.set(pdf.sourceSha256, binding);
+            }
+            if (step.found) { await save(); found?.(); continue; }
+            // "apply-actions" takes a thousand at most.
+            if (actions.length + step.actions.length > 1000) await save();
+            actions.push(...step.actions.map((action) => {
+              const attached = action as { type?: string; sourceSha256?: string };
+              const binding = attached.type === "attach-source" && attached.sourceSha256 ? bindings.get(attached.sourceSha256) : undefined;
+              return binding ? { ...attached, binding } : action;
+            }));
           }
-          return apply(step.actions.map((action) => {
-            const attached = action as { type?: string; sourceSha256?: string };
-            const binding = attached.type === "attach-source" && attached.sourceSha256 ? bindings.get(attached.sourceSha256) : undefined;
-            return binding ? { ...attached, binding } : action;
-          }));
+          await save();
+          return last;
         });
       };
       await runtimeResponse("sources", { draft: product.state, authorityId }, signal, progress, sourceProgress);
@@ -436,8 +460,6 @@ export const standaloneAuthoritiesHost: AuthoritiesHost = {
   },
   download: readStandaloneOutputFile,
   readSource: async (draft, role) => resolveExact(draft.state.bindings[role]),
-  sourcePages: async (draft, role, signal) => (await authoritiesOperation('source-pages', { draft: draft.state, role,
-    files: [await resolveExact(draft.state.bindings[role])] }, { signal })).data as PdfPages,
   sourceQuotes: async (draft, role, quotes, signal) => (await authoritiesOperation('source-quotes', { draft: draft.state, role,
     quotes, files: [await resolveExact(draft.state.bindings[role])] }, { signal })).data as Array<number | null>,
   readSourceText: sourceText,

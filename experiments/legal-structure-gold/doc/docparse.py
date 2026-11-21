@@ -78,6 +78,7 @@ import torch.utils.checkpoint
 CLASSES = 34
 ANCHORS = 10  # an outline anchor's level, 0 for none
 T0 = 27  # what t0 decided of a line (`lines::T0`): its role, one of 14, twelve flags and its heading's level
+LINE_BLOCK = 32  # Detect's document-stream local attention block
 BLOCK = 64  # the Order stage's attention block
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 # What runs in float32 (the losses, the pair measures, the trees' biases) on the tensor cores too (TF32).
@@ -121,9 +122,10 @@ def measures(a, b):
 class RelationHead(nn.Module):
     """The paper's relation head: f_ij = q(F_i).k(F_j) (+ MLP(r_ij) where boxes are given)."""
 
-    def __init__(self, d, spatial_term=True):
+    def __init__(self, d, spatial_term=True, link_dim=None):
         super().__init__()
-        self.q, self.k = nn.Linear(d, d), nn.Linear(d, d)
+        self.link_dim = link_dim or d
+        self.q, self.k = nn.Linear(d, self.link_dim), nn.Linear(d, self.link_dim)
         # The spatial MLP 64 wide (the paper leaves its width open): 18 measures in, one score out; a line pair beyond the
         # window (`LINE_WINDOW`) takes `far` in its place.
         self.r = nn.Sequential(nn.Linear(18, 64), nn.ReLU(), nn.Linear(64, 1)) if spatial_term else None
@@ -131,7 +133,7 @@ class RelationHead(nn.Module):
 
     def forward(self, x):
         """Every node against every node, on their features (a tree's, or each of a batch of trees')."""
-        return self.q(x) @ self.k(x).transpose(-1, -2) / x.shape[-1] ** 0.5
+        return self.q(x) @ self.k(x).transpose(-1, -2) / self.link_dim ** 0.5
 
 
 def pair_dot(q, k, i, j):
@@ -188,9 +190,9 @@ def row_choice(logits, i, j, m):
     return torch.where(chosen == far, torch.arange(m, device=logits.device), chosen)
 
 
-def pair_measures(p):
+def pair_measures(p, roles=None):
     """A pack's region pairs' measures (`region_pairs`), made in the step (fused there) rather than held in the pack."""
-    return region_pairs(p.region_boxes, p.region_pages, p.region_role, p.pair_i, p.pair_j, p.pair_match)
+    return region_pairs(p.region_boxes, p.region_pages, p.region_role if roles is None else roles, p.pair_i, p.pair_j, p.pair_match)
 
 
 def region_pairs(boxes, pages, roles, i, j, match):
@@ -254,11 +256,12 @@ def load_packs(folder, entries):
     for entry in entries:
         p = mapped(os.path.join(folder, entry["file"]))
         p.k, p.shas, p.has, p.size, p.kind, p.doc_lines = entry["k"], entry["shas"], set(entry["has"]), entry["size"], entry["kind"], entry["doc_lines"]
-        p.resident, p.states, p.regions, p.page_block_mask, p.order_block_mask, p.template_block_mask = False, None, None, None, None, None
+        p.resident, p.states, p.regions, p.page_block_mask, p.detect_block_mask, p.order_block_mask, p.template_block_mask = False, None, None, None, None, None, None
         for name in ("heading", "body"):
             setattr(p, name, getattr(p, name, None))
-        # Each line's document and each token's line, from the documents' starts and the tokens' counts.
+        # Each line's document, its 0-based position within its document, and each token's line.
         p.line_doc = torch.repeat_interleave(torch.arange(p.docs.shape[0] - 1), (p.docs[1:] - p.docs[:-1]).long()).int()
+        p.line_pos = torch.arange(p.line_doc.shape[0], dtype=torch.int32) - p.docs[p.line_doc.long()]
         p.token_lines = torch.repeat_interleave(torch.arange(p.token_counts.shape[0]), p.token_counts.long()).int()
         for name in ("heading", "body"):
             for t in getattr(p, name) or ():
@@ -551,8 +554,10 @@ class Detect(nn.Module):
         self.anchor = nn.Embedding(ANCHORS, d)
         self.decided = nn.Sequential(nn.Linear(T0, d), nn.ReLU(), nn.LayerNorm(d))
         self.fuse = nn.Linear(5 * d, d)
-        self.encoder = nn.ModuleList([Layer(d, 8)])
-        self.successor, self.predecessor = RelationHead(d), RelationHead(d)
+        self.pre = BlockLayer(d, 8, rotary=True, block=LINE_BLOCK)
+        self.post = BlockLayer(d, 8, rotary=True, block=LINE_BLOCK)
+        link_dim = min(d, 64)
+        self.successor, self.predecessor = RelationHead(d, link_dim=link_dim), RelationHead(d, link_dim=link_dim)
         self.role = nn.Linear(d, CLASSES)
         self.flags = nn.Linear(d, 2)
 
@@ -561,32 +566,38 @@ class Detect(nn.Module):
         return self.fuse(torch.cat([self.text(text), self.position(torch.cat([boxes, size], dim=-1)), self.look(features), self.anchor(anchors),
                                     self.decided(t0)], dim=-1))
 
-    def forward(self, features, text, boxes, anchors, t0, paged, block_mask=None):
-        """Every line's state, its page's lines read together (the pages batched, each its own sequence; or, with
-        `block_mask`, every page in one call, each seeing only its own lines)."""
-        u = self.embed(features, text, boxes, anchors, t0)
+    def run_layer(self, layer, u, docs, line_pos, block_mask=None):
+        """One document-stream local RoPE layer over lines (`pre` before Templates, `post` after)."""
         if block_mask is not None:
-            x = u[None]
-            for layer in self.encoder:
-                x = layer(x, block_mask=block_mask)
-            return x[0]
+            rope = rotary(u.shape[0], layer.size, u.device, line_pos.long())
+            return layer(u, None, rope=rope, block_mask=block_mask)
         out = []
-        for batch in paged.batches:
-            x = take(u, batch.rows.clamp(min=0))
-            for layer in self.encoder:
-                x = layer(x, batch.valid)
-            out.append(x.reshape(-1, x.shape[-1])[batch.valid_at])
-        return torch.cat(out)[paged.inverse]
+        starts = docs.tolist()
+        for a, z in zip(starts[:-1], starts[1:]):
+            if z <= a:
+                continue
+            n = z - a
+            pad = (-n) % LINE_BLOCK
+            x = F.pad(u[a:z], (0, 0, 0, pad)) if pad else u[a:z]
+            valid = torch.arange(n + pad, device=u.device) < n
+            y = layer(x, valid)
+            out.append(y[:n] if pad else y)
+        return torch.cat(out) if out else u[:0]
+
 
 class BlockLayer(Layer):
-    """A transformer layer whose attention is block-local: the sequence (its length a multiple of `BLOCK`, `valid` its
+    """A transformer layer whose attention is block-local: the sequence (its length a multiple of `self.block`, `valid` its
     real places) cut into blocks, each block's queries attending to the keys of itself and the blocks either side
     (`seen`, where given: those of them a pack's block may see, its own document's); queries and keys rotated by their
     places (`rope`)."""
 
+    def __init__(self, d, heads, rotary=False, dropout=0.1, block=BLOCK):
+        super().__init__(d, heads, rotary, dropout)
+        self.block = block
+
     def forward(self, x, valid, seen=None, rope=None, block_mask=None):
-        """With `block_mask` (`order_mask`: the same document, the blocks either side), one FlexAttention call over the
-        whole sequence instead of the blocks and their neighbours gathered and masked."""
+        """With `block_mask` (`order_mask` or `detect_mask`: the same document, the blocks either side), one FlexAttention
+        call over the whole sequence instead of the blocks and their neighbours gathered and masked."""
         n = x.shape[0]
         if block_mask is not None:
             q, k, v = lin(self.qkv, self.norm1(x)).reshape(n, 3, self.heads, self.size).permute(1, 2, 0, 3)
@@ -602,14 +613,14 @@ class BlockLayer(Layer):
         if self.rotary:
             rope = rope or rotary(n, self.size, x.device)
             q, k = self.rotate(q, rope), self.rotate(k, rope)
-        blocks = lambda t: t.reshape(self.heads, -1, BLOCK, self.size).transpose(0, 1)  # (b, h, BLOCK, s)
+        blocks = lambda t: t.reshape(self.heads, -1, self.block, self.size).transpose(0, 1)  # (b, h, self.block, s)
         qb, kb, vb = blocks(q), blocks(k), blocks(v)
-        mask = valid.reshape(-1, BLOCK)
+        mask = valid.reshape(-1, self.block)
         edge_kv = torch.zeros_like(kb[:1])
         edge_mask = torch.zeros_like(mask[:1])
         around = lambda t, edge: torch.cat([torch.cat([edge, t[:-1]]), t, torch.cat([t[1:], edge])], dim=-2 if t.dim() == 4 else -1)
         keys, values = around(kb, edge_kv), around(vb, edge_kv)
-        seen = around(mask, edge_mask) if seen is None else seen  # (b, 3 BLOCK)
+        seen = around(mask, edge_mask) if seen is None else seen  # (b, 3 * self.block)
         y = F.scaled_dot_product_attention(qb, keys, values, attn_mask=seen[:, None, None, :], dropout_p=self.dropout if self.training else 0.0)
         y = y.transpose(0, 1).reshape(self.heads, n, self.size).permute(1, 0, 2).reshape(n, -1)
         x = x + self.drop(lin(self.out, y))
@@ -628,7 +639,7 @@ class Templates(nn.Module):
         self.encoder = encoder(d, 8, 2)
         self.back = nn.Sequential(nn.Linear(d, d), nn.LayerNorm(d))
 
-    def forward(self, states, templates, rows, layout=None):
+    def forward(self, states, templates, rows, layout=None, line_valid=None):
         """One document's lines; or a pack's, with `layout` (each document's templates a row of their places, padded,
         its real places and their places in the flat rows) read document by document."""
         if rows.shape[1] < self.row_width:
@@ -636,8 +647,13 @@ class Templates(nn.Module):
         x = states.float()
         # The templates' buffers shaped from the rows (an exported graph reads the count of templates off its input).
         blank = (rows[:, :1].float() * 0).expand(-1, x.shape[1])
-        total = blank.scatter_add(0, templates[:, None].expand(-1, x.shape[1]), x)
-        count = (blank[:, 0] * 0).scatter_add(0, templates, torch.ones_like(x[:, 0]))
+        if line_valid is None:
+            total = blank.scatter_add(0, templates[:, None].expand(-1, x.shape[1]), x)
+            count = (blank[:, 0] * 0).scatter_add(0, templates, torch.ones_like(x[:, 0]))
+        else:
+            w = line_valid.float()
+            total = blank.scatter_add(0, templates[:, None].expand(-1, x.shape[1]), x * w[:, None])
+            count = (blank[:, 0] * 0).scatter_add(0, templates, w)
         node = self.pool(total / count[:, None].clamp(min=1)) + self.row(rows.float())
         if layout is None:
             node = self.encoder(node)
@@ -651,32 +667,50 @@ class Templates(nn.Module):
 
 
 class Order(nn.Module):
-    def __init__(self, d, regions=17):
+    def __init__(self, d, regions=17, layers=3):
         super().__init__()
         self.pool = nn.Sequential(nn.Linear(d, d), nn.Tanh(), nn.Linear(d, 1))
         self.role = nn.Sequential(nn.Embedding(regions, d), nn.ReLU(), nn.LayerNorm(d))
-        self.fuse = nn.Linear(2 * d, d)
-        self.encoder = nn.ModuleList([BlockLayer(d, 8, rotary=True) for _ in range(3)])
+        self.fuse = nn.Linear(4 * d, d)
+        self.encoder = nn.ModuleList([BlockLayer(d, 8, rotary=True, block=BLOCK) for _ in range(layers)])
         self.goes_on, self.note_of, self.successor = PairHead(d), PairHead(d), PairHead(d)
+        self.role_head = nn.Linear(d, regions)
+        nn.init.zeros_(self.role_head.weight)
+        nn.init.zeros_(self.role_head.bias)
 
-    def forward(self, line_states, region_lines, line_region, region_roles, valid=None, seen=None, places=None, block_mask=None):
+    def forward(self, line_states, region_lines, line_region, region_roles, valid=None, seen=None, places=None, block_mask=None, opener=None, closer=None):
         """line_states (n, d), the lines in regions and each one's region (of m), the regions' roles -> region states
-        (m, d): each region's attention-pooled state and role. A pack's regions come padded (`valid`), with the blocks
-        each block sees (`seen`) and each region's place in its document (`places`)."""
+        (m, d): each region's opener, closer, attention-pooled state, and role. A pack's regions come padded (`valid`),
+        with the blocks each block sees (`seen`) and each region's place in its document (`places`)."""
         # `region_lines` None: every line given is in a region (the exported graph's input).
-        states, region = (line_states if region_lines is None else line_states[region_lines]).float(), line_region
+        states, region = (line_states if region_lines is None else line_states[region_lines]).float(), line_region.long()
         alpha = self.pool(states).squeeze(-1).float()
         # The regions' buffers made from a tensor of their shape (an exported graph reads the count of regions
         # from its input, not the one it was traced with).
         roles = self.role(region_roles)
+        if self.training and not torch.onnx.is_in_onnx_export():
+            # Mask 35% of input region-role embeddings during training so Order's RoPE transformer must infer
+            # and verify region roles from opener, closer, pooled line states, and document context.
+            keep = (torch.rand(roles.shape[0], 1, device=roles.device) >= 0.35).to(roles.dtype)
+            roles = roles * keep
         blank = roles.float() * 0
+        m = roles.shape[0]
         top = (blank[:, 0] - 1e4).scatter_reduce(0, region, alpha, reduce="amax")
         w = torch.exp(alpha - top[region])
         total = blank[:, 0].scatter_add(0, region, w)
         pooled = blank.scatter_add(0, region[:, None].expand(-1, states.shape[1]), w[:, None] * states) / total[:, None].clamp(min=1e-9)
-        x = self.fuse(torch.cat([pooled, roles], dim=-1))
+        if opener is None or closer is None:
+            k = states.shape[0]
+            if k == 0:
+                opener = closer = pooled * 0
+            else:
+                idx = torch.arange(k, device=states.device, dtype=torch.long)
+                first_at = torch.full((m,), k, device=states.device, dtype=torch.long).scatter_reduce(0, region, idx, reduce="amin", include_self=True)
+                last_at = torch.full((m,), -1, device=states.device, dtype=torch.long).scatter_reduce(0, region, idx, reduce="amax", include_self=True)
+                opener = torch.where((first_at < k)[:, None], states[first_at.clamp(max=k - 1)], 0.0)
+                closer = torch.where((last_at >= 0)[:, None], states[last_at.clamp(min=0)], 0.0)
+        x = self.fuse(torch.cat([opener.to(roles.dtype), closer.to(roles.dtype), pooled.to(roles.dtype), roles], dim=-1))
         # The regions padded to whole blocks (the engine pads them itself, `valid` its real ones).
-        m = x.shape[0]
         if valid is None:
             pad = (-m) % BLOCK
             x = F.pad(x, (0, 0, 0, pad))
@@ -863,12 +897,12 @@ class Text(nn.Module):
 
 
 class DocParser(nn.Module):
-    def __init__(self, own, text, d, row_width=0):
+    def __init__(self, own, text, d, row_width=0, order_layers=3):
         super().__init__()
         self.context, self.text = Context(), Text(text)
         self.detect = Detect(own + CONTEXT, self.text.dim, d)
         self.templates = Templates(d, row_width)
-        self.order = Order(d)
+        self.order = Order(d, layers=order_layers)
         self.headings, self.bodies = Construct(d), Construct(d)
 
 
@@ -876,10 +910,11 @@ def model_of(saved, text):
     """A fitted checkpoint's model, on the host, over the text model folder its training data was tokenized with (`text`): the parser's own width is what its weights read (Detect's input, the
     context's columns aside)."""
     state = saved["model"]
-    model = DocParser(state["detect.look.0.weight"].shape[1] - CONTEXT, text, saved["width"], saved.get("row_width", 0))
-    # (A checkpoint fitted before Order's pair heads had their far bias reads as one whose window holds every pair.)
+    model = DocParser(state["detect.look.0.weight"].shape[1] - CONTEXT, text, saved["width"], saved.get("row_width", 0),
+                      order_layers=saved.get("order_layers", 3))
+    # (A checkpoint fitted before Order's pair heads had their far bias or role_head reads as one with default zeros.)
     missing, unexpected = model.load_state_dict(state, strict=False)
-    if unexpected or any(not key.endswith(".far") for key in missing):
+    if unexpected or any(not (key.endswith(".far") or key.startswith("order.role_head.")) for key in missing):
         raise SystemExit(f"the checkpoint does not fit the model: missing {missing}, unexpected {unexpected}")
     return model
 
@@ -909,7 +944,7 @@ def page_mask(p):
 # order (on the packs' gold, 2026-11-14, 99.74% of successor and predecessor links). Every line of the page stays a
 # candidate, scored by its query and key alone beyond the window (with the head's `far` bias): no link is out of reach,
 # and the spatial network's cost is fixed a line, not its page's length.
-LINE_WINDOW = [32]
+LINE_WINDOW = [8]
 ORDER_WINDOW = [16]  # the regions either side, in reading order, an Order pair reads its pair term within (`PairHead`)
 
 
@@ -944,6 +979,20 @@ def upper(n, device):
     return UPPER[key]
 
 
+def detect_mask(p):
+    """Detect's document-stream local attention mask: each line sees lines of its own document in its `LINE_BLOCK`
+    block and the blocks either side; none where FlexAttention is off."""
+    if "attention" not in FLEX:
+        return None
+    if getattr(p, "detect_block_mask", None) is None:
+        doc, pos, n = p.line_doc, p.line_pos, p.line_doc.shape[0]
+        p.detect_block_mask = FLEX["mask"](
+            lambda b, h, q, kv: (doc[q] == doc[kv]) & ((pos[q] // LINE_BLOCK - pos[kv] // LINE_BLOCK).abs() <= 1),
+            None, None, n, n, device=doc.device, _compile=True,
+        )
+    return p.detect_block_mask
+
+
 def order_mask(p):
     """Order's block mask over a pack's regions: a region sees the regions of its own document in its block and the
     blocks either side (`BlockLayer`'s window), real ones only; none where FlexAttention is off."""
@@ -957,19 +1006,45 @@ def order_mask(p):
 
 
 def line_states(model, p):
-    """The pack's lines' states: Detect's over each page, given the stylesheet's (kept where those stages are fixed)."""
+    """The pack's lines' states: Detect's pre-layer across the document stream, the stylesheet across each document's
+    templates, then Detect's post-layer across the document stream (kept where those stages are fixed)."""
     if p.states is not None:
         return p.states
     features = model.context(p.own, p.line_doc, p.line_page, p.shape).to(torch.bfloat16)
     texts = model.text(p.tokens, p.token_lines, p.token_counts).to(torch.bfloat16)
-    return model.templates(model.detect(features, texts, p.b, p.anchors, p.z, p.lines, page_mask(p)), p.templates, p.template_rows, p.template_layout)
+    u = model.detect.embed(features, texts, p.b, p.anchors, p.z)
+    mask = detect_mask(p)
+    x = model.detect.run_layer(model.detect.pre, u, p.docs, p.line_pos, mask)
+    s = model.templates(x, p.templates, p.template_rows, p.template_layout)
+    return model.detect.run_layer(model.detect.post, s, p.docs, p.line_pos, mask)
 
 
-def region_states(model, p, states):
+def region_roles_of(model, p, states):
+    """The region roles passed into Order and its pair measures: during training, when Detect's line states are
+    available, Detect's own predicted region roles (summed marginal probabilities over each region's lines) on half
+    the regions so Order and Construct train on realistic Detect predictions rather than 100% oracle roles."""
+    roles = p.region_role
+    if model.training and states is not None and p.region_lines is not None:
+        with torch.no_grad():
+            line_logits = model.detect.role(states[p.region_lines]).float()
+            line_probs = F.softmax(line_logits, dim=-1).view(-1, CLASSES // 2, 2).sum(dim=-1)
+            m = roles.shape[0]
+            reg_probs = torch.zeros(m, CLASSES // 2, device=states.device, dtype=torch.float32)
+            reg_probs.scatter_add_(0, p.line_region.long()[:, None].expand(-1, CLASSES // 2), line_probs)
+            pred_roles = reg_probs[:, 1:].argmax(dim=-1) + 1
+            pred_roles = torch.where(p.region_valid & (roles > 0), pred_roles, roles)
+            use_pred = torch.rand(m, device=states.device) < 0.5
+            roles = torch.where(use_pred, pred_roles, roles)
+    return roles
+
+
+def region_states(model, p, states, roles=None):
     """The pack's regions' states, Order's (kept where Order is fixed too)."""
     if p.regions is not None:
         return p.regions
-    return model.order(states, p.region_lines, p.line_region, p.region_role, p.region_valid, p.seen, p.order_places, order_mask(p))
+    if roles is None:
+        roles = region_roles_of(model, p, states)
+    return model.order(states, p.region_lines, p.line_region, roles, p.region_valid, p.seen, p.order_places, order_mask(p))
 
 
 def keep_states(model, p, regions):
@@ -983,7 +1058,7 @@ def keep_states(model, p, regions):
             p.region_lines = p.line_region = p.region_role = p.seen = p.order_places = None
         else:
             p.states = states.to(torch.bfloat16)
-        p.own = p.tokens = p.token_lines = p.token_counts = p.shape = p.z = p.b = p.lines = p.templates = p.template_rows = p.template_layout = None
+        p.own = p.tokens = p.token_lines = p.token_counts = p.shape = p.z = p.b = p.lines = p.templates = p.template_rows = p.template_layout = p.detect_block_mask = p.line_pos = None
 
 
 KERNELS = {}  # the Triton kernels in use (`docparse_kernels`), each checked against its reference first (`check_kernels`)
@@ -1077,9 +1152,8 @@ LINK_PAIRS = ["pages"]  # the line links read page block by page block (`page_li
 def page_links(heads, states, boxes, paged):
     """The line-link heads (`heads`, by name) read page by page in batched passes: each batch's pages a padded block of
     their lines, its q·k scores one batched product on the tensor cores and its spatial term over every two places of
-    the block (`spatial`, recomputed in the backward, not kept), the padding masked. No pair is gathered and nothing
-    waits on the device: the pages' pairs are every two of their lines, a dense block each (the flat pairs' gathers and
-    scattered sums were most of a step's device time). Each batch and its heads' logits (its real lines against its
+    the block (`spatial`, recomputed in the backward, not kept), directional invalid links (`j < i` for successor,
+    `j > i` for predecessor) and padding masked to -1e4. Each batch and its heads' logits (its real lines against its
     row's places)."""
     out = []
     for batch in paged.batches:
@@ -1087,12 +1161,18 @@ def page_links(heads, states, boxes, paged):
         x, b, width = take(states, r), take(boxes, r).float(), r.shape[1]
         logits = {}
         places = torch.arange(width, device=x.device)
-        near = (places[:, None] - places[None, :]).abs() <= LINE_WINDOW[0]
+        diff = places[None, :] - places[:, None]
         for name, head in heads.items():
-            f = head.q(x) @ head.k(x).transpose(-1, -2) / x.shape[-1] ** 0.5
+            f = head.q(x) @ head.k(x).transpose(-1, -2) / head.link_dim ** 0.5
             term = torch.utils.checkpoint.checkpoint(page_term, head.r, b, use_reentrant=False)
+            if name == "successor":
+                near = (diff >= 0) & (diff <= LINE_WINDOW[0])
+                forbidden = (~batch.valid[:, None, :]) | (diff < 0)[None]
+            else:
+                near = (diff <= 0) & (diff >= -LINE_WINDOW[0])
+                forbidden = (~batch.valid[:, None, :]) | (diff > 0)[None]
             f = f.float() + torch.where(near, term.float(), head.far.float())
-            logits[name] = f.masked_fill(~batch.valid[:, None, :], -1e4).reshape(-1, width)[batch.valid_at]
+            logits[name] = f.masked_fill(forbidden, -1e4).reshape(-1, width)[batch.valid_at]
         out.append((batch, logits))
     return out
 
@@ -1110,17 +1190,19 @@ def run(model, p, heads):
         if links and LINK_PAIRS[0] == "flat" and "attention" in FLEX:
             # Compiled, the pairs flat: each pair's product and spatial term read straight off the lines (Inductor
             # gathers inside its kernels), one call for every page, no loop over the pages' batches.
-            x, scale = states, states.shape[-1] ** 0.5
+            x = states
             for name, head in links.items():
                 q, k = head.q(x), head.k(x)
                 lp_i, lp_j = flat_pairs(p)[:2]
                 near = (lp_i.long() - lp_j.long()).abs() <= LINE_WINDOW[0]
-                out[f"flat_{name}"] = pair_dot(q, k, lp_i, lp_j) / scale + torch.where(near, spatial_term(head, p.b, lp_i, lp_j), head.far)
+                out[f"flat_{name}"] = pair_dot(q, k, lp_i, lp_j) / head.link_dim ** 0.5 + torch.where(near, spatial_term(head, p.b, lp_i, lp_j), head.far)
         elif links:
             out["links"] = page_links(links, states, p.b, p.lines)
     if heads - LINES:
-        regions = region_states(model, p, states)
-        measured = pair_measures(p) if PAIRS.keys() & heads else None
+        roles = None if p.regions is not None else region_roles_of(model, p, states)
+        regions = region_states(model, p, states, roles)
+        out["region_role"] = model.order.role_head(regions).float()
+        measured = pair_measures(p, roles) if PAIRS.keys() & heads else None
         for name in PAIRS.keys() & heads:
             out[name] = getattr(model.order, PAIRS[name])(regions, (p.pair_i, p.pair_j, measured))
         for name, construct in (("heading", model.headings), ("body", model.bodies)):
@@ -1147,12 +1229,38 @@ def two_way(flag, gold, w, positive=1.0):
 
 def role_loss(role, gold, free, w):
     """Each line's role against its gold; a line `free` against any of `UNMARKED`, opening or not as the gold says, leaning to text:
-    with nothing holding it to text a plain paragraph drifts to a list item."""
+    with nothing holding it to text a plain paragraph drifts to a list item. Also supervises the factored region-type marginal
+    and opening probability that `reader.rs` (`marginal`, `vote`) decodes directly."""
     log = F.log_softmax(role, dim=1)
     g = gold.clamp(min=0)
     allowed = log.gather(1, torch.stack([region * 2 + g % 2 for region in UNMARKED], dim=1))
     held = torch.where(free, torch.logsumexp(allowed, dim=1) + TEXT_PULL * allowed[:, 0], log.gather(1, g[:, None])[:, 0])
-    return -(held * w).sum()
+    paired = log.view(-1, CLASSES // 2, 2)
+    region_log = torch.logsumexp(paired, dim=2)
+    open_log = torch.logsumexp(paired[:, 1:, :], dim=1)
+    region_held = torch.where(free, torch.logsumexp(region_log[:, list(UNMARKED)], dim=1) + TEXT_PULL * region_log[:, UNMARKED[0]],
+                              region_log.gather(1, (g // 2)[:, None])[:, 0])
+    open_held = open_log.gather(1, (g % 2)[:, None])[:, 0]
+    return -((held + 0.25 * (region_held + open_held)) * w).sum()
+
+
+def region_role_loss(logits, p):
+    """Order's document-level region role head supervised across all packs: exact gold role where known, and marginal
+    UNMARKED (`text`, `list_item`, `quote` with `TEXT_PULL`) on partial packs' unmarked body regions."""
+    if getattr(p, "region_role", None) is None:
+        return torch.tensor(0.0, device=logits.device)
+    valid = p.region_valid & (p.region_role > 0)
+    log = F.log_softmax(logits.float(), dim=-1)
+    g = p.region_role.clamp(min=0).long()
+    has_partial = any(t.partial.any() for t in getattr(p, "body", None) or ())
+    if has_partial and getattr(p, "free", None) is not None and getattr(p, "region_lines", None) is not None:
+        reg_free = torch.zeros(g.shape[0], dtype=torch.int32, device=logits.device)
+        reg_free.scatter_reduce_(0, p.line_region.long(), p.free[p.region_lines].int(), reduce="amax", include_self=False)
+        unmarked_log = torch.logsumexp(log[:, list(UNMARKED)], dim=-1) + TEXT_PULL * log[:, UNMARKED[0]]
+        held = torch.where(reg_free > 0, unmarked_log, log.gather(1, g[:, None])[:, 0])
+    else:
+        held = log.gather(1, g[:, None])[:, 0]
+    return -(held * p.w.goes_on * valid.float()).sum()
 
 
 def tree_loss(name, p, s, g, parent, sibling, sibling_from, gap, upper):
@@ -1168,6 +1276,37 @@ def tree_loss(name, p, s, g, parent, sibling, sibling_from, gap, upper):
     left = torch.where(known, -torch.logsumexp(log.masked_fill(~among, float("-inf")), dim=-1), 0.0)
     return {f"{name}_parent": mean(ce(p.float().masked_fill(upper, -1e4), parent), parent != -100),
             f"{name}_gap": mean(ce(g.float(), gap, label_smoothing=0.01), gap != -100), f"{name}_sibling": mean(left, known)}
+
+
+def distill_loss(student_out, teacher_out, p, temp=2.0):
+    """KL distillation from a frozen wider teacher (`--distill`) across role, flags, links, region pairs, and trees."""
+    t2 = temp * temp
+    kl = lambda s, t, mask=None: F.kl_div(F.log_softmax(s.float() / temp, dim=-1), F.softmax(t.detach().float() / temp, dim=-1), reduction="none").sum(-1)
+    total = torch.tensor(0.0, device=DEVICE)
+    if "role" in student_out and "role" in teacher_out:
+        total = total + (kl(student_out["role"], teacher_out["role"]) * p.w.role).sum() * t2
+        s_f, t_f = student_out["flags"].float(), teacher_out["flags"].detach().float()
+        for col, name in enumerate(("marked", "start")):
+            if name in student_out["heads"]:
+                total = total + (F.binary_cross_entropy_with_logits(s_f[:, col], torch.sigmoid(t_f[:, col]), reduction="none") * getattr(p.w, name)).sum()
+    if "links" in student_out and "links" in teacher_out:
+        for (batch, s_l), (_, t_l) in zip(student_out["links"], teacher_out["links"]):
+            for name in s_l:
+                total = total + (kl(s_l[name], t_l[name]) * getattr(batch, f"w_{name}")).sum() * t2
+    if "region_role" in student_out and "region_role" in teacher_out:
+        total = total + (kl(student_out["region_role"], teacher_out["region_role"]) * p.w.goes_on * p.region_valid.float()).sum() * t2
+    for name in ("heading", "body"):
+        if name in student_out and name in teacher_out:
+            for t, (sp, ss, sg), (tp, ts, tg) in zip(getattr(p, name), student_out[name], teacher_out[name]):
+                later = upper(t.valid.shape[1], t.valid.device)
+                known_p = (t.parent != -100).float()
+                known_s = (t.sibling != -100).float()
+                known_g = (t.gap != -100).float()
+                mean = lambda loss, k: (loss * k / k.sum(-1, keepdim=True).clamp(min=1)).sum() * t2
+                total = total + mean(kl(sp.float().masked_fill(later, -1e4), tp.float().masked_fill(later, -1e4)), known_p)
+                total = total + mean(kl(ss.float().masked_fill(later, -1e4), ts.float().masked_fill(later, -1e4)), known_s)
+                total = total + mean(kl(sg, tg), known_g)
+    return 0.5 * total
 
 
 def losses(out, p):
@@ -1187,6 +1326,8 @@ def losses(out, p):
                 parts[name] = sum(link_loss(f[name], getattr(batch, name), getattr(batch, f"w_{name}")) for batch, f in out["links"])
     for name in PAIRS.keys() & heads:
         parts[name] = row_loss(out[name], p.pair_i, getattr(p, f"{name}_pair"), getattr(p.w, name))
+    if "region_role" in out:
+        parts["region_role"] = 0.5 * region_role_loss(out["region_role"], p)
     for name in ("heading", "body"):
         if name in heads:
             for t, scores in zip(getattr(p, name), out[name]):
@@ -1409,9 +1550,11 @@ def main():
     parser.add_argument("packs")
     parser.add_argument("out")
     parser.add_argument("--width", type=int, default=None)  # --init's own where not given, else 256
+    parser.add_argument("--order-layers", type=int, default=None)  # Order transformer depth (default: 2 for <=128, else 3)
     # A fitted checkpoint to start from (its weights where their shapes match, its feature statistics), at a tenth of the
     # learning rate and a short warm-up: a gold or label change refits in a few epochs, not ten from nothing.
     parser.add_argument("--init")
+    parser.add_argument("--distill", default=None)  # a wider teacher checkpoint (e.g. w256w) to distil into a fast t1 student
     parser.add_argument("--reset", action="store_true")
     parser.add_argument("--lr", type=float, default=None)  # one document a step's; a pack's times the root of its documents
     # Muon (Jordan et al. 2024; torch.optim.Muon) for the transformer layers' matrices, AdamW for the rest; or AdamW alone.
@@ -1487,7 +1630,9 @@ def main():
     row_width = manifest["row_width"]
     # A fit from a checkpoint is of the checkpoint's width (its tensors would not fit another's).
     args.width = args.width or (start["width"] if start else 256)
-    model = DocParser(manifest["width"], manifest["text"], args.width, row_width).to(DEVICE)
+    if args.order_layers is None:
+        args.order_layers = start.get("order_layers", 2 if args.width <= 128 else 3) if start else (2 if args.width <= 128 else 3)
+    model = DocParser(manifest["width"], manifest["text"], args.width, row_width, order_layers=args.order_layers).to(DEVICE)
     if start:
         own = model.state_dict()
         kept = {k: v for k, v in start["model"].items() if k in own and own[k].shape == v.shape and not (args.reset and k.split(".")[0] in trained)}
@@ -1496,6 +1641,11 @@ def main():
         print(f"started from {args.init}: {len(kept)} tensors kept, {len(fresh)} new: {sorted({'.'.join(k.split('.')[:2]) for k in fresh})[:12]}", flush=True)
     for stage in set(STAGES) - trained:
         getattr(model, stage).requires_grad_(False)
+    teacher = None
+    if args.distill:
+        teacher_saved = torch.load(args.distill, map_location="cpu", weights_only=False)
+        teacher = model_of(teacher_saved, manifest["text"]).to(DEVICE).eval().requires_grad_(False)
+        print(f"distilling from teacher {args.distill} (width {teacher_saved['width']})", flush=True)
     ema = copy.deepcopy(model).requires_grad_(False) if args.ema else None
     if args.compile:
         # The layers' own CUDA graphs only where the whole step is not one (`--compile-step`, below).
@@ -1599,7 +1749,15 @@ def main():
     previous_line = None  # the line heads' loss the epoch before (`--freeze`)
     # Each pack's loss at its last step, read once an epoch; a pack not yet stepped counts as hard.
     last_loss = torch.full((len(train),), float("inf"), device=DEVICE)
-    stepped = lambda m, q, h: losses(run(m, q, h), q)
+    def step_fn(m, q, h):
+        out = run(m, q, h)
+        parts = losses(out, q)
+        if teacher is not None:
+            with torch.no_grad():
+                t_out = run(teacher, q, h)
+            parts["distill"] = distill_loss(out, t_out, q)
+        return parts
+    stepped = step_fn
     if args.compile_step and args.compile and DEVICE == "cuda":
         # With CUDA graphs, the whole step's forward and backward each one graph a pack's shapes, replayed every epoch:
         # a step's thousands of launches one (the layers' own graphs give way to it, `compiled`).
@@ -1633,6 +1791,7 @@ def main():
             # graph's capture would hold them as allocations that are not its outputs.
             if "attention" in FLEX:
                 page_mask(q)
+                detect_mask(q)
                 if q.region_valid.shape[0] and heads & q.has - LINES:
                     order_mask(q)
             if args.cudagraphs:
@@ -1676,7 +1835,8 @@ def main():
                 continue
             # The average moved every fourth step by the four steps' decay (a pass over the weights a step saved).
             if averaged and step % 4 == 3:
-                torch._foreach_lerp_([e for e, _ in averaged], [q for _, q in averaged], 1 - min(args.ema, (1 + step) / (10 + step)) ** 4)
+                ema_step = step + 1000 if start and not args.reset else step
+                torch._foreach_lerp_([e for e, _ in averaged], [q for _, q in averaged], 1 - min(args.ema, (1 + ema_step) / (10 + ema_step)) ** 4)
             for name, v in parts.items():
                 totals[name] = totals.get(name, 0.0) + v.detach()
             step += 1
@@ -1741,8 +1901,8 @@ def main():
             state = {k: (SPARSE["prune"](v.detach()) if k in SPARSE.get("names", ()) else v.detach()).to("cpu", copy=True)
                      for k, v in kept_model.state_dict().items()}
             saving = [t for t in saving if t.is_alive()]
-            saving.append(threading.Thread(target=torch.save, args=({"model": state,
-                                           "width": args.width, "row_width": row_width, "epoch": epoch + 1}, os.path.join(args.out, "docparser.pt"))))
+            saving.append(threading.Thread(target=torch.save, args=({"model": state, "width": args.width,
+                                           "order_layers": args.order_layers, "row_width": row_width, "epoch": epoch + 1}, os.path.join(args.out, "docparser.pt"))))
             for t in saving[:-1]:
                 t.join()
             saving[-1].start()
@@ -1795,76 +1955,41 @@ def roles(argv):
     print(f"roles of {len(rows)} development documents -> {out}", flush=True)
 
 
-class ContextDocuments(nn.Module):
-    """`Context` over documents' lines end to end, as a pack's are read (`docs` each line's document, `shape` each
-    document's), as the engine runs it over the documents it reads at once."""
+class DetectFull(nn.Module):
+    """Fused document-stream Detect + Templates + line head projections (`detect.onnx`): runs pre-template local
+    RoPE attention, stylesheet template pooling/attention, post-template local RoPE attention, and outputs line states,
+    roles, flags, and pre-scaled link queries and keys."""
 
-    def __init__(self, context):
-        super().__init__()
-        self.context = context
-
-    def forward(self, own, docs, pages, shape):
-        return self.context(own, docs, pages, shape)
-
-
-class DetectPages(nn.Module):
-    """Detect's encoder over a document's pages in one call, as the engine runs it: the pages a batch, each padded to
-    the longest (`valid` its real lines), as the fit's page batches read them."""
-
-    def __init__(self, detect):
+    def __init__(self, detect, templates):
         super().__init__()
         self.detect = detect
-
-    def forward(self, features, text, boxes, anchors, t0, valid):
-        x = self.detect.embed(features, text, boxes, anchors, t0)
-        for layer in self.detect.encoder:
-            x = layer(x, valid)
-        return x
-
-
-class StylesheetDocuments(nn.Module):
-    """The templates over documents' lines end to end, as a pack's are read: every line's state given its template's
-    (`templates` numbered across the documents, `rows` theirs end to end), each document's templates read together
-    (`at` each document's templates a row of their places, padded; `valid` its real places; `flat` their places in
-    the flat rows)."""
-
-    def __init__(self, templates):
-        super().__init__()
         self.templates = templates
 
-    def forward(self, states, templates, rows, at, valid, flat):
-        return self.templates(states, templates, rows, (at, valid, flat))
-
-
-class LinesPages(nn.Module):
-    """Detect's heads over a document's pages in one call, their states the stylesheet's, the pages padded as
-    `DetectPages` takes them: each line's role and its two flags, and of the successor and predecessor heads every two
-    lines' query-key score on each page (one batched product a head). The spatial term of the pairs within the window
-    is `LinesSpatial`'s; the far bias the pairs beyond take is `docparse.json`'s (`line_far`). The engine adds them, as
-    the fit does."""
-
-    def __init__(self, detect):
-        super().__init__()
-        self.detect = detect
-
-    def forward(self, states, valid):
+    def forward(self, features, text, boxes, anchors, t0, valid, templates, rows):
         d = self.detect
-        links = [(head.q(states) @ head.k(states).transpose(-1, -2) / states.shape[-1] ** 0.5).masked_fill(~valid[:, None, :], -1e4)
-                 for head in (d.successor, d.predecessor)]
-        return links[0], links[1], d.role(states), d.flags(states)
+        u = d.embed(features, text, boxes, anchors, t0)
+        x = d.pre(u, valid)
+        s = self.templates(x, templates, rows, line_valid=valid)
+        out = d.post(s, valid)
+        sq = d.successor.q(out) * (d.successor.link_dim ** -0.5)
+        sk = d.successor.k(out)
+        pq = d.predecessor.q(out) * (d.predecessor.link_dim ** -0.5)
+        pk = d.predecessor.k(out)
+        return out, d.role(out), d.flags(out), sq, sk, pq, pk
 
 
 class LinesSpatial(nn.Module):
-    """The line heads' spatial term over the pairs within the window (`pair_i`, `pair_j`: each line and the lines within
-    `LINE_WINDOW` of it on its page), of the successor and the predecessor."""
+    """The line heads' spatial term over forward same-page pairs (`0 <= pair_j - pair_i <= LINE_WINDOW`):
+    `successor` scores `(pair_i, pair_j)` and `predecessor` scores `(pair_j, pair_i)` to match `page_links`."""
 
     def __init__(self, detect):
         super().__init__()
         self.detect = detect
 
     def forward(self, boxes, pair_i, pair_j):
-        m = measures(boxes[pair_i], boxes[pair_j])
-        return self.detect.successor.r(m).squeeze(-1), self.detect.predecessor.r(m).squeeze(-1)
+        ms = measures(boxes[pair_i], boxes[pair_j])
+        mp = measures(boxes[pair_j], boxes[pair_i])
+        return self.detect.successor.r(ms).squeeze(-1), self.detect.predecessor.r(mp).squeeze(-1)
 
 
 class TreeNodes(nn.Module):
@@ -1884,29 +2009,26 @@ class TreeNodes(nn.Module):
 
 
 class OrderDocument(nn.Module):
-    """Order over a document's regions: the lines in regions and each one's region, the regions' roles -> the
-    regions' states and their two links."""
+    """Order over a document's regions: the lines in regions and each one's region, opener and closer line states,
+    the regions' roles, and filtered candidate pair lists for `goes_on` and `note_of` -> the regions' states, their
+    two links, and Order's document-level region role logits."""
 
     def __init__(self, order):
         super().__init__()
         self.order = order
 
-    def forward(self, line_states, line_region, region_roles, region_valid, region_boxes, region_pages, pair_i, pair_j, pair_match):
-        regions = self.order(line_states, None, line_region, region_roles, region_valid)
-        pairs = (pair_i, pair_j, region_pairs(region_boxes, region_pages, region_roles, pair_i, pair_j, pair_match))
-        return (regions, *self.order.goes_on.parts(regions, pairs), *self.order.note_of.parts(regions, pairs),
-                *self.order.successor.parts(regions, pairs))
+    def forward(self, line_states, line_region, opener, closer, region_roles, region_valid, region_boxes, region_pages,
+                goes_i, goes_j, note_i, note_j, note_match):
+        regions = self.order(line_states, None, line_region, region_roles, region_valid, opener=opener, closer=closer)
+        goes_pairs = (goes_i, goes_j, region_pairs(region_boxes, region_pages, region_roles, goes_i, goes_j, torch.zeros_like(goes_i, dtype=torch.bool)))
+        note_pairs = (note_i, note_j, region_pairs(region_boxes, region_pages, region_roles, note_i, note_j, note_match))
+        return (regions, *self.order.goes_on.parts(regions, goes_pairs), *self.order.note_of.parts(regions, note_pairs), self.order.role_head(regions))
 
 
 def export(argv):
-    """python docparse.py export CHECKPOINT TEXT OUT_DIR: the fitted stages as ONNX graphs the engine runs (context.onnx a
-    document at a time: what Detect reads of its lines, their texts' vectors read by the engine off the text model's
-    folder, which docparse.json names; detect.onnx a page at a time;
-    order.onnx a document; headings.onnx and bodies.onnx a tree's nodes), docparse.json (the sizes, the regions and
-    the text model's folder; the features' scales are the parser's own, `doc::scale`)."""
-    # `--order-window`: the Order window the export names (`ORDER_WINDOW`), as wide as every pair for a checkpoint fitted
-    # before it had one.
-    # `--line-window` likewise, for a checkpoint fitted before the line heads had one.
+    """python docparse.py export CHECKPOINT TEXT OUT_DIR: the fitted stages as ONNX graphs the engine runs (detect.onnx
+    a document at a time: pre-layer, stylesheet, post-layer, heads; spatial.onnx for near line pairs; order.onnx a
+    document; headings.onnx and bodies.onnx a tree's nodes) and docparse.json."""
     for flag, window in (("--order-window", ORDER_WINDOW), ("--line-window", LINE_WINDOW)):
         if flag in argv:
             at = argv.index(flag)
@@ -1921,53 +2043,46 @@ def export(argv):
     os.makedirs(out, exist_ok=True)
     n, m, k = 12, 5, 9
     with torch.no_grad():
-        # What Detect reads of a document's lines (`Context`) and of their texts (`Text`), a document at a time.
-        docs = torch.arange(n) // 6
-        torch.onnx.export(ContextDocuments(model.context), (torch.randint(-127, 128, (n, width - CONTEXT), dtype=torch.int8), docs, torch.arange(n) // 4,
-                                                            torch.randint(-127, 128, (2, 4), dtype=torch.int8)),
-                          os.path.join(out, "context.onnx"), input_names=["own", "docs", "pages", "shape"], output_names=["features"],
-                          dynamic_axes={"own": {0: "lines"}, "docs": {0: "lines"}, "pages": {0: "lines"}, "shape": {0: "documents"}, "features": {0: "lines"}},
-                          opset_version=18, dynamo=False)
-        pages, length = 3, 4
-        paged = lambda *shape: {0: "pages", 1: "lines"}
-        valid = torch.arange(length)[None, :] < torch.tensor([4, 2, 3])[:, None]
-        torch.onnx.export(DetectPages(model.detect), (torch.randn(pages, length, width), torch.randn(pages, length, text_dim), torch.rand(pages, length, 4),
-                                                      torch.randint(0, ANCHORS, (pages, length)), torch.rand(pages, length, T0), valid),
-                          os.path.join(out, "detect.onnx"), input_names=["features", "text", "boxes", "anchors", "t0", "valid"], output_names=["states"],
-                          dynamic_axes={name: paged() for name in ("features", "text", "boxes", "anchors", "t0", "valid", "states")}, opset_version=18, dynamo=False)
-        templates = 4
-        templates = 4
-        at = torch.tensor([[0, 1, 0], [2, 3, 0]])
-        torch.onnx.export(StylesheetDocuments(model.templates), (torch.randn(n, d), torch.arange(n) % templates, torch.randn(templates, model.templates.row_width),
-                                                                 at, torch.tensor([[True, True, False], [True, True, False]]), torch.tensor([0, 1, 3, 4])),
-                          os.path.join(out, "stylesheet.onnx"), input_names=["states", "templates", "rows", "at", "valid", "flat"], output_names=["styled"],
-                          dynamic_axes={"states": {0: "lines"}, "templates": {0: "lines"}, "rows": {0: "templates"}, "at": {0: "documents", 1: "places"},
-                                        "valid": {0: "documents", 1: "places"}, "flat": {0: "templates"}, "styled": {0: "lines"}}, opset_version=18, dynamo=False)
-        torch.onnx.export(LinesPages(model.detect), (torch.randn(pages, length, d), valid),
-                          os.path.join(out, "lines.onnx"), input_names=["states", "valid"], output_names=["successor", "predecessor", "role", "flags"],
-                          dynamic_axes={"states": paged(), "valid": paged(), "role": paged(), "flags": paged(),
-                                        "successor": {0: "pages", 1: "lines", 2: "lines"}, "predecessor": {0: "pages", 1: "lines", 2: "lines"}},
+        l_pad, tmpl = 2 * LINE_BLOCK, 4
+        valid_lines = torch.arange(l_pad) < l_pad - 5
+        torch.onnx.export(DetectFull(model.detect, model.templates),
+                          (torch.randn(l_pad, width), torch.randn(l_pad, text_dim), torch.rand(l_pad, 4),
+                           torch.randint(0, ANCHORS, (l_pad,)), torch.rand(l_pad, T0), valid_lines,
+                           torch.randint(0, tmpl, (l_pad,)), torch.randn(tmpl, model.templates.row_width)),
+                          os.path.join(out, "detect.onnx"),
+                          input_names=["features", "text", "boxes", "anchors", "t0", "valid", "templates", "rows"],
+                          output_names=["states", "role", "flags", "succ_q", "succ_k", "pred_q", "pred_k"],
+                          dynamic_axes={name: {0: "lines"} for name in
+                                        ("features", "text", "boxes", "anchors", "t0", "valid", "templates",
+                                         "states", "role", "flags", "succ_q", "succ_k", "pred_q", "pred_k")}
+                                       | {"rows": {0: "templates"}},
                           opset_version=18, dynamo=False)
         pair_i, pair_j = torch.arange(n).repeat_interleave(3).clamp(max=n - 1), (torch.arange(3 * n) % n)
         torch.onnx.export(LinesSpatial(model.detect), (torch.rand(n, 4), pair_i, pair_j),
                           os.path.join(out, "spatial.onnx"), input_names=["boxes", "pair_i", "pair_j"], output_names=["successor", "predecessor"],
                           dynamic_axes={"boxes": {0: "lines"}, "pair_i": {0: "pairs"}, "pair_j": {0: "pairs"}, "successor": {0: "pairs"}, "predecessor": {0: "pairs"}},
                           opset_version=18, dynamo=False)
-        pairs = 7
+        goes_pairs, note_pairs = 7, 5
         m = 2 * BLOCK  # the engine pads the regions to whole blocks
         boxes = torch.rand(m, 4)
         boxes[:, 2:] = boxes[:, :2] + 0.1
         valid = torch.arange(m) < m - 5
-        torch.onnx.export(OrderDocument(model.order), (torch.randn(k, d), torch.randint(0, m - 5, (k,)), torch.randint(0, 17, (m,)), valid, boxes,
-                                                       torch.randint(0, 3, (m,)), torch.randint(0, m, (pairs,)), torch.randint(0, m, (pairs,)),
-                                                       torch.zeros(pairs, dtype=torch.bool)),
+        torch.onnx.export(OrderDocument(model.order),
+                          (torch.randn(k, d), torch.randint(0, m - 5, (k,)), torch.randn(m, d), torch.randn(m, d),
+                           torch.randint(0, 17, (m,)), valid, boxes, torch.randint(0, 3, (m,)),
+                           torch.randint(0, m, (goes_pairs,)), torch.randint(0, m, (goes_pairs,)),
+                           torch.randint(0, m, (note_pairs,)), torch.randint(0, m, (note_pairs,)), torch.zeros(note_pairs, dtype=torch.bool)),
                           os.path.join(out, "order.onnx"),
-                          input_names=["line_states", "line_region", "region_roles", "region_valid", "region_boxes", "region_pages", "pair_i", "pair_j", "pair_match"],
-                          output_names=["regions"] + [f"{head}_{part}" for head in ("goes_on", "note_of", "successor") for part in ("q", "k", "r")],
-                          dynamic_axes={"line_states": {0: "lines"}, "line_region": {0: "lines"}, "region_roles": {0: "regions"},
-                                        "region_valid": {0: "regions"}, "region_boxes": {0: "regions"}, "region_pages": {0: "regions"}, "pair_i": {0: "pairs"},
-                                        "pair_j": {0: "pairs"}, "pair_match": {0: "pairs"}, "regions": {0: "regions"},
-                                        **{f"{head}_{part}": {0: "pairs" if part == "r" else "regions"} for head in ("goes_on", "note_of", "successor") for part in ("q", "k", "r")}},
+                          input_names=["line_states", "line_region", "opener", "closer", "region_roles", "region_valid", "region_boxes", "region_pages",
+                                       "goes_i", "goes_j", "note_i", "note_j", "note_match"],
+                          output_names=["regions"] + [f"{head}_{part}" for head in ("goes_on", "note_of") for part in ("q", "k", "r")] + ["region_logits"],
+                          dynamic_axes={"line_states": {0: "lines"}, "line_region": {0: "lines"}, "opener": {0: "regions"}, "closer": {0: "regions"},
+                                        "region_roles": {0: "regions"}, "region_valid": {0: "regions"}, "region_boxes": {0: "regions"}, "region_pages": {0: "regions"},
+                                        "goes_i": {0: "goes_pairs"}, "goes_j": {0: "goes_pairs"},
+                                        "note_i": {0: "note_pairs"}, "note_j": {0: "note_pairs"}, "note_match": {0: "note_pairs"},
+                                        "regions": {0: "regions"}, "region_logits": {0: "regions"},
+                                        "goes_on_q": {0: "regions"}, "goes_on_k": {0: "regions"}, "goes_on_r": {0: "goes_pairs"},
+                                        "note_of_q": {0: "regions"}, "note_of_k": {0: "regions"}, "note_of_r": {0: "note_pairs"}},
                           opset_version=18, dynamo=False)
         for name, construct in (("headings", model.headings), ("bodies", model.bodies)):
             torch.onnx.export(TreeNodes(construct), (torch.randn(m, d), torch.randn(m, d), torch.randint(0, 10, (m,)), torch.randint(-1, 5, (m,)),
@@ -1984,6 +2099,7 @@ def export(argv):
              for name, construct in (("headings", model.headings), ("bodies", model.bodies))}
     json.dump({"width": int(width - CONTEXT), "text_dim": int(text_dim), "d": int(d), "row_width": int(model.templates.row_width), "classes": CLASSES, "regions": REGIONS,
                "text": os.path.abspath(text_model), "trees": trees, "line_window": LINE_WINDOW[0], "order_window": ORDER_WINDOW[0],
+               "line_block": LINE_BLOCK, "link_dim": int(model.detect.successor.link_dim), "order_layers": len(model.order.encoder),
                "order_far": {head: float(getattr(model.order, head).far) for head in ("goes_on", "note_of", "successor")},
                "line_far": [float(model.detect.successor.far), float(model.detect.predecessor.far)], "epoch": saved.get("epoch")},
               open(os.path.join(out, "docparse.json"), "w", encoding="utf-8"))

@@ -13,7 +13,7 @@ readers of the code, 2026-11-07).
    for later" only where no such input can reproduce both.
 3. **Proof.** `structure-gold digest STORE OUT` (no grading) before and after, then `fc /b` on the two files. With DOC on,
    identical means differing only on the 42 documents DOC already reads differently from run to run (LATER item 5).
-4. **Other sessions** edit `decide/`, `transition/`, `legal-pdf-support` and `native/a2aj-gold`. Before a unit moves or
+4. **Other sessions** edit `decide/`, `transition/`, `legal-pdf-support` and `benchmarks/local-data/a2aj-gold` (the private benchmarks repo). Before a unit moves or
    rewrites one of their files, check `ListAgents`. Land each stage's move in one commit.
 
 ## Where it stands (2026-11-08)
@@ -23,7 +23,7 @@ Byte-identical work ends here; the right changes that move bytes come next.
   the joint solve's forest, the beam and the ranker. The cache fingerprints cover every stage crate (legal-pdf-parser
   704997d; the split had left them naming two).
 - Partly: unit 7 (one `note_number`; the tagger reads the regions from the contract), unit 10 (the contract crate; 42
-  `use super::*` remain and `Fences` is one struct), unit 12 (`native/a2aj-gold` is a harness crate).
+  `use super::*` remain and `Fences` is one struct), unit 12 (`benchmarks/local-data/a2aj-gold` (the private benchmarks repo) is a harness crate).
 - The byte-identical cut: the parser's code, counted with every file put through rustfmt's default layout, is 7.1%
   smaller than at 574a64c (53,115 -> 49,367 lines). No dead code is left and copied code is about 400 lines; the rest of
   the cut is in the merges below, which move bytes.
@@ -160,7 +160,7 @@ stage, hashed identical.
 
 ### 12. Cache per stage; harness crates; one feature set (decoupling steps 6-8)
 Each stage's cached output under its own version; the node crate's harness bins (`pinpoint-corpus`, `a2aj_corpus`,
-`courtlistener-structure`, ...) into harness crates as `native/a2aj-gold` was; `cargo hakari` workspace-hack in place of
+`courtlistener-structure`, ...) into harness crates as `benchmarks/local-data/a2aj-gold` (the private benchmarks repo) was; `cargo hakari` workspace-hack in place of
 the hand-added `syn` line. Measure build times before and after (decoupling step 1 and 9).
 
 ### 13. The walker readers (non-default settings only)

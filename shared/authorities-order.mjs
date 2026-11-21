@@ -83,8 +83,19 @@ const tabNumber = (settings, tab) => {
  *  its source gives, a parallel report or a CanLII ID. A case's style of cause and a statute's title are
  *  italic: `italic` is the length of that lead, read from where the brief's citation span begins and its
  *  core citation starts. */
-function authorityCitation(draft, authority) {
-  const cites = draft.units.flatMap((unit) => unit.occurrenceIds.map((id) => draft.occurrences[id]))
+/** Each authority's citations in a draft's brief, in the brief's order: read once where every authority's citation
+ *  is asked for (a list of 120 authorities read every unit of the brief for each). */
+function authorityCitations(draft) {
+  const cited = new Map();
+  for (const unit of draft.units) for (const id of unit.occurrenceIds) {
+    const occurrence = draft.occurrences[id];
+    if (occurrence && occurrence.kind !== "reference")
+      (cited.get(occurrence.authorityId) ?? cited.set(occurrence.authorityId, []).get(occurrence.authorityId)).push(occurrence);
+  }
+  return cited;
+}
+function authorityCitation(draft, authority, byAuthority) {
+  const cites = byAuthority ? byAuthority.get(authority.id) ?? [] : draft.units.flatMap((unit) => unit.occurrenceIds.map((id) => draft.occurrences[id]))
     .filter((occurrence) => occurrence?.authorityId === authority.id && occurrence.kind !== "reference");
   // "R. v. Oakes" (a source's title) and "R v Oakes" (the brief) are one name, and "(2016) ABQB 16"
   // and "2016 ABQB 16" one citation.
@@ -151,4 +162,4 @@ function authorityCitation(draft, authority) {
   return { text, italic: ["case", "legislation"].includes(authority.kind) ? led : 0, lead: led, cited };
 }
 
-export { authorityCitation, authorityProcedure, tabLabel, tabNumber, tabReference };
+export { authorityCitation, authorityCitations, authorityProcedure, tabLabel, tabNumber, tabReference };

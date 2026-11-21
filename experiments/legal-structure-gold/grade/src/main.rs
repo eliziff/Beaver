@@ -9,6 +9,11 @@
 //! each source's parsed structure and pages, to compare two builds' parses. Every core grades unless
 //! STRUCTURE_GOLD_THREADS says otherwise.
 //!
+//! The oracle (the gold's answers given, which must grade 1.0 on every layer: what it misses is the labels', the
+//! decoding's or the writer's, never a model's): `labels STORE OUT`, then `grade STORE` with LEGALPDF_DOC_GOLD=OUT and
+//! LEGALPDF_DOC_ORACLE set, both with STRUCTURE_GOLD_GOLD_LINES set (the gold's own lines the parser's input, so the
+//! extraction's differences from the gold's text are not in it); without it, the same on the extraction's lines.
+//!
 //!   structure-gold inputs STORE    each gold's PDF read as a parse of this build reads it, through
 //!       the product's caches, into the inputs folder under <build identity>/; the gold is aligned to
 //!       whatever lines this build reads, never chosen by them
@@ -38,7 +43,11 @@
 //!       prefix a line) in turn.
 //!   structure-gold selfcheck STORE self|agree [--run R] [--split S] [--worst a,b]
 //!       exports Rust boundary features and fixed-gold targets, excluding test.
+// The citation engine's data (legal-citations-data): this program runs the citation engine, whose data the program supplies.
+use legal_citations_data as _;
+use legal_citations as _;
 mod alignment;
+mod doc_targets;
 mod footnotes;
 mod gold;
 mod labels;
@@ -175,21 +184,21 @@ fn sources_where(store: &Path, wanted: impl Fn(&str) -> bool + Sync) -> Result<V
 
 /// The one extraction cache the grader reads: STRUCTURE_GOLD_INPUTS where set, else gold-inputs/ in the data home. The
 /// engine keeps each source's finished extraction there under the identity of the code and models that make it
-/// (`legalpdf::gold_inputs_identity`), so a build never grades another build's pages, and the recognition it read
+/// (`legal_pdf_gold::gold_inputs_identity`), so a build never grades another build's pages, and the recognition it read
 /// beside them, so no recognized page is read twice.
 fn inputs_root() -> PathBuf {
     std::env::var_os("STRUCTURE_GOLD_INPUTS").map_or_else(|| data_home().join("gold-inputs"), PathBuf::from)
 }
 
-/// A source's pages as a parse of this build feeds its structure stage (`legalpdf::gold_structure_inputs`): read back
+/// A source's pages as a parse of this build feeds its structure stage (`legal_pdf_gold::gold_structure_inputs`): read back
 /// from the extraction cache, made where it holds none.
 fn extracted(source: &Source) -> Result<legalpdf::ExtractedPdf, String> {
-    legalpdf::gold_structure_inputs(&source.pdf, &source.sha256, &inputs_root()).map_err(|e| format!("{}: {e}", source.sha256))
+    legal_pdf_gold::gold_structure_inputs(&source.pdf, &source.sha256, &inputs_root()).map_err(|e| format!("{}: {e}", source.sha256))
 }
 
 /// Whether a source's inputs are kept (`extracted`), and their file's size and time: what a parse of it reads.
 fn inputs_stamp(source: &Source) -> Option<(u64, Option<std::time::SystemTime>)> {
-    std::fs::metadata(legalpdf::gold_inputs_file(&inputs_root(), &source.sha256)).ok().map(|m| (m.len(), m.modified().ok()))
+    std::fs::metadata(legal_pdf_gold::gold_inputs_file(&inputs_root(), &source.sha256)).ok().map(|m| (m.len(), m.modified().ok()))
 }
 
 /// The sources a grade resumes together, DOC reading all their pages at once.
@@ -315,14 +324,18 @@ fn parse_key() -> &'static str {
 /// A source's read key: what its parse is made of (`parse_key`) and its extraction, by its identity (the code and models
 /// that make it, its folder's name), where it is kept: a file under one identity is written once.
 fn read_key(source: &Source) -> Option<String> {
-    inputs_stamp(source).map(|_| format!("{}:{}", parse_key(), legalpdf::gold_inputs_identity()))
+    // (TEMP while the parser reads LEGALPDF_LEVERS: the levers are an input of the parse, so an arm never reads back
+    // another arm's parse.)
+    let levers = std::env::var("LEGALPDF_LEVERS").unwrap_or_default();
+    inputs_stamp(source).map(|_| format!("{}:{}:levers={levers}", parse_key(), legal_pdf_gold::gold_inputs_identity()))
 }
 
 /// The dump (LEGALPDF_DOC_DUMP), where a parse is kept and resumed; none under the oracle layout, which reads the gold.
 fn dump_folder() -> Option<PathBuf> {
     // Every grade keeps its parses and reads them back: LEGALPDF_DOC_DUMP names the folder, else doc-dump/ in the data home.
     let folder = std::env::var_os("LEGALPDF_DOC_DUMP").map_or_else(|| data_home().join("doc-dump"), PathBuf::from);
-    Some(folder).filter(|_| std::env::var_os("STRUCTURE_GOLD_ORACLE_LAYOUT").is_none())
+    // (A parse of the gold's own lines or regions is no parse of the extraction: none is kept or read back.)
+    Some(folder).filter(|_| std::env::var_os("STRUCTURE_GOLD_ORACLE_LAYOUT").is_none() && std::env::var_os("STRUCTURE_GOLD_GOLD_LINES").is_none())
 }
 
 /// What a source's labels and gold side are made from: its gold file (its size and time) and the labelling rule's own
@@ -378,6 +391,12 @@ fn made_key() -> String {
 fn parse(source: &Source) -> Result<(DocumentStructure, std::sync::Arc<Vec<legal_pdf_core::model::Page>>), String> {
     let read_at = Instant::now();
     let extracted = extracted(source)?;
+    let extracted = if std::env::var_os("STRUCTURE_GOLD_GOLD_LINES").is_some() {
+        let whole: Gold = read_gzip_json(&source.gold).map_err(|e| e.to_string())?;
+        gold_lines(extracted, &whole)
+    } else {
+        extracted
+    };
     let extracted = if std::env::var_os("STRUCTURE_GOLD_ORACLE_LAYOUT").is_some() {
         let whole: Gold = read_gzip_json(&source.gold).map_err(|e| e.to_string())?;
         oracle_layout(extracted, &whole)?
@@ -388,7 +407,7 @@ fn parse(source: &Source) -> Result<(DocumentStructure, std::sync::Arc<Vec<legal
     // The parse kept under this build's key, which the next grade reads it back by (`is_current`).
     let (folder, key) = (dump_folder(), read_key(source));
     let keep = folder.as_deref().zip(key.as_deref()).map(|(folder, key)| legalpdf::Keep { folder, key, inputs: keeps_inputs() });
-    let document = legalpdf::gold_structure_document(extracted, &source.sha256, keep)
+    let document = legal_pdf_gold::gold_structure_document(extracted, &source.sha256, keep)
         .map_err(|e| format!("{}: {e}", source.sha256))?;
     if std::env::var_os("STRUCTURE_GOLD_TIMING").is_some() {
         eprintln!("timing	{}	inputs_ms	{:.1}	structure_ms	{:.1}", &source.sha256[..12],
@@ -439,9 +458,14 @@ fn labels(store: &Path, out: Option<&Path>) -> Result<(), String> {
         let entry = |meta: &Value| json!({"sha256": source.sha256, "split": source.split, "label_source": source.groups.get("label_source"),
             "key": format!("{}:{}", meta["parse_hash"].as_str().unwrap_or(""), stamp), "summary": meta["summary"]});
         // An entry whole with this build's parse, its targets and the labels of this gold stands.
+        // A source's row of OUT: its lines' ids and rows, and the gold's markers and reference marks placed on them.
+        let row = |meta: &Value| json!({"sha256": source.sha256, "ids": meta["label_ids"], "labels": meta["label_rows"],
+            "markers": meta["label_placed"]["markers"], "references": meta["label_placed"]["references"],
+            "cells": meta["label_placed"]["cells"], "speakers": meta["label_placed"]["speakers"],
+            "documents": meta["label_placed"]["documents"], "set": entry(meta)});
         if let Some(meta) = dump.as_deref().and_then(|dump| current(dump, source)).filter(|entry| entry.has_part("targets")).map(|entry| entry.record)
             .filter(|meta| meta["gold_stamp"] == stamp.as_str() && !meta["summary"].is_null()) {
-            return Ok(json!({"sha256": source.sha256, "ids": meta["label_ids"], "labels": meta["label_rows"], "set": entry(&meta)}));
+            return Ok(row(&meta));
         }
         // Under another key, what the entry holds is checked, not thrown away: the parse is run again (it writes the
         // entry's inputs and parse anew only where they differ), and where it reads the document as the entry's did (its
@@ -453,7 +477,7 @@ fn labels(store: &Path, out: Option<&Path>) -> Result<(), String> {
             if let Some(mut kept) = legalpdf::Entry::read(dump, &source.sha256).filter(|kept| kept.record["parse_hash"] == was["parse_hash"] && kept.has_part("targets")) {
                 kept.record["read_key"] = Value::from(key.as_str());
                 kept.write(dump, &source.sha256).map_err(|e| format!("{}: {e}", source.sha256))?;
-                return Ok(json!({"sha256": source.sha256, "ids": kept.record["label_ids"], "labels": kept.record["label_rows"], "set": entry(&kept.record)}));
+                return Ok(row(&kept.record));
             }
         }
         let gold: Gold = read_gzip_json(&source.gold).map_err(|e| format!("{}: {e}", source.sha256))?;
@@ -461,12 +485,13 @@ fn labels(store: &Path, out: Option<&Path>) -> Result<(), String> {
         let candidate = Side::of_parse(&structure)?;
         let alignment = alignment::align(&reference, &candidate)?;
         let machine_aligned = source.groups.get("label_source").is_some_and(|label| label == "a2aj-align");
-        let (ids, rows) = labels::rows(&gold, &reference, &candidate, &alignment, machine_aligned);
+        let (ids, rows, placed) = labels::rows(&gold, &reference, &candidate, &alignment, machine_aligned);
         let set = match &dump {
-            Some(dump) => entry(&fill_dump(dump, &source.sha256, &ids, &rows, &stamp, &key)?),
+            Some(dump) => entry(&fill_dump(dump, &source.sha256, &ids, &rows, &placed, &stamp, &key)?),
             None => Value::Null,
         };
-        Ok(json!({"sha256": source.sha256, "ids": ids, "labels": rows, "set": set}))
+        Ok(json!({"sha256": source.sha256, "ids": ids, "labels": rows, "markers": placed.markers, "references": placed.references,
+            "cells": placed.cells, "speakers": placed.speakers, "documents": placed.documents, "set": set}))
     });
     let mut text = String::new();
     let (mut failed, mut set) = (0, Vec::new());
@@ -516,9 +541,9 @@ fn training(store: &Path, dump: &Path, out: &Path, options: &[String]) -> Result
 
 /// A parse's dump (the parser's LEGALPDF_DOC_DUMP, written as `labels` parsed the source) given the fit's targets
 /// from the gold's rows (`ids` the rows' lines, `line@0`): each row and its pointers (a resumed row, a note's paired
-/// reference) placed on the dump's lines, then `legalpdf::doc_targets`. One parse makes both the labels and the
+/// reference) placed on the dump's lines, then `doc_targets::targets`. One parse makes both the labels and the
 /// fit's inputs.
-fn fill_dump(dump: &Path, sha256: &str, ids: &[String], rows: &[[i64; 10]], stamp: &str, key: &str) -> Result<Value, String> {
+fn fill_dump(dump: &Path, sha256: &str, ids: &[String], rows: &[[i64; 10]], placed: &labels::Placed, stamp: &str, key: &str) -> Result<Value, String> {
     let mut entry = legalpdf::Entry::read(dump, sha256).ok_or_else(|| format!("{sha256}: no dump entry"))?;
     let mut meta = std::mem::take(&mut entry.record);
     let lines: Vec<&str> = meta["ids"].as_array().ok_or("dump without ids")?.iter().filter_map(Value::as_str).collect();
@@ -544,7 +569,7 @@ fn fill_dump(dump: &Path, sha256: &str, ids: &[String], rows: &[[i64; 10]], stam
         }).collect()
     }).collect();
     let inputs: Vec<legalpdf::tensors::Tensor> = entry.part("inputs").into_values().collect();
-    let (targets, summary) = legalpdf::doc_targets(&gold, &pages, &note_refs, &ranks, &references, &note_numbers, &inputs);
+    let (targets, summary) = doc_targets::targets(&gold, &pages, &note_refs, &ranks, &references, &note_numbers, &inputs);
     entry.set_part("targets", targets);
     meta["summary"] = summary;
     // What the targets were made from (the gold file's size and time) and the labels themselves, for the next pass.
@@ -552,6 +577,7 @@ fn fill_dump(dump: &Path, sha256: &str, ids: &[String], rows: &[[i64; 10]], stam
     meta["read_key"] = Value::from(key);
     meta["label_ids"] = json!(ids);
     meta["label_rows"] = json!(rows);
+    meta["label_placed"] = json!(placed);
     entry.record = meta;
     entry.write(dump, sha256).map_err(|e| format!("{sha256}: {e}"))?;
     Ok(entry.record)
@@ -729,11 +755,11 @@ fn docx_digest(dir: &Path, out: &Path) -> Result<(), String> {
         let bytes = std::fs::read(path).unwrap_or_default();
         let shown = |result: Result<String, String>| result.unwrap_or_else(|error| format!("error {error}"));
         let parts = [
-            shown(legalpdf::docx_text(&bytes, false).map_err(|e| e.to_string())),
-            shown(legalpdf::docx_text(&bytes, true).map_err(|e| e.to_string())),
-            shown(legalpdf::docx_to_toa_text_units(&bytes).map(|units| json!(units).to_string()).map_err(|e| e.to_string())),
-            shown(legalpdf::fix_docx_supra_cross_references(&bytes).map(|cleanup| format!("{cleanup:?}")).map_err(|e| e.to_string())),
-            shown(legalpdf::analyze_docx_bytes(&bytes, "docx".to_owned()).map(|structure| json!(structure).to_string()).map_err(|e| e.to_string())),
+            shown(legal_pdf_language::docx_text(&bytes, false).map_err(|e| e.to_string())),
+            shown(legal_pdf_language::docx_text(&bytes, true).map_err(|e| e.to_string())),
+            shown(legal_pdf_language::docx_to_toa_text_units(&bytes).map(|units| json!(units).to_string()).map_err(|e| e.to_string())),
+            shown(legal_pdf_language::fix_docx_supra_cross_references(&bytes).map(|cleanup| format!("{cleanup:?}")).map_err(|e| e.to_string())),
+            shown(legal_pdf_language::analyze_docx_bytes(&bytes, "docx".to_owned()).map(|structure| json!(structure).to_string()).map_err(|e| e.to_string())),
         ];
         let mut hasher = sha2::Sha256::new();
         for part in parts {
@@ -961,6 +987,110 @@ fn oracle_layout(mut extracted: legalpdf::ExtractedPdf, whole_gold: &Gold) -> Re
     Ok(extracted)
 }
 
+/// STRUCTURE_GOLD_GOLD_LINES: the gold's own lines handed to the parser in place of the extraction's, the oracle's
+/// input: each gold line with the text the gold reads on it (its corrections made), in the gold's order on its page. A
+/// line the extraction holds under the same id with the same text is that line whole; any other keeps that line's (else
+/// the line before's) place and type, its text one span and its words cut at its spaces. A line number the gold reads
+/// printed at the start or the end of the line it numbers (`Gold::line_labels`) is a line of its own beside it
+/// (`<id>-n`, as the parser parts a transcript's). Every line is printed text, none recognized: the gold's reading is
+/// not to be repaired. Lines the gold does not hold are left out. What a grade of the gold's answers then misses is the
+/// structure stage's alone.
+fn gold_lines(mut extracted: legalpdf::ExtractedPdf, gold: &Gold) -> legalpdf::ExtractedPdf {
+    use legal_pdf_core::model::{Line, Span, Word, INVISIBLE};
+    // A line given an id and a text: one span over it, its words cut at its spaces across the stretch of its box
+    // `share` names (the text's place in the line it was cut from).
+    let retext = |line: &mut Line, id: String, text: String, share: (f64, f64)| {
+        let length = text.chars().count();
+        let face = line.spans.first().cloned();
+        let [left, y0, right, y1] = line.bbox;
+        let (x0, x1) = (left + (right - left) * share.0, left + (right - left) * share.1);
+        let across = |at: usize| x0 + (x1 - x0) * at as f64 / length.max(1) as f64;
+        line.bbox = [x0, y0, x1, y1];
+        line.spans = vec![Span {
+            mcid: None, structure_role: None, id: format!("{id}-s0"), text: text.clone(), bbox: line.bbox,
+            font: face.as_ref().map(|span| span.font.clone()).unwrap_or_default(), size: face.as_ref().map_or(0.0, |span| span.size),
+            flags: face.as_ref().map_or(0, |span| span.flags & !1), superscript: false, start: 0, end: length,
+        }];
+        let characters: Vec<char> = text.chars().collect();
+        let (mut words, mut at) = (Vec::new(), 0);
+        while at < length {
+            if characters[at].is_whitespace() {
+                at += 1;
+                continue;
+            }
+            let end = (at..length).find(|&k| characters[k].is_whitespace()).unwrap_or(length);
+            words.push(Word {
+                id: format!("{id}-w{}", words.len()), text: characters[at..end].iter().collect(), bbox: [across(at), y0, across(end), y1],
+                start: at, end, underlined: false, struck: false, weight: 0.0,
+            });
+            at = end;
+        }
+        line.words = words;
+        line.detached_references.clear();
+        (line.id, line.text) = (id, text);
+    };
+    // The line numbers the gold cuts from the lines they number (`Gold::line_labels`): each one's line and span.
+    let numbered: HashMap<String, (usize, usize)> = gold.line_labels().into_iter().flat_map(|(labels, _)| labels)
+        .map(|label| (label.line_id, (label.start, label.end))).collect();
+    for page in &mut extracted.pages {
+        let mut held: HashMap<String, Line> = std::mem::take(&mut page.lines).into_iter().map(|line| (line.id.clone(), line)).collect();
+        let mut before: Option<Line> = None;
+        for found in gold.lines.iter().filter(|line| line.page == page.number as usize) {
+            let text = found.text().to_owned();
+            let mut line = held.remove(&found.id).or_else(|| before.clone()).unwrap_or_else(|| Line {
+                page_index: page.index, page_number: page.number, bbox: [0.0, 0.0, page.width, 12.0], source_tag: "unknown".to_owned(),
+                source: page.source.clone(), ..Line::default()
+            });
+            before = Some(line.clone());
+            let characters: Vec<char> = text.chars().collect();
+            let blank = |from: usize, to: usize| characters[from..to].iter().all(|c| c.is_whitespace());
+            let part = |from: usize, to: usize| -> String { characters[from..to].iter().collect() };
+            let at = |k: usize| k as f64 / characters.len().max(1) as f64;
+            // The number's line beside its text's, in the regions its line is in.
+            let number_of = |line: &Line, (start, end): (usize, usize), regions: &mut Vec<legal_pdf_core::model::Region>, after: bool| {
+                let mut number = line.clone();
+                retext(&mut number, format!("{}-n", found.id), part(start, end), (at(start), at(end)));
+                for region in regions.iter_mut() {
+                    if let Some(place) = region.line_ids.iter().position(|id| *id == found.id) {
+                        region.line_ids.insert(place + usize::from(after), number.id.clone());
+                    }
+                }
+                number
+            };
+            match numbered.get(&found.id).copied().filter(|&(start, end)| start < end && end <= characters.len()) {
+                // The number opens its line: a line of its own before its text's.
+                Some((start, end)) if blank(0, start) && !blank(end, characters.len()) => {
+                    let rest = (end..characters.len()).find(|&k| !characters[k].is_whitespace()).unwrap_or(end);
+                    page.lines.push(number_of(&line, (start, end), &mut page.regions, false));
+                    retext(&mut line, found.id.clone(), part(rest, characters.len()), (at(rest), 1.0));
+                }
+                // The number closes its line: a line of its own after its text's.
+                Some((start, end)) if blank(end, characters.len()) && !blank(0, start) => {
+                    let rest = (0..start).rfind(|&k| !characters[k].is_whitespace()).map_or(start, |k| k + 1);
+                    let number = number_of(&line, (start, end), &mut page.regions, true);
+                    retext(&mut line, found.id.clone(), part(0, rest), (0.0, at(rest)));
+                    page.lines.push(line);
+                    line = number;
+                }
+                _ if line.id != found.id || line.text != text => retext(&mut line, found.id.clone(), text, (0.0, 1.0)),
+                _ => {}
+            }
+            page.lines.push(line);
+        }
+        for (place, line) in page.lines.iter_mut().enumerate() {
+            (line.source_index, line.reading_order) = (place, place);
+            line.source = "native".to_owned();
+            line.spans.iter_mut().for_each(|span| span.flags &= !INVISIBLE);
+        }
+        let kept: HashSet<&str> = page.lines.iter().map(|line| line.id.as_str()).collect();
+        page.regions.retain_mut(|region| {
+            region.line_ids.retain(|id| kept.contains(id.as_str()));
+            !region.line_ids.is_empty()
+        });
+    }
+    extracted
+}
+
 /// The parser's input for one part: every page kept (per-page tables index pages by position),
 /// holding only that part's lines and the regions over them.
 fn input_part(mut extracted: legalpdf::ExtractedPdf, ids: &HashSet<&str>) -> legalpdf::ExtractedPdf {
@@ -977,7 +1107,7 @@ fn input_part(mut extracted: legalpdf::ExtractedPdf, ids: &HashSet<&str>) -> leg
 
 /// A source's grades: one, or with --parts one per document of a packet.
 /// The parses of a group of sources resumed from the dump together, DOC read over all of them at once
-/// (`legalpdf::gold_structure_resume`): each one's structure where its entry holds this build's parse of it (`current`), else
+/// (`legal_pdf_gold::gold_structure_resume`): each one's structure where its entry holds this build's parse of it (`current`), else
 /// None, for `parse` to read; and the gold's side its entry keeps for this gold, where it keeps one (`gold_side`). Each
 /// entry is read once.
 type Resumed = (Option<Result<DocumentStructure, String>>, Option<Side>);
@@ -992,7 +1122,7 @@ fn resumed(group: &[Source]) -> Vec<Resumed> {
         current.push(entry.is_some());
         present.extend(entry.map(|entry| (source.sha256.clone(), entry)));
     }
-    let mut read = legalpdf::gold_structure_resume(present, &inputs_root()).into_iter();
+    let mut read = legal_pdf_gold::gold_structure_resume(present, &inputs_root()).into_iter();
     group.iter().zip(sides).zip(current).map(|((source, side), current)| {
         let structure = (if current { read.next() } else { None })
             .map(|output| output.map(|output| output.structure_graph).map_err(|e| format!("{}: {e}", source.sha256)));
@@ -1037,7 +1167,7 @@ fn grade_one(
         let expected: Gold = serde_json::from_value(part).map_err(|e| format!("part {}: {e}", k + 1))?;
         let started = if k == 0 { started } else { Instant::now() };
         let ids: HashSet<&str> = parts_of.iter().filter(|(_, parts)| parts.contains(&k)).map(|(id, _)| id.as_str()).collect();
-        let document = legalpdf::gold_structure_document(input_part(read()?, &ids), &source.sha256, None)
+        let document = legal_pdf_gold::gold_structure_document(input_part(read()?, &ids), &source.sha256, None)
             .map_err(|e| format!("{} part {}: {e}", source.sha256, k + 1))?;
         graded.push((Some(k + 1), score_structure(source, Side::of_gold(&expected)?, document.structure(), gold_at, started)?));
     }

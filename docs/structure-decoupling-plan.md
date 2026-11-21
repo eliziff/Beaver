@@ -26,7 +26,7 @@ tools never rebuilds the stack. Behaviour does not change: every step lands with
 - The stage outputs are cached to disk as one struct (`Measured { evidence, fences, runs }`, written with
   `write_gzip_json`), so the cache format couples to every stage's private fields.
 - Tools were compiled into the engine crate. `pinpoint-corpus` pulled the whole A2AJ gold harness in through
-  `#[path]` includes, and an edit to it re-optimised 8,500 lines. That one is fixed: `native/a2aj-gold` is its own crate
+  `#[path]` includes, and an edit to it re-optimised 8,500 lines. That one is fixed: `benchmarks/local-data/a2aj-gold` (the private benchmarks repo) is its own crate
   with bins `a2aj-gold`, `a2aj-volumes`, `page-labels-check`, `reporter-pins` over a library, and a bin-only edit now
   rebuilds in about 20 s.
 - Feature sets differed between builds of the same crates in different workspaces or packages (`serde_json/float_roundtrip`
@@ -73,14 +73,14 @@ Rules that make it hold:
    cache. An edit to one stage then rebuilds that stage and the ~300-line orchestrator, and relinks.
 5. The on-disk cache holds the model's output types under a version per stage (each stage exports
    `const VERSION: u32`), so changing one stage invalidates only its own cached output and those after it.
-6. Tools are their own crates over libraries, as `native/a2aj-gold` is. The same treatment for the other bins in
+6. Tools are their own crates over libraries, as `benchmarks/local-data/a2aj-gold` (the private benchmarks repo) is. The same treatment for the other bins in
    `native/legal-structure-node/src/bin` (`pinpoint-corpus`, `a2aj_corpus`, `courtlistener-structure`, ...): a harness
    crate per family, so an edit to a harness never touches the engine library and the addon never compiles a harness.
 7. Heavy native dependencies (ONNX runtime, PP-DocLayout, the hayro renderer) stay behind the features that need them. A
    stage or tool that does not read images or run models must not link them.
 8. One feature set per shared crate across every workspace and package that builds into the same target folder. Keep a
    workspace-hack crate (generate it with `cargo hakari generate`; check with `cargo hakari verify` in CI) instead of the
-   hand-added `syn` line in `native/a2aj-gold/Cargo.toml`.
+   hand-added `syn` line in `benchmarks/local-data/a2aj-gold/Cargo.toml`.
 
 ## Steps (each lands on its own, output unchanged)
 
@@ -100,7 +100,7 @@ Rules that make it hold:
    change that started this), then furniture, notes, headings/contents/captions, runs/paragraphs/joining/text, graph,
    decide, doc. After each, the orchestrator calls the new crate and the yardstick below must be identical.
 6. **Version the cache** per stage (rule 5) and drop the single `Measured` blob.
-7. **Split the node crate's harness bins** into harness crates (rule 6), as `native/a2aj-gold` was split.
+7. **Split the node crate's harness bins** into harness crates (rule 6), as `benchmarks/local-data/a2aj-gold` (the private benchmarks repo) was split.
 8. **Workspace-hack** with `cargo-hakari` across the root workspace, and remove the hand-added `syn` line (rule 8).
 9. **Measure again** and record the table. Target: a one-file edit to any stage or tool rebuilds and relinks in under
    45 s; switching between the addon build and any tool build recompiles nothing but the crates actually changed.
@@ -112,7 +112,7 @@ After every step, the engine's output on the yardstick must be byte-identical to
 - the structure gold store: the grader in `experiments/legal-structure-gold/grade` (its snapshot build; see the memory
   note on grader builds) over THE gold store, every layer's score identical;
 - `pinpoint-corpus run` over the gold store, the table identical;
-- the page map: `page-labels-check` (in `native/a2aj-gold`) over a fixed sample of journals.db's confirmed page maps
+- the page map: `page-labels-check` (in `benchmarks/local-data/a2aj-gold` (the private benchmarks repo)) over a fixed sample of journals.db's confirmed page maps
   (key at `E:\OpenLegalData-corpus\page-map-check\key.jsonl`), identical counts.
 
 Do not write new tests for this; these yardsticks are the proof. Do not change behaviour while moving code: a

@@ -98,9 +98,9 @@ impl Gold {
         self.units.iter().map(|unit| self.typed[unit.lines[0]].region.as_str()).collect()
     }
 
-    /// A transcript's line number printed at the start of the line it numbers is a label of its own, as a line holding
-    /// only its number is (line_label): the unit's text starts after it. Each typed line's spans so cut, with the labels
-    /// cut from them.
+    /// A transcript's line number printed at the start or the end of the line it numbers is a label of its own, as a
+    /// line holding only its number is (line_label): the unit's text starts after it, or ends before it. Each typed
+    /// line's spans so cut, with the labels cut from them.
     pub fn line_labels(&self) -> Vec<(Vec<SourceSpan>, Vec<SourceSpan>)> {
         let index: HashMap<&str, usize> = self.lines.iter().enumerate().map(|(n, l)| (l.id.as_str(), n)).collect();
         self.typed.iter().map(|item| {
@@ -109,15 +109,25 @@ impl Gold {
                 let Some(&n) = index.get(number.line_id.as_str()) else { continue };
                 let text: Vec<char> = self.lines[n].text().chars().collect();
                 let blank = |a: usize, b: usize| text.get(a..b).is_some_and(|gap| gap.iter().all(|c| c.is_whitespace()));
-                let Some(span) = spans.iter_mut().find(|s| s.line_id == number.line_id && s.start <= number.start && blank(s.start, number.start)) else {
+                let Some(span) = spans.iter_mut().find(|s| s.line_id == number.line_id && s.start <= number.start && number.end <= s.end
+                    && (blank(s.start, number.start) || blank(number.end, s.end))) else {
                     continue;
                 };
-                let mut rest = number.end;
-                while rest < span.end && text.get(rest).is_some_and(|c| c.is_whitespace()) {
-                    rest += 1;
-                }
-                if rest < span.end {
-                    span.start = rest;
+                if blank(span.start, number.start) {
+                    let mut rest = number.end;
+                    while rest < span.end && text.get(rest).is_some_and(|c| c.is_whitespace()) {
+                        rest += 1;
+                    }
+                    if rest < span.end {
+                        span.start = rest;
+                        labels.push(number.clone());
+                    }
+                } else {
+                    let mut rest = number.start;
+                    while rest > span.start && text.get(rest - 1).is_some_and(|c| c.is_whitespace()) {
+                        rest -= 1;
+                    }
+                    span.end = rest;
                     labels.push(number.clone());
                 }
             }

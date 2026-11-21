@@ -3,7 +3,8 @@
 // several scans read at once and a reload while they are read, edits made while slow sources are
 // still gathering, and builds repeated, cancelled and rebuilt.
 import path from "node:path";
-import { rm, stat, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { readFile, rm, stat, writeFile } from "node:fs/promises";
 import { briefHtml, fixtureA2aj, LONG_STATUTE, longBrief, longStatuteRecord, NAVIGATION_ACT,
   navigationSubsection } from "../fixtures.mjs";
 import { attach, build, chooseCard, dock, downloads, importBrief, outputOptions, row, setOption, step, tick } from "../flows.mjs";
@@ -15,7 +16,7 @@ import { addAndRemove, chips, dragSelect, listChange, REVIEW_REGIONS, rows, walk
 const pick = (files, pattern) => Object.entries(files).find(([name]) => pattern.test(name))?.[1];
 const SOURCES_REGIONS = { list: "[aria-label='Authority tab slots']", steps: "[role=tablist][aria-label='Book steps']" };
 /** A delivered file too big to keep once it has been read back. */
-const discard = async (record, file) => { if (file && (await stat(file)).size > 5_000_000) { record.note(`discarded ${path.basename(file)}`, `${((await stat(file)).size / 1e6).toFixed(1)} MB`); await rm(file); } };
+const discard = async (record, file) => { if (file && (await stat(file)).size > 5_000_000) { record.note(`discarded ${path.relative(record.out, file)}`, `${((await stat(file)).size / 1e6).toFixed(1)} MB sha256 ${createHash("sha256").update(await readFile(file)).digest("hex")}`); await rm(file); } };
 /** A statute row's current copy choice and its menu, usable by pointer or keyboard. */
 const statuteRow = (item) => {
   const button = item.getByRole("button", { name: /in the book$/u });

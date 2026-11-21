@@ -1,6 +1,9 @@
 #![cfg_attr(target_arch = "wasm32", allow(dead_code, unused_imports))]
 
-use legalpdf::corpus_check_cached_extraction;
+// The citation engine's data (legal-citations-data): this program runs the citation engine, whose data the program supplies.
+use legal_citations_data as _;
+use legal_citations as _;
+use legal_pdf_gold::corpus_check_cached_extraction;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashSet, VecDeque};

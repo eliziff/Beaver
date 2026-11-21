@@ -489,6 +489,8 @@ def main():
     for row in rows:
         try: print(author(base / row["path"], row["mode"], args,
                           base / row['extraction_witness'] if row.get('extraction_witness') else None), flush=True)
+        except backend.UsageLimit:
+            raise
         except Exception as exc: print(json.dumps({"path": row["path"], "error": str(exc)[-500:]}), flush=True)
 
 

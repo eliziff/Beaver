@@ -10,6 +10,9 @@
 //!   lines; a mark matches the gold's by article, role (label or reference), note and line. A third argument writes each
 //!   article's notes as JSONL.
 
+// The citation engine's data (legal-citations-data): this program runs the citation engine, whose data the program supplies.
+use legal_citations_data as _;
+use legal_citations as _;
 use legal_structure::layout::{Line, LineZone, NoteLine, NotePage};
 use legal_structure::ScalarRange;
 use serde_json::{json, Value};

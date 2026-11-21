@@ -14,3 +14,14 @@ export async function mapBounded<T, R>(input: readonly T[],
   }));
   return output;
 }
+
+/** Runs what it is given as it comes, at most `width` at once, the rest in the order they came. */
+export function bounded(width: number) {
+  let running = 0;
+  const waiting: Array<() => void> = [];
+  return async <R>(operation: () => Promise<R>) => {
+    if (running >= width) await new Promise<void>((resolve) => waiting.push(resolve));
+    running += 1;
+    try { return await operation(); } finally { running -= 1; waiting.shift()?.(); }
+  };
+}

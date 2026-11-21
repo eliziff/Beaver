@@ -47,7 +47,7 @@ const profileInput = z.object({
     phone: z.string().trim().max(80), fax: z.string().trim().max(80),
     email: z.string().trim().max(320),
   }).strict().optional(),
-  draftingStyle: z.record(z.unknown()).optional(),
+  draftingStyle: z.record(z.string(), z.unknown()).optional(),
 }).strict();
 const enabledInput = z.object({ enabled: z.boolean() }).strict();
 const keyInput = z.object({
@@ -57,7 +57,7 @@ const connectorCreateInput = z.object({
   name: textField(120),
   serverUrl: z.string().trim().url().max(2_048),
   bearerToken: z.string().max(32_768).nullable().optional(),
-  headers: z.record(z.unknown()).optional(),
+  headers: z.record(z.string(), z.unknown()).optional(),
 }).strict();
 const connectorPatchInput = connectorCreateInput.partial()
   .extend({ enabled: z.boolean().optional() })
