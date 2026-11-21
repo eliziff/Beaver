@@ -57,7 +57,7 @@ const catalogueQuerySchema = z.object({
   audience: z.enum([...WORKFLOW_AUDIENCES, "all"]).default("all"),
   q: z.string().trim().max(300).default(""),
 }).strict();
-const idSchema = z.string().uuid();
+const idSchema = z.guid();
 
 function contributors(value: unknown): WorkflowContributor[] | null {
   const parsed = z.array(contributorSchema).safeParse(value);

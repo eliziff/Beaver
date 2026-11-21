@@ -83,7 +83,7 @@ import type { AuditStore } from "../audit";
 import { resolvePromptSubmission } from "../promptSubmission";
 import { promptSubmissionSchema, type PromptSubmission } from "mike/shared/runtime/promptSubmission.mjs";
 
-const uuid = z.string().uuid();
+const uuid = z.guid();
 const userMessage = textField(200_000);
 const documentSelection = z.object({
   document_id: textField(200),

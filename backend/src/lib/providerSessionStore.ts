@@ -2,7 +2,7 @@ import { z } from "mike/shared/runtime/schema.mjs";
 import { sha256 } from "./hash";
 import { relationalDatabase, sql } from "./relationalDatabase";
 
-const id = z.string().uuid();
+const id = z.guid();
 const digest = z.string().regex(/^[a-f0-9]{64}$/u);
 const schema = z.object({
   user_id: id, chat_id: id, project_id: id.nullable(), continuation_id: id,

@@ -35,8 +35,8 @@ import { buildAction, BuildHeading, IconTile, OutputDock, type OutputRow } from 
 import { AuthoritiesCourtField, BookFrontModal, completeFederalCover, courtActions, CourtPicker, coverForm, prefetchFront,
   type OwnPdfs } from "./BookFront";
 import { ImportWizard, SOURCE_OPTIONS, SourceChoices, type Remembered } from "./ImportWizard";
-import { PdfCanvas } from "@/app/components/shared/views/PdfCanvas";
-import { useScannedSources, useSourceOcr } from "./sourceOcr";
+import { PdfCanvas, openPdfAhead } from "@/app/components/shared/views/PdfCanvas";
+import { scannedPdfs, useSourceOcr } from "./sourceOcr";
 import type { AuthoritiesBookSlot, AuthoritiesFile, AuthoritiesHost,
   AuthoritiesLibraryPdfTarget,
   AuthoritiesSourceIssue } from "./host";
@@ -71,7 +71,8 @@ type Work = { kind: "idle" } | { kind: "working"; label: string; movingTo?: Step
 const NO_WORK: Work = { kind: "idle" };
 const working = (label: string): Work => ({ kind: "working", label });
 /** Sources gathered behind the review; a concurrent edit is reconciled when the result is saved. */
-type Gathering = { phase: "idle" } | { phase: "running"; id: string };
+/** `found`: every source found or not, while gathering still reads the page maps; no row is still looking. */
+type Gathering = { phase: "idle" } | { phase: "running"; id: string; found?: boolean };
 const NOT_GATHERING: Gathering = { phase: "idle" };
 /** A PDF shown in the preview dialog. Its recognized text may arrive before or after its bytes. */
 type SourcePreview = { role: string; name: string; quote?: string; recognizedText?: PdfRecognizedText;
@@ -255,7 +256,7 @@ export function AuthoritiesWorkspace({ host, headerActions, onDraftChange, initi
   const gatherQueue = useRef(Promise.resolve()), gathered = useRef({ id: "", sources: "" });
   // Sources opens while a draft's sources are gathered in the background, its rows still looking.
   const [gathering, setGathering, latestGathering] = useMachine(toValue<Gathering>, NOT_GATHERING);
-  const finding = gathering.phase === "running" && gathering.id === draft?.id;
+  const finding = gathering.phase === "running" && gathering.id === draft?.id && !gathering.found;
   // The draft whose sources were last looked for as its citations were read, and whether that failed: until
   // then, its quotation check waits on them rather than having none to check.
   const [sourcesFound, setSourcesFound] = useState({ id: "", failed: false });
@@ -413,17 +414,16 @@ export function AuthoritiesWorkspace({ host, headerActions, onDraftChange, initi
     }), Object.values(settled.state.occurrences).flatMap(({ authorityId, reference, pinpoints }) =>
       authorityId || reference ? [[authorityId, reference, pinpoints]] : []), settled.state.settings.sourceMode,
   ]) : "", [settled]);
-  const settledSourceKey = useMemo(() => sourceIssueKey(settled), [settled]);
-  const scannedSources = useScannedSources(host, settled, `${settledSourceKey}:${citationKey}:${sourceAccessVersion}`);
+  const scannedSources = useMemo(() => settled ? scannedPdfs(settled) : [], [settled]);
   useEffect(() => {
-    if (scannedSources.checking || draft?.state.settings.scannedPdfPolicy === "page-margin") return;
-    const pending = scannedSources.files.filter(file => {
+    if (draft?.state.settings.scannedPdfPolicy === "page-margin") return;
+    const pending = scannedSources.filter(file => {
       const prior = ocr.tracked[file.role];
       return prior?.sourceSha256 !== file.sourceSha256 ||
         (!["paused", "cancelled", "failed"].includes(prior.state) && prior.demand !== file.demand);
     });
     if (pending.length) void ocr.begin(pending);
-  }, [scannedSources.checking, scannedSources.files, draft?.state.settings.scannedPdfPolicy, ocr.tracked, ocr.begin]);
+  }, [scannedSources, draft?.state.settings.scannedPdfPolicy, ocr.tracked, ocr.begin]);
   const gatheredKey = useRef("");
   useEffect(() => {
     const current = draftRef.current, key = `${draftId}\0${citationKey}`;
@@ -720,7 +720,12 @@ export function AuthoritiesWorkspace({ host, headerActions, onDraftChange, initi
     if (!app) setPendingImport({ file: name, staged, stage: "reading" });
   }
   const queueDocument = (document: Document) => startImport({ kind: "document", document }, document.filename);
-  const queueFile = (selected?: AuthoritiesFile) => selected && startImport({ kind: "file", selected }, selected.file.name);
+  const queueFile = (selected?: AuthoritiesFile) => {
+    if (!selected) return;
+    // Its review's viewer opens the PDF while the brief is read, not after.
+    if (/\.pdf$/iu.test(selected.file.name)) void openPdfAhead(selected.file).catch(() => undefined);
+    startImport({ kind: "file", selected }, selected.file.name);
+  };
   /** Leaving the import discards the draft read for it. */
   function cancelImport() {
     importRequest.current += 1; setPendingImport(undefined);
@@ -984,7 +989,10 @@ export function AuthoritiesWorkspace({ host, headerActions, onDraftChange, initi
     if (!given && !draftRef.current) return;
     const request = new AbortController();
     void run(async () => {
-      // Output choices still saving are part of what the reader asked to build.
+      // Output choices still saving are part of what the reader asked to build, and so are the sources still being
+      // gathered: a build begun before they are in would ask about PDFs on their way, and its save would meet theirs.
+      await actionQueue.current;
+      await gatherQueue.current;
       await actionQueue.current;
       const current = given ?? draftRef.current;
       if (!current) return null;
@@ -1052,14 +1060,20 @@ export function AuthoritiesWorkspace({ host, headerActions, onDraftChange, initi
   async function gatherSources(attempts: number): Promise<void> {
     const current = draftRef.current;
     if (!attempts || !current || current.state.import.kind !== "document") return;
-    const running: Gathering = { phase: "running", id: current.id };
+    let running: Gathering = { phase: "running", id: current.id };
     setGathering(running);
+    // Every source found or not: its rows stop looking while the page maps are still read.
+    const found = () => {
+      if (latestGathering.current !== running) return;
+      running = { phase: "running", id: current.id, found: true };
+      setGathering(running);
+    };
     try {
       // Gathered beside the queue of the user's changes, never in it, and on past Citations: nothing the user does or
       // opens waits on a download. A change that lands meanwhile makes this gathering's save too late; it is made
       // again on the newer draft, reading what it already fetched, once the changes queued meanwhile have saved.
       const gather = (latest: AuthoritiesProduct) => host.prepareSources(latest, undefined, undefined, noteSources,
-        savedAsGathered(latest.id) || undefined);
+        savedAsGathered(latest.id) || undefined, found);
       let next: AuthoritiesProduct | undefined;
       for (let attempt = 1; !next; attempt += 1) {
         const latest = draftRef.current;
@@ -1350,7 +1364,7 @@ export function AuthoritiesWorkspace({ host, headerActions, onDraftChange, initi
                       onLibraryAdd: attachLibraryAvailable ? () => setLibraryTarget({ kind: "manual" }) : undefined,
                       onFiles: (files: File[]) => appendManual(files.map((file) => ({ file }))),
                     } : {})} />
-                    {host.recognitionAvailable === false && scannedSources.files.length > 0 &&
+                    {host.recognitionAvailable === false && scannedSources.length > 0 &&
                       <p className="mt-3 text-sm text-gray-700">Text recognition isn’t available here, so scanned pages stay as images.</p>}</>}
                   {highlightPanel}
                   {buildPanel}

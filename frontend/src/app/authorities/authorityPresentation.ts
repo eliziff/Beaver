@@ -3,10 +3,12 @@ import { authorityPdfRequired, authoritySourceRequirement,
 import type { AuthorityIdentity, AuthoritiesProduct, AuthoritySourceLanguage } from "./types";
 import type { AuthoritiesSourceIssue } from "./host";
 import { authoritiesProfile } from "./profiles";
-import { authorityCitation as citationOf } from "../../../../shared/authorities-order.mjs";
+import { authorityCitation as citationOf, authorityCitations as citationsOf } from "../../../../shared/authorities-order.mjs";
 
+// A case its note cites by citation alone is known by the name the sentence the note hangs from gives it, never by
+// its citation.
 export function authorityName(item: AuthorityIdentity) {
-  return item.displayName || item.name || item.citation || "Untitled authority";
+  return item.displayName || item.name || item.mentionedAs || item.citation || "Untitled authority";
 }
 export function authorityLabel(item: AuthorityIdentity) {
   const name = authorityName(item), citation = item.citation.trim();
@@ -17,12 +19,13 @@ export function authorityLabel(item: AuthorityIdentity) {
  *  each other citation of it ("R v Oakes, [1986] 1 SCR 103, 1986 CanLII 46 (SCC)"). */
 // Each reads every citation in the brief, and a step lists every authority on each render; a draft
 // is never changed in place, so each draft's citations are read once.
-const citations = new WeakMap<AuthoritiesProduct["state"], WeakMap<AuthorityIdentity, ReturnType<typeof citationOf>>>();
+const citations = new WeakMap<AuthoritiesProduct["state"],
+  { cited: ReturnType<typeof citationsOf>; read: WeakMap<AuthorityIdentity, ReturnType<typeof citationOf>> }>();
 function authorityCitation(state: AuthoritiesProduct["state"], item: AuthorityIdentity) {
   let held = citations.get(state);
-  if (!held) citations.set(state, held = new WeakMap());
-  let citation = held.get(item);
-  if (!citation) held.set(item, citation = citationOf(state, item));
+  if (!held) citations.set(state, held = { cited: citationsOf(state), read: new WeakMap() });
+  let citation = held.read.get(item);
+  if (!citation) held.read.set(item, citation = citationOf(state, item, held.cited));
   return citation;
 }
 export const authorityCitationText = (state: AuthoritiesProduct["state"], item: AuthorityIdentity) =>

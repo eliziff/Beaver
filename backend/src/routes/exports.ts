@@ -11,7 +11,7 @@ export function createExportsRouter(project: (scope: ApplicationScope, id: strin
   router.use(requireAuth);
   router.get("/signing-key", asyncRoute(async (_req, res) => { res.json(exportSigningIdentity()); }));
   router.get("/projects/:id", requireMfaIfEnrolled, asyncRoute(async (req, res) => {
-    const id = z.string().uuid().parse(req.params.id);
+    const id = z.guid().parse(req.params.id);
     const manifest = await project(applicationScope(res), id);
     res.attachment(`beaver-project-${id}-manifest.json`).json(manifest);
   }));

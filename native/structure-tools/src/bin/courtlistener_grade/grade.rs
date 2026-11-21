@@ -19,7 +19,23 @@
 //! Each miss of the parser goes to OUT/failures.jsonl under its cause.
 
 use crate::tool::{citations_of, clusters_of, flag, record_of, WORKER_STACK};
-use legal_structure::opinion::{in_flow, nodes, numbers_at, opinion_structure, paragraphs, pin_at, reading};
+use legal_structure_markup::opinion::{in_flow, nodes, opinion_structure, paragraphs, pin_at, reading};
+
+/// The paragraph numbers a passage falls under, first and last. Text between numbers, a block quotation's lead-out, is the
+/// paragraph above it.
+fn numbers_at(structure: &legal_structure::DocumentStructure, start: usize, end: usize) -> Option<(String, String)> {
+    let paragraphs = paragraphs(structure).collect::<Vec<_>>();
+    let under = |place: usize| paragraphs[..paragraphs.partition_point(|paragraph| paragraph.range.start <= place)].iter().rev()
+        .find_map(|paragraph| paragraph.label.is_some().then(|| paragraph.label.as_deref().unwrap_or("").trim_matches(['(', ')', '[', ']', '{', '}', '.']).to_owned()));
+    Some((under(start)?, under(end)?))
+}
+
+/// The number a headnote prints at its head, "[3]" or "3.".
+fn headnote_number(printed: &str) -> Option<String> {
+    static NUMBER: std::sync::OnceLock<regex::Regex> = OnceLock::new();
+    NUMBER.get_or_init(|| regex::Regex::new(r"^(?:\[(\d{1,3})\]|(\d{1,3})\.\s)").unwrap()).captures(printed)
+        .and_then(|capture| capture.get(1).or_else(|| capture.get(2))).map(|number| number.as_str().to_owned())
+}
 use legal_structure::{DocumentStructure, NodeKind, StructureNode};
 use regex::Regex;
 use serde_json::{json, Value};
@@ -473,10 +489,10 @@ fn parser_answer(structure: &DocumentStructure, question: &Question, found: Foun
 /// The point of the opinion's syllabus that holds a quotation: asked of the headnotes, which may stand apart from the text.
 fn point_answer(structure: &DocumentStructure, quote: &[Vec<u64>]) -> Answer {
     let longest = quote.iter().max_by_key(|part| part.len())?;
-    legal_structure::opinion::headnotes(structure).find_map(|(_, number, text)| {
+    legal_structure_markup::opinion::headnotes(structure).find_map(|(_, number, text)| {
         let finder = Finder::new(text);
         finder.find(longest)?;
-        Some((number.map(str::to_owned).or_else(|| legal_structure::opinion::headnote_number(text)).unwrap_or_default().trim_matches(['.', ')', '(', ' ']).to_owned(), String::new()))
+        Some((number.map(str::to_owned).or_else(|| headnote_number(text)).unwrap_or_default().trim_matches(['.', ')', '(', ' ']).to_owned(), String::new()))
     }).filter(|answer| !answer.0.is_empty())
 }
 
@@ -902,10 +918,10 @@ fn grade_record(structure: &DocumentStructure, raw: &str, renditions: &[(String,
             pinned.entry((name, half(&question.citing))).or_default().push(((found.start + found.end) / 2, pin));
         }
     }
-    let numberings = pinned.iter().map(|(key, pins)| (key.clone(), legal_structure::opinion::citers_numbering(pins))).collect::<HashMap<_, _>>();
+    let numberings = pinned.iter().map(|(key, pins)| (key.clone(), legal_structure_markup::opinion::citers_numbering(pins))).collect::<HashMap<_, _>>();
     let every_citer = pinned.keys().map(|key| key.0.clone()).collect::<std::collections::BTreeSet<_>>().into_iter().map(|name| {
         let pins = [true, false].iter().filter_map(|side| pinned.get(&(name.clone(), *side))).flatten().copied().collect::<Vec<_>>();
-        let numbering = legal_structure::opinion::citers_numbering(&pins);
+        let numbering = legal_structure_markup::opinion::citers_numbering(&pins);
         (name, numbering)
     }).collect::<HashMap<_, _>>();
     tag_check(structure, &field, &our_units, &their_units, &ours, &theirs, table, tally, failures, id, &every_citer);
@@ -1034,7 +1050,7 @@ fn grade_record(structure: &DocumentStructure, raw: &str, renditions: &[(String,
                 _ => question.reporter.clone(),
             };
             let numbering = numberings.get(&(name, !half(&question.citing)));
-            let citers = numbering.and_then(|numbering| legal_structure::opinion::citers_page(numbering, (found.start + found.end) / 2)).map(|pages| (pages.0.to_string(), pages.1.to_string()));
+            let citers = numbering.and_then(|numbering| legal_structure_markup::opinion::citers_page(numbering, (found.start + found.end) / 2)).map(|pages| (pages.0.to_string(), pages.1.to_string()));
             tally.add(format!("{group}|citers|{}", outcome(question, &citers)));
             if citers.as_ref().is_some_and(|pages| pages.0 == pages.1) {
                 tally.add(format!("{group}|citers, one page|{}", outcome(question, &citers)));
@@ -1190,7 +1206,7 @@ fn tag_check(structure: &DocumentStructure, field: &Field, our_units: &[u16], th
         let result = outcome(&asked, &ours_said);
         tally.add(format!("{GROUP}|parser|{result}"));
         // The citers' numbering against the tags, which no citer wrote: the one check of it the citers cannot have leaked into.
-        let reckoned = names.iter().find_map(|name| legal_structure::opinion::citers_page(citers.get(name)?, (mine.start + mine.end) / 2)).map(|pages| (pages.0.to_string(), pages.1.to_string()));
+        let reckoned = names.iter().find_map(|name| legal_structure_markup::opinion::citers_page(citers.get(name)?, (mine.start + mine.end) / 2)).map(|pages| (pages.0.to_string(), pages.1.to_string()));
         tally.add(format!("{GROUP}|citers|{}", outcome(&asked, &reckoned)));
         if result != "right" {
             let at = mine.start.min(our_units.len());

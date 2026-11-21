@@ -40,6 +40,7 @@ export function cargo(args) {
     child.once("spawn", () => setPriority(child.pid, constants.priority.PRIORITY_BELOW_NORMAL));
     child.once("error", error => { console.error(error.message); process.exitCode = 1; });
     child.once("exit", code => { process.exitCode = code ?? 1; });
+    return child;
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) cargo(process.argv.slice(2));

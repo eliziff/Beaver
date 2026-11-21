@@ -14,7 +14,7 @@ export function createMemoryRouter(application: ReturnType<typeof createMemoryAp
   for (const scope of ["app", "project"] as const) {
     const path = scope === "app" ? "/app" : "/projects/:id";
     const target = (userId: string, id: unknown): MemoryTarget => ({ scope,
-      ownerId: scope === "app" ? userId : z.string().uuid().parse(id) });
+      ownerId: scope === "app" ? userId : z.guid().parse(id) });
     router.get(path, asyncRoute(async (req, res) => {
       const actor = applicationScope(res);
       res.json(await application.get(actor, target(actor.userId, req.params.id)));

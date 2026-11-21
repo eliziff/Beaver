@@ -39,7 +39,7 @@ export type ResearchFileAction = PublicResearchFileAction | { type: "merge";
   title?: string; actions?: Extract<PublicResearchFileAction, { type: "batch" }>["actions"];
   sources?: ResearchSourceReference[]; labels?: Record<string, string[]>; tables?: string[]; chats?: string[] };
 
-const uuid = z.string().uuid();
+const uuid = z.guid();
 const SOURCE_PART = (id: string) => `source.${id}.json`, QUERIES_PART = "queries.json";
 
 import { researchLabelPath as labelPath } from "mike/shared/runtime/researchLabels.mjs";

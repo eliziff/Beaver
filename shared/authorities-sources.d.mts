@@ -11,6 +11,8 @@ export type AttachedAuthoritySource = {
   /** Each page's printed number ("12", "iv") or null, read from the PDF once, when it was attached:
    *  a viewer shows it with the page, without reading the PDF again. */
   pageLabels?: Array<string | null>;
+  /** The pages (from 1) with no text of their own, read with its page numbers: what recognition would read. */
+  pagesNeedingOcr?: number[];
 };
 export type AuthoritySourceDecision =
   | { kind: "unresolved" }

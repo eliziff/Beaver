@@ -203,6 +203,7 @@ export async function openApp(record, { browser, html, serve, mode = "file", net
   const log = await routeNetwork(context, network);
   await context.addInitScript(instrument);
   for (const script of init) await context.addInitScript(script);
+
   const page = await context.newPage();
   page.setDefaultTimeout(60_000);
   const errors = [];
@@ -339,6 +340,7 @@ export class App {
   async close() {
     if (this.closed) return;
     this.closed = true;
+
     const asked = {};
     for (const { url, answer } of this.log) { const key = `${new URL(url).hostname} ${answer}`; asked[key] = (asked[key] ?? 0) + 1; }
     this.record.note(`${this.label} network`, asked);

@@ -5,7 +5,7 @@ import { AuthoritiesDomainError, attachedAuthoritySources, authorityCitationForm
   type AuthoritiesDraft, type AuthoritiesFreshReview, type AuthorityIdentity,
   type AuthorityKind, type AuthorityOccurrence, type AuthoritySourceLanguage, type AuthorityCitedCase,
   type AuthoritiesOutputMode, type AuthoritiesProfileId } from "./authoritiesDomain";
-import { authorityPdfReading } from "./authorityPdfText";
+import { plainAuthorityPdf } from "./authoritiesPdf";
 import { a2ajStorePath } from "./legalDataPath";
 import { canonicalJsonSha256, sha256 } from "./hash";
 import { structureNative } from "./structureNative";
@@ -60,6 +60,15 @@ export function editAuthoritiesDraft(draft: AuthoritiesDraft) {
     result: () => asRequestError(() => editor.result()), taken: () => applied.splice(0) };
 }
 
+/** Actions applied in order on one working copy: applied one draft at a time, each copies the whole draft (a brief of
+ *  120 authorities' gathering: 8 s of copying). Each action is applied as a copy of its own, as one alone is. */
+export function updateAuthoritiesDraftAll(draft: AuthoritiesDraft, actions: readonly AuthoritiesAction[]) {
+  if (!actions.length) return draft;
+  const editor = editAuthoritiesDraft(draft);
+  for (const action of actions) editor.apply(structuredClone(action));
+  return editor.result();
+}
+
 export function applyAuthoritiesInitialSettings(
   draft: AuthoritiesDraft, settings?: AuthoritiesInitialSettings,
 ) {
@@ -78,8 +87,8 @@ export function applyAuthoritiesInitialSettings(
   return changed;
 }
 
-type AttachOptions = { origin?: "manual" | "original" | "reconstructed"; sourceUrl?: string | null; pageCount?: number;
-  pageLabels?: Array<string | null> };
+export type AttachOptions = { origin?: "manual" | "original" | "reconstructed"; sourceUrl?: string | null; pageCount?: number;
+  pageLabels?: Array<string | null>; pagesNeedingOcr?: number[] };
 export function attachAuthorityPdf(draft: AuthoritiesDraft, authority: AuthorityIdentity,
   binding: WorkProductInput, filename: string, sourceSha256: string, language: AuthoritySourceLanguage, options: AttachOptions = {}) {
   return updateAuthoritiesDraft(draft, attachSourceAction(draft, authority, binding, filename, sourceSha256, language, options));
@@ -91,11 +100,11 @@ export function attachSourceAction(draft: AuthoritiesDraft, authority: Authority
   sourceSha256: string, language: AuthoritySourceLanguage, { origin = "manual",
     sourceUrl = authority.source.kind === "pending-canlii" ? authority.source.pdfUrl
       : attachedAuthoritySources(authority.source).find(source => source.language === language)?.sourceUrl
-        ?? authority.sourceIdentity?.externalUrl ?? null, pageCount, pageLabels }: AttachOptions = {}): AuthoritiesAction {
+        ?? authority.sourceIdentity?.externalUrl ?? null, pageCount, pageLabels, pagesNeedingOcr }: AttachOptions = {}): AuthoritiesAction {
   return { type: "attach-source", authorityId: authority.id, bindingRole:
     attachedAuthoritySources(authority.source).find(source => source.language === language)?.bindingRole
       ?? unusedRole(draft, `authority:${sha256(authority.key).slice(0, 24)}:${language}`),
-    binding, filename, sourceSha256, sourceUrl, language, origin, pageCount, pageLabels };
+    binding, filename, sourceSha256, sourceUrl, language, origin, pageCount, pageLabels, pagesNeedingOcr };
 }
 
 /** A merged-away authority keeps its role inside the survivor, so the same key can recur. */
@@ -191,8 +200,7 @@ export async function authorityPdfCaption(draft: AuthoritiesDraft, authorityId: 
   if (autoFetched && authority?.source.kind === "attached")
     throw new ApplicationError(400, `${authority.citation} already has a PDF; it was not replaced.`);
   if (!authority || authority.kind !== "case") return draft;
-  const reading = await authorityPdfReading({ bytes });
-  const pages = reading ? structureNative().pdfPageTexts(reading.document).slice(0, 2) : [];
+  const pages = structureNative().pdfPageTexts((await plainAuthorityPdf(bytes)).document).slice(0, 2);
   const other = openingOtherCase(draft, authority, pages);
   const native = structureNative();
   const name = other ? null : captionStyleOfCause(pages[0] ?? "", native.a2ajAliasGroups(a2ajStorePath(),

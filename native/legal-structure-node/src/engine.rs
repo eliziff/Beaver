@@ -1,11 +1,11 @@
 //! The engine's documents and the operations on them that do more than call a reader: what dispatch.rs, the one
 //! surface the Node addon and the browser's WebAssembly module share, calls beside the readers themselves.
 
-use legal_structure::{
-    analyze_instrument, analyze_native_markup, docx_structure_lint, journal_document_structure, journal_text_document_structure,
-    provider_text_document_structure, utf16_prefix_ceil, AuthoritativeTableCell, DocumentQuery, DocumentStructure,
-    FollowDirection, JournalPageLabel, NativeMarkupInput, NodeKind, ProviderTextInput,
-};
+use legal_structure::{analyze_instrument, journal_document_structure, journal_text_document_structure, provider_text_document_structure, utf16_prefix_ceil, AuthoritativeTableCell, DocumentQuery, DocumentStructure, FollowDirection, JournalPageLabel, NodeKind, ProviderTextInput};
+#[cfg(feature = "docx")]
+use legal_pdf_language::docx_structure_lint;
+
+use legal_structure_markup::{analyze_native_markup, NativeMarkupInput};
 use legal_structure_features::{grounded_prose_errors, VisibleEvidenceText};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
@@ -67,7 +67,7 @@ pub enum StructureRequest {
     ProviderText { input: ProviderTextInput },
     NativeMarkup { input: NativeMarkupInput },
     /// A CourtListener opinion read whole: every rendition, the case's citations and its cluster's fields.
-    Opinion { record: legal_structure::opinion::OpinionRecord, url: Option<String> },
+    Opinion { record: legal_structure_markup::opinion::OpinionRecord, url: Option<String> },
     Journal {
         article_id: usize,
         url: Option<String>,
@@ -83,11 +83,21 @@ pub(crate) enum NativeProduct {
     Structure(DocumentStructure),
     /// A store's document, known by its revision and derived where its structure is first read: a source is looked up
     /// for many citations whose text is never read.
-    #[cfg(feature = "a2aj")]
+    #[cfg(feature = "stores")]
     Reading { revision: String, input: std::sync::Mutex<Option<legal_structure::ProviderTextInput>>,
         structure: std::sync::OnceLock<DocumentStructure> },
     #[cfg(feature = "legalpdf")]
     Pdf(legalpdf::PdfDocument),
+}
+
+/// A CourtListener case as its quotations are linked: the page CourtListener prints for it (modelled from its records)
+/// and its opinions' documents, in the order the page prints them, each quotation located in every one of them and
+/// linked from the one `location_order` chooses. Held weakly: an opinion handed to the caller holds the case; one the
+/// caller did not ask for is held by the case (`kept`), and holds no case itself.
+pub struct CourtListenerCase {
+    pub page: legal_structure_features::CourtListenerPage,
+    pub opinions: std::sync::OnceLock<Vec<std::sync::Weak<NativeDocument>>>,
+    pub kept: std::sync::OnceLock<Vec<std::sync::Arc<NativeDocument>>>,
 }
 
 pub struct NativeDocument {
@@ -100,14 +110,19 @@ pub struct NativeDocument {
     /// The CanLII page of the document's source, where its reading names one (an A2AJ document's, read with its
     /// metadata): where a passage of it is routed.
     pub(crate) canlii: Option<String>,
+    /// The document's CourtListener case, where it is an opinion read from CourtListener: the page the case's
+    /// quotations are linked on and its opinions.
+    pub(crate) courtlistener: Option<std::sync::Arc<CourtListenerCase>>,
     /// The PDF's page maps read so far, by the reports' first pages they are anchored on (`pdf_page_map`): a viewer
     /// asks for the map, the printed pages and the passages, each reading the same map.
+    #[cfg(feature = "legalpdf")]
     page_maps: std::sync::Mutex<Vec<(Vec<u32>, Vec<legalpdf::PdfPageBinding>)>>,
 }
 
 impl NativeDocument {
     pub(crate) fn new(product: NativeProduct) -> Self {
-        Self { product, query: DocumentQuery::new(), quotes: Default::default(), canlii: None, page_maps: Default::default() }
+        Self { product, query: DocumentQuery::new(), quotes: Default::default(), canlii: None, courtlistener: None,
+            #[cfg(feature = "legalpdf")] page_maps: Default::default() }
     }
 
     /// A structure the engine read, as its document.
@@ -116,8 +131,8 @@ impl NativeDocument {
     }
 
     /// A store's reading, as its document (`a2aj_store::Make`).
-    #[cfg(feature = "a2aj")]
-    pub(crate) fn reading(reading: legal_structure_features::a2aj_store::Reading) -> Self {
+    #[cfg(feature = "stores")]
+    pub(crate) fn reading(reading: legal_structure_stores::a2aj_store::Reading) -> Self {
         Self { query: DocumentQuery::with_cited_names(reading.cited_names), canlii: reading.canlii, ..Self::new(NativeProduct::Reading {
             revision: reading.revision, input: std::sync::Mutex::new(Some(reading.input)), structure: std::sync::OnceLock::new() }) }
     }
@@ -125,7 +140,7 @@ impl NativeDocument {
     /// The document's revision, known without deriving a store's reading.
     pub fn revision(&self) -> &str {
         match &self.product {
-            #[cfg(feature = "a2aj")]
+            #[cfg(feature = "stores")]
             NativeProduct::Reading { revision, .. } => revision,
             _ => &self.structure().revision,
         }
@@ -134,13 +149,13 @@ impl NativeDocument {
     pub fn structure(&self) -> &DocumentStructure {
         match &self.product {
             NativeProduct::Structure(structure) => structure,
-            #[cfg(feature = "a2aj")]
+            #[cfg(feature = "stores")]
             NativeProduct::Reading { revision, input, structure } => structure.get_or_init(|| {
                 let input = input.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take()
                     .expect("a reading is derived once");
                 let (citation, kind) = (input.citation.clone(), input.source_kind);
-                let reading = |input| legal_structure_features::a2aj_store::derived_structure(
-                    legal_structure_features::a2aj_store::Reading { revision: revision.clone(), input, cited_names: None, canlii: None });
+                let reading = |input| legal_structure_stores::a2aj_store::derived_structure(
+                    legal_structure_stores::a2aj_store::Reading { revision: revision.clone(), input, cited_names: None, canlii: None });
                 // A text the reader cannot read is a document without text, as its lookup found it.
                 reading(input).unwrap_or_else(|_| reading(legal_structure::ProviderTextInput::new(citation, kind, ""))
                     .expect("an empty text is read"))
@@ -161,7 +176,7 @@ pub fn derive_document_structure(request: StructureRequest) -> CoreResult<Native
             analyze_instrument(text, id, &table_cells, reconstruct_lineation).map_err(|error| error.to_string())?,
         StructureRequest::ProviderText { input } => provider_text_document_structure(input).map_err(|error| error.to_string())?,
         StructureRequest::NativeMarkup { input } => analyze_native_markup(input).map_err(|error| error.to_string())?,
-        StructureRequest::Opinion { record, url } => legal_structure::opinion::opinion_structure(&record, url),
+        StructureRequest::Opinion { record, url } => legal_structure_markup::opinion::opinion_structure(&record, url),
         StructureRequest::Journal { article_id, url, filename, text, page_rows } => if let Some(filename) = filename {
             let file = File::open(filename).map_err(|error| error.to_string())?;
             journal_document_structure(article_id, url, BufReader::new(file), &page_rows)
@@ -175,7 +190,8 @@ pub fn derive_document_structure(request: StructureRequest) -> CoreResult<Native
     Ok(NativeDocument::of(structure))
 }
 
-pub fn docx_structure_lint_json(document: &NativeDocument) -> CoreResult<legal_structure::DocxLintReport> {
+#[cfg(feature = "docx")]
+pub fn docx_structure_lint_json(document: &NativeDocument) -> CoreResult<legal_pdf_language::DocxLintReport> {
     #[cfg(feature = "legalpdf")]
     {
         if matches!(document.product, NativeProduct::Pdf(_)) {
@@ -200,7 +216,7 @@ pub fn document_anchors(document: &NativeDocument, kind: Option<NodeKind>, end: 
 
 /// The pages a text's full citations of reported cases cite ("[1986] 1 SCR 103" cites 103).
 pub fn reporter_pages(text: &str) -> Vec<String> {
-    use legal_structure::citations::{extract, Authority, Form, Format, Options};
+    use legal_citations::{extract, Authority, Form, Format, Options};
     extract(text, &Options { resolve: false, ..Options::default() }).into_iter()
         .filter(|citation| citation.form == Form::Full && citation.authority == Authority::Case && citation.format == Some(Format::Reporter))
         .filter_map(|citation| citation.fields.page)
@@ -227,8 +243,22 @@ pub fn quote_locate_document(document: &NativeDocument, source: &legal_structure
         locate(&mut Default::default())
     };
     Ok(located.into_iter().zip(quotes).map(|(located, item)| {
-        let link = legal_structure_features::quote_link(&document.query, document.structure(), document.canlii.as_deref(), source,
-            &located.found, &item.quote);
+        let link = match &document.courtlistener {
+            // A CourtListener opinion's quotation is linked on its case's page, from whichever of the case's opinions
+            // the locator places it in best (location_order), whichever opinion it was asked of.
+            Some(case) => {
+                let opinions = case.opinions.get().map(|opinions| opinions.iter().filter_map(std::sync::Weak::upgrade).collect::<Vec<_>>()).unwrap_or_default();
+                opinions.iter().enumerate().filter_map(|(order, opinion)| {
+                    let found = legal_structure_features::locate_document_quotes(&mut opinion.quotes.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
+                        opinion.structure(), &opinion.query, source.quote_source(), std::slice::from_ref(item), false).into_iter().next()?.found;
+                    Some((order, opinion, found))
+                }).min_by(|left, right| legal_structure_features::location_order((left.0, &left.2), (right.0, &right.2)))
+                    .and_then(|(_, opinion, found)| legal_structure_features::quote_link(&opinion.query, opinion.structure(), None, source,
+                        Some(&case.page), &found, &item.quote))
+            }
+            None => legal_structure_features::quote_link(&document.query, document.structure(), document.canlii.as_deref(), source,
+                None, &located.found, &item.quote),
+        };
         if !compare {
             return LocatedQuotation { located, errors: None, link };
         }

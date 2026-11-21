@@ -168,12 +168,18 @@ type Ahead = { choice: Choice; marks: { status: 'queued' } | { status: 'preparin
 type Store = { draft: string; product: AuthoritiesProduct; abort: AbortController; sources: Map<string, Ahead>;
   queue: Ahead[]; running: boolean };
 const stores = new WeakMap<AuthoritiesHost, Store>(), draftKeys = new WeakMap<AuthoritiesProduct['state'], string>();
+// What gathering changes as each source arrives, which no source's marks read: the sources attached (each source's own
+// PDF is its key, sourceKey), where their files are, and why a lookup or download failed. A source arriving no longer
+// discards the marks prepared for the others.
+const GATHERED = ['source', 'sourceLookupFailure', 'sourceVerificationUrl', 'sourceDownloadFailure'];
 const draftKey = (product: AuthoritiesProduct) => {
   let key = draftKeys.get(product.state);
+  const authorities = key === undefined ? new Set<unknown>(Object.values(product.state.authorities)) : undefined;
   if (key === undefined) draftKeys.set(product.state, key = `${product.id}\0${JSON.stringify(product.state,
     function (name, value) { return name === 'annotations' || name === 'excerpt' && typeof value === 'boolean' ||
       this === product.state.settings && ['caseCopy', 'legislationCopy', 'otherCopy', 'contextParagraphs', 'contextPages', 'excerptFirstPage', 'caseLinks'].includes(name) ||
-      name === 'stage' && this === product.state ? undefined : value; })}`);
+      authorities!.has(this) && GATHERED.includes(name) ||
+      (name === 'stage' || name === 'bindings') && this === product.state ? undefined : value; })}`);
   return key;
 };
 const sourceKey = (choice: Choice) => `${choice.bindingRole}\0${choice.sourceSha256}`;

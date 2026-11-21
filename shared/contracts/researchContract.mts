@@ -5,7 +5,7 @@ import { textField } from "./textField.mjs";
 const counts = z.object({ labels: z.number().int().nonnegative(), sources: z.number().int().nonnegative(),
   passages: z.number().int().nonnegative(), tables: z.number().int().nonnegative().optional(),
   results: z.number().int().nonnegative().optional() }).strict();
-export const researchChangeSummarySchema = z.object({ id: z.string().uuid(), title: z.string().min(1).max(200),
+export const researchChangeSummarySchema = z.object({ id: z.guid(), title: z.string().min(1).max(200),
   createdAt: z.string().datetime(), executor: z.enum(["human", "assistant"]), model: z.string().optional(), counts }).strict();
 type ResearchChangeSummary = z.infer<typeof researchChangeSummarySchema>;
 
@@ -38,7 +38,7 @@ export type ResearchFileState = { schemaVersion: "beaver.research.v2";
   labels: Record<string, ResearchLabel>; sources: Record<string, ResearchSource>;
   queries: ResearchPartReference | null; note: string; tables?: string[]; chats?: string[];
   history?: ResearchPartReference; proposals?: ResearchChangeSummary[] };
-const uuid = z.string().uuid();
+const uuid = z.guid();
 type ResearchCategory<Member> = { id: string; name: string; definition?: string; color?: string | null;
   members: Member[]; children: ResearchCategory<Member>[] };
 export type ResearchSourceLabelNode = ResearchCategory<string>;
@@ -190,10 +190,10 @@ export type ResearchFileOf<Document> = { document: Document; versionId: string;
   workingRevision: number; state: ResearchFileState };
 
 const changeField = z.object({ target: z.enum(["label", "source", "passage", "workspace", "table", "result"]),
-  id: z.string().min(1).max(200), sourceId: z.string().uuid().optional(),
+  id: z.string().min(1).max(200), sourceId: z.guid().optional(),
   field: z.string().min(1).max(300), before: z.unknown(), after: z.unknown() }).strict();
 export const researchChangeSchema = researchChangeSummarySchema.extend({ userId: z.string(),
-  status: z.enum(["pending", "applied", "rejected"]), undoOf: z.string().uuid().optional(),
+  status: z.enum(["pending", "applied", "rejected"]), undoOf: z.guid().optional(),
   supersededBy: uuid.optional(), organization: researchOrganizationSchema.optional(),
   resolvedBy: z.string().optional(), resolvedAt: z.string().datetime().optional(),
   changes: z.array(changeField).max(500_000) }).strict();

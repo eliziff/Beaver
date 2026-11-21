@@ -45,10 +45,7 @@ import { legalEvidenceResourceReference } from "../chat/legalEvidence";
 
 const MAX_MODEL_CHARS = 1_000_000;
 const id = textField(200);
-const projectId = z.string({
-  required_error: "project_id must be a non-empty string or null",
-  invalid_type_error: "project_id must be a non-empty string or null",
-}).trim().min(1, "project_id must be a non-empty string or null").max(200);
+const projectId = z.string({ error: "project_id must be a non-empty string or null" }).trim().min(1, "project_id must be a non-empty string or null").max(200);
 const column = z.object({
   index: z.number().int().nonnegative().max(10_000),
   name: textField(200),
@@ -110,20 +107,11 @@ export const tabularDtos = {
     documentName: z.string().trim().max(500).default(""),
     tags: z.array(textField(200)).max(100).default([]),
   }).strict(),
-  clear: z.object({ document_ids: z.array(rowId, {
-    required_error: "document_ids is required",
-    invalid_type_error: "document_ids is required",
-  }).min(1, "document_ids is required").max(500)
+  clear: z.object({ document_ids: z.array(rowId, { error: "document_ids is required" }).min(1, "document_ids is required").max(500)
     .transform((value) => [...new Set(value)]),
     column_index: z.number().int().nonnegative().optional() }).strict(),
-  regenerate: z.object({ document_id: z.string({
-    required_error: "document_id and column_index are required",
-    invalid_type_error: "document_id and column_index are required",
-  }).trim().min(1, "document_id and column_index are required").max(4_000),
-    column_index: z.number({
-      required_error: "document_id and column_index are required",
-      invalid_type_error: "document_id and column_index are required",
-    }).int().nonnegative(),
+  regenerate: z.object({ document_id: z.string({ error: "document_id and column_index are required" }).trim().min(1, "document_id and column_index are required").max(4_000),
+    column_index: z.number({ error: "document_id and column_index are required" }).int().nonnegative(),
     ...modelOptions }).strict(),
   generate: z.object(modelOptions).strict().default({}),
 };

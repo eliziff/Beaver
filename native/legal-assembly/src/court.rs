@@ -1,7 +1,7 @@
 //! A court record as the Court Records builder files it: its parts joined into one PDF, an affidavit with its exhibits
 //! (each behind its certificate), or a record in volumes, each with its cover and index, numbered, labelled,
 //! bookmarked and linked, and divided where the court limits a filing's pages or bytes.
-use crate::dispatch::{Buffer, Bytes};
+use engine_bytes::{Buffer, Bytes};
 use legalpdf::compose::{map_outline, page_frames, read_outline, Composer, Face, Label, Meta, Outline, Position, Rgb, Target};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;

@@ -189,16 +189,74 @@ def go_respond(*, instructions, content, schema, model, timeout_seconds, log, se
     raise RuntimeError("OpenCode Go gave no answer after 5 tries")
 
 
+# A model named "claude/<id>" is Claude Code's (`claude -p`, the signed-in claude.ai subscription), spawned through the
+# repo's one CLI choke point (benchmarks/harvey-labs/utils/claude_cli.py: no inherited third-party routing, the served
+# model checked): the images and the prompt as one user message, the schema as its structured output, no tools.
+CLAUDE_PREFIX = "claude/"
+_claude_cli = []
+
+
+def claude_cli():
+    if not _claude_cli:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("claude_cli", Path(__file__).resolve().parents[2] / "benchmarks/harvey-labs/utils/claude_cli.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _claude_cli.append(module)
+    return _claude_cli[0]
+
+
+class UsageLimit(RuntimeError):
+    """The subscription's usage limit answered instead of the model: a run stops here rather than meet it on every call."""
+
+
+def claude_respond(*, instructions, image_paths, prompt, schema, model, effort, timeout_seconds, log):
+    """One structured answer from `claude -p`: the same images and prompt respond() sends, as one stream-json message,
+    the schema in the session's initialize request (as the Agent SDK sends it), all on stdin."""
+    cli = claude_cli()
+    content = [*({"type": "image", "source": {"type": "base64", "media_type": mimetypes.guess_type(str(p))[0] or "image/png",
+                                                "data": base64.b64encode(Path(p).read_bytes()).decode()}} for p in image_paths),
+               {"type": "text", "text": prompt}]
+    name = model[len(CLAUDE_PREFIX):]
+    args = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--model", name,
+            "--system-prompt", instructions, "--tools", "", "--strict-mcp-config", "--setting-sources", "", "--no-session-persistence",
+            *(["--effort", effort] if effort else [])]
+    stdin = [{"type": "control_request", "request_id": "initialize", "request": {"subtype": "initialize", "jsonSchema": schema}},
+             {"type": "user", "message": {"role": "user", "content": content}}]
+    done = cli.run(args, input="".join(json.dumps(m) + "\n" for m in stdin), timeout=timeout_seconds)
+    result = next((e for e in map(json.loads, filter(str.strip, reversed(done.stdout.splitlines()))) if e.get("type") == "result"), None)
+    if result is None:
+        raise RuntimeError(f"claude -p exit {done.returncode} with no result: {done.stderr.strip()[-1000:]}")
+    if result.get("is_error") and "limit" in str(result.get("result")).lower():
+        raise UsageLimit(f"claude -p: {result.get('result')}")
+    cli.verify_served_model(result, name)
+    u = result.get("usage") or {}
+    counts = {"input_tokens": u.get("input_tokens", 0) + u.get("cache_read_input_tokens", 0) + u.get("cache_creation_input_tokens", 0),
+              "cached_input_tokens": u.get("cache_read_input_tokens", 0), "cache_write_input_tokens": u.get("cache_creation_input_tokens", 0),
+              "output_tokens": u.get("output_tokens", 0)}
+    counts["total_tokens"] = counts["input_tokens"] + counts["output_tokens"]
+    log.write(json.dumps({"type": "turn.completed", "usage": counts, "session_id": result.get("session_id"),
+                          "served": list(result.get("modelUsage") or {}), "cost_usd": result.get("total_cost_usd")}) + "\n")
+    if result.get("is_error") or result.get("structured_output") is None:
+        # A usage limit is not a rejected answer: it stops the call (RuntimeError is never retried as feedback).
+        raise RuntimeError(f"claude -p: {str(result.get('result') or result.get('subtype'))[:500]}")
+    return json.dumps(result["structured_output"])
+
+
 def invoke(*, prompt, schema_path, image_paths, model, effort, work_dir, timeout_seconds, extra_args=(), instructions="", cache_key=None):
     """The `codex_runner.transport.invoke` contract over the direct backend: the images, then the
     prompt, as `codex exec` sends them; the answer parsed, the last message and the events (with the
     usage `calls.event_usage` reads) in work_dir. extra_args (codex exec's flags) have no meaning here.
-    A model named opencode-go/<id> is answered by OpenCode Go (its effort has no meaning there)."""
+    A model named opencode-go/<id> is answered by OpenCode Go (its effort has no meaning there), one
+    named claude/<id> by Claude Code."""
     content = [*(image(p) for p in image_paths), text(prompt)]
     work_dir = Path(work_dir)
     schema = json.loads(Path(schema_path).read_text(encoding="utf-8"))
     with open(work_dir / "events.jsonl", "w", encoding="utf-8") as log:
-        if model.startswith(GO_PREFIX):
+        if model.startswith(CLAUDE_PREFIX):
+            answer = claude_respond(instructions=instructions, image_paths=image_paths, prompt=prompt, schema=schema, model=model, effort=effort,
+                                    timeout_seconds=timeout_seconds, log=log)
+        elif model.startswith(GO_PREFIX):
             answer = go_respond(instructions=instructions, content=content, schema=schema, model=model, timeout_seconds=timeout_seconds, log=log,
                                 session=cache_key or str(uuid.uuid4()))
         else:

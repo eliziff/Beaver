@@ -9,14 +9,14 @@ import { sql, type RelationalDatabase } from "./relational";
 import { enqueueJob, type JobHandler, type Json } from "./jobQueue";
 import { sha256 } from "./hash";
 
-const upload = z.object({ client_key: z.string().uuid(), filename: z.string().trim().min(1).max(200),
+const upload = z.object({ client_key: z.guid(), filename: z.string().trim().min(1).max(200),
   size_bytes: z.number().int().min(1).max(MAX_OBJECT_SIZE_BYTES), source_sha256: z.string().regex(/^[a-f0-9]{64}$/u),
-  project_id: z.string().uuid().nullable().default(null), folder_id: z.string().uuid().nullable().default(null),
+  project_id: z.guid().nullable().default(null), folder_id: z.guid().nullable().default(null),
   library_kind: z.enum(["file", "template"]).default("file"),
-  workflow_id: z.string().uuid().nullable().default(null),
+  workflow_id: z.guid().nullable().default(null),
   purpose: z.enum(["document_create", "version_create", "version_replace"]).default("document_create"),
-  target_document_id: z.string().uuid().nullable().default(null),
-  expected_version_id: z.string().uuid().nullable().default(null),
+  target_document_id: z.guid().nullable().default(null),
+  expected_version_id: z.guid().nullable().default(null),
   expected_working_revision: z.number().int().min(0).nullable().default(null),
 }).strict().refine((row) => row.purpose === "document_create"
   ? row.target_document_id === null && row.expected_version_id === null && row.expected_working_revision === null &&

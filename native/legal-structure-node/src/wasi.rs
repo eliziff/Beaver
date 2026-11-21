@@ -5,61 +5,59 @@
 
 use crate::dispatch;
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::arch::wasm32::memory_size;
 
-/// The system allocator, growing linear memory a quarter at a time. Left alone it
-/// grows by the 64 KiB it lacks, and the browser takes about a millisecond per
-/// growth: thousands of them while one large PDF is read.
-struct QuarterGrowth;
+/// The system allocator, kept ahead of what it is asked. It grows linear memory by the 64 KiB it lacks, some thousands
+/// of times in a parse, and a growth costs the browser in proportion to the memory's size (0.4 ms at 150 MB, 1 ms at
+/// 600 MB): so after each growth it is asked for a sixteenth of the memory's size and given it back, which it then
+/// holds free. Linear memory never shrinks, so what an allocator takes beyond what the engine holds is the page's for
+/// good: mimalloc (the addon's, node.rs) takes it by 32 MiB arenas and by a page per size class, and an engine holding
+/// 146 MB had grown to 248 MB with it, where it grows to 202 MB with this (2026-11-17, a warm-up and a 67-page
+/// judgment; the page then held 420 MB where it had held 460 MB, and a cold import took 2.15 s where it took 2.09 s).
+struct Ahead;
 
-const PAGE: usize = 64 * 1024;
-
-fn reserve_after(before: usize) {
-    let after = memory_size(0);
-    if after == before {
-        return;
-    }
-    // Claimed and released at once, the reserve stays at the top of the heap
-    // for the allocations that follow; linear memory never shrinks either way.
-    if let Ok(layout) = Layout::from_size_align(after * PAGE / 4, 16) {
-        // SAFETY: the layout is non-zero; the block is released unread.
-        unsafe {
-            let block = System.alloc(layout);
-            if !block.is_null() {
-                System.dealloc(block, layout);
-            }
+impl Ahead {
+    /// # Safety
+    /// As [`GlobalAlloc::alloc`]: `take` is one of the system allocator's calls.
+    unsafe fn taking(take: impl FnOnce() -> *mut u8) -> *mut u8 {
+        let before = core::arch::wasm32::memory_size(0);
+        let taken = take();
+        let pages = core::arch::wasm32::memory_size(0);
+        if pages != before {
+            let chunk = Layout::from_size_align_unchecked((pages << 12).max(4 << 20), 16);
+            let held = System.alloc(chunk);
+            if !held.is_null() { System.dealloc(held, chunk); }
         }
+        taken
     }
 }
 
-// SAFETY: every call is the system allocator's own; the reserve only frees
-// what it allocated.
-unsafe impl GlobalAlloc for QuarterGrowth {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let before = memory_size(0);
-        let block = System.alloc(layout);
-        reserve_after(before);
-        block
-    }
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        let before = memory_size(0);
-        let block = System.alloc_zeroed(layout);
-        reserve_after(before);
-        block
-    }
-    unsafe fn realloc(&self, block: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        let before = memory_size(0);
-        let moved = System.realloc(block, layout, size);
-        reserve_after(before);
-        moved
-    }
-    unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {
-        System.dealloc(block, layout)
+// SAFETY: every call is the system allocator's own, with the layout it was given.
+unsafe impl GlobalAlloc for Ahead {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 { Self::taking(|| System.alloc(layout)) }
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 { Self::taking(|| System.alloc_zeroed(layout)) }
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) { System.dealloc(pointer, layout) }
+    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        Self::taking(|| System.realloc(pointer, layout, size))
     }
 }
 
 #[global_allocator]
-static ALLOCATOR: QuarterGrowth = QuarterGrowth;
+static ALLOCATOR: Ahead = Ahead;
+
+extern "C" {
+    fn __wasm_call_ctors();
+}
+
+/// The engine's constructors, run once by its host (wasi.mjs's `initialize`). Naming them here keeps the linker from
+/// wrapping every export in a run of the constructors and the exit handlers, which an engine called many times runs
+/// once.
+///
+/// # Safety
+/// Called once, before any other export.
+#[no_mangle]
+pub unsafe extern "C" fn _initialize() {
+    __wasm_call_ctors();
+}
 
 #[no_mangle]
 pub extern "C" fn authorities_alloc(length: usize) -> *mut u8 {

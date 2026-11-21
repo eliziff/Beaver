@@ -36,10 +36,10 @@ const recovery = z.object({
   email: z.string().trim().email().max(320),
   next: z.string().max(2_048).optional(),
 }).strict();
-const factor = z.object({ factorId: z.string().uuid() }).strict();
+const factor = z.object({ factorId: z.guid() }).strict();
 const verification = factor.extend({
   code: z.string().trim().regex(/^\d{6}$/u),
-  challengeId: z.string().uuid().optional(),
+  challengeId: z.guid().optional(),
 }).strict();
 
 function invalid(res: Response) {

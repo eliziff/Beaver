@@ -1,6 +1,6 @@
 #![recursion_limit = "512"]
 #![cfg_attr(target_arch = "wasm32", allow(dead_code, unused_imports))]
-//! CourtListener's opinion records through the structure parser (legal_structure::opinion::opinion_structure): their pages,
+//! CourtListener's opinion records through the structure parser (legal_structure_markup::opinion::opinion_structure): their pages,
 //! paragraphs, notes, headings and headnotes. Records come as folders (fields.json and one file per rendition) or
 //! packed, one JSON line each ({"id", "files": {name: text}}, experiments/courtlistener-census/pack_kept.py).
 //!
@@ -17,6 +17,9 @@
 //! OUT/failures.jsonl, each failure by class and record, and OUT/summary.json, each class's count and the timings. Built with
 //! --no-default-features: no PDF stack is needed here.
 
+// The citation engine's data (legal-citations-data): this program runs the citation engine, whose data the program supplies.
+use legal_citations_data as _;
+use legal_citations as _;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "courtlistener_grade/grade.rs"]
 mod grade;
@@ -31,7 +34,23 @@ fn main() {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod tool {
-    use legal_structure::opinion::{front_lines, headnotes, marks_in_notes, parse_failures, parse_screens, nodes, opinion_structure, quote_miss, reading, receipt_miss, source_faults_left, spans, unheld_text, witnessed_opinion_structure, OpinionCitation, OpinionRecord, Witness};
+    use legal_structure_markup::opinion::{front_lines, headnotes, marks_in_notes, parse_failures, parse_screens, nodes, opinion_structure, quote_miss, reading, receipt_miss, spans, unheld_text, witnessed_opinion_structure, OpinionCitation, OpinionRecord, Witness};
+
+    /// What is left in the text of two faults of the source: letters in the shifted font, and runs of a pleading's line numbers
+    /// (five or more lines in a row opening on numbers that climb by one).
+    fn source_faults_left(structure: &legal_structure::DocumentStructure) -> (usize, usize) {
+        static LEAD: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+        let lead = LEAD.get_or_init(|| regex::Regex::new(r"^\s{0,8}(\d{1,2})(?:\s|$)").unwrap());
+        const RUN: usize = 5;
+        let (mut margins, mut run, mut last) = (0, 0, 0);
+        for line in structure.text.lines().filter(|line| !line.trim().is_empty()) {
+            let number = lead.captures(line).and_then(|capture| capture[1].parse::<u32>().ok());
+            run = if number.is_some_and(|number| number == last + 1) { run + 1 } else { 1 };
+            if run == RUN { margins += RUN; } else if run > RUN { margins += 1; }
+            last = number.unwrap_or(0);
+        }
+        (structure.text.matches('\u{3}').count(), margins)
+    }
     use legal_structure::{DocumentStructure, NodeKind, StructureNode};
     use serde_json::{json, Value};
     use std::collections::{BTreeMap, HashMap, HashSet};
@@ -113,7 +132,7 @@ mod tool {
         let opinion = reading(structure);
         let (faults, unheld) = (source_faults_left(structure), unheld_text(structure));
         let (pages, notes, headings, parts) = (|| nodes(structure, NodeKind::Page), || nodes(structure, NodeKind::Footnote), || nodes(structure, NodeKind::Heading), || nodes(structure, NodeKind::Section));
-        let paragraphs = || legal_structure::opinion::paragraphs(structure);
+        let paragraphs = || legal_structure_markup::opinion::paragraphs(structure);
         let mut series = BTreeMap::<&str, Vec<&str>>::new();
         let mut sources = BTreeMap::<&str, usize>::new();
         for page in pages() {

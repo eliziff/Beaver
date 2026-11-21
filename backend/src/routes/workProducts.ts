@@ -7,8 +7,8 @@ import type { WorkProductApplication } from "../lib/workProductApplication";
 import { WORK_PRODUCT_KINDS } from "../lib/workProduct";
 import { requireAuth } from "../middleware/auth";
 
-const id = z.string().uuid();
-const outputRefs = z.record(z.object({ documentId: textField(200), versionId: textField(200) }).strict())
+const id = z.guid();
+const outputRefs = z.record(z.string(), z.object({ documentId: textField(200), versionId: textField(200) }).strict())
   .refine((value) => Object.keys(value).length <= 100 && Object.keys(value).every((key) =>
     key.length > 0 && key.length <= 100), "Too many or invalid output roles");
 const project = id.nullable().optional();

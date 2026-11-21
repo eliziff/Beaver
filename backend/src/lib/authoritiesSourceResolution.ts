@@ -4,7 +4,7 @@ import { ApplicationError } from "./applicationError";
 import { authorityCitationServices, caseNameMismatch, editAuthoritiesDraft } from "./authoritiesActions";
 import { authorityCitationForms, authoritySourceRequirement, canliiCasePage, citationForms,
   type AuthoritiesDraft, type AuthorityCitedCase, type AuthorityIdentity, type AuthoritySourceIdentity,
-  type AuthoritySourceLookupFailure } from "./authoritiesDomain";
+  type AuthoritiesAction, type AuthoritySourceLookupFailure } from "./authoritiesDomain";
 import { buildCanliiPdfUrl } from "mike/shared/runtime/canliiPageUrls.mjs";
 import { canonicalJsonSha256 } from "./hash";
 import { A2AJUnavailable, a2ajLegalSourceProvider, stableA2AJSourceId } from "./legalSources/a2aj";
@@ -159,7 +159,8 @@ export type ResolvedSource = Pick<NonNullable<Awaited<ReturnType<SourceServices[
  *  A lookup a provider did not answer is recorded on its authority, to be asked again. */
 export async function lookUpAuthorities(initial: AuthoritiesDraft, sources: SourceServices, signal: AbortSignal | undefined,
   onlyAuthorityId: string | undefined, progress: ((message: string) => void) | undefined, citedCases: "resolve" | "warn",
-  wanted: (draft: AuthoritiesDraft, authority: AuthorityIdentity, id: string) => boolean) {
+  wanted: (draft: AuthoritiesDraft, authority: AuthorityIdentity, id: string) => boolean,
+  report?: (actions: AuthoritiesAction[]) => void) {
   // Retrying an unanswered lookup retries every unanswered lookup: one request, not one per row.
   const retrying = !onlyAuthorityId ? null : new Set(initial.authorities[onlyAuthorityId].sourceLookupFailure
     ? initial.authorityOrder.filter((id) => initial.authorities[id]?.sourceLookupFailure) : [onlyAuthorityId]);
@@ -194,11 +195,29 @@ export async function lookUpAuthorities(initial: AuthoritiesDraft, sources: Sour
   let looked = 0;
   const lookup = () => candidates.length && progress?.(`Looking up authorities · ${looked} of ${candidates.length}`);
   lookup();
-  const resolutions = await mapBounded(candidates, async (candidate) => {
-    const resolved = await resolveCandidate(candidate);
-    looked += 1; lookup();
-    return resolved;
+  // Each answer is taken in the candidates' order as soon as it and those before it have come, not when the last lookup
+  // ends: a host shown each step (`report`) has each authority's source the moment it is found.
+  type Resolved = Awaited<ReturnType<typeof resolveCandidate>>;
+  const answers = candidates.map(() => {
+    let resolve!: (value: Resolved) => void, reject!: (reason: unknown) => void;
+    const promise = new Promise<Resolved>((taken, refused) => { resolve = taken; reject = refused; });
+    promise.catch(() => undefined);
+    return { promise, resolve, reject };
   });
+  const asked = mapBounded(candidates, async (candidate, index) => {
+    try {
+      const resolved = await resolveCandidate(candidate);
+      looked += 1; lookup();
+      answers[index].resolve(resolved);
+      // A host that saves each step asks this same runtime to apply it: where the runtime has one thread (a page),
+      // the next lookup waits a turn so that save is made now, not after the last lookup.
+      if (report) await new Promise((turn) => setTimeout(turn, 0));
+    } catch (error) {
+      for (const answer of answers) answer.reject(error);
+      throw error;
+    }
+  });
+  asked.catch(() => undefined);
   async function resolveCandidate({ id, authority }: typeof candidates[number]) {
     signal?.throwIfAborted();
     if (authority.sourceIdentity && authority.sourceIdentity.provider !== "a2aj") return { source: null };
@@ -225,9 +244,17 @@ export async function lookUpAuthorities(initial: AuthoritiesDraft, sources: Sour
     return failure ? { failure } : { source: null };
   }
   const resolvedSources = new Map<string, ResolvedSource>();
+  let reported = 0;
   for (let index = 0; index < candidates.length; index += 1) {
     signal?.throwIfAborted();
-    const { id, authority } = candidates[index], resolved = resolutions[index];
+    // What the authorities before this one came to is reported before this one's answer is waited for: a step at
+    // most each quarter second, so a host saving each step makes a few saves a second however many authorities
+    // answer at once (a long brief's answers kept by the engine all come in the same instant).
+    if (report && Date.now() - reported >= 250) {
+      const made = editor.taken();
+      if (made.length) { report(made); reported = Date.now(); }
+    }
+    const { id, authority } = candidates[index], resolved = await answers[index].promise;
     // An earlier resolution can merge this authority into another with the same source.
     if (!draft.authorities[id]) continue;
     if ("mismatch" in resolved) throw new ApplicationError(409,
@@ -258,6 +285,8 @@ export async function lookUpAuthorities(initial: AuthoritiesDraft, sources: Sour
         source.alternateCitation].filter((value): value is string => !!value?.trim()))].slice(0, 50),
       sourceSha256: resolved.revision, version: source.date, externalUrl: source.url, canliiUrl: source.canliiUrl });
   }
+  await asked;
+  const resolutions = await Promise.all(answers.map((answer) => answer.promise));
   // Authorities A2AJ does not hold: US reporter and UK neutral citations, and Quebec
   // legislation, resolve through their own providers into the same source pipeline.
   const formsNow = citationForms(draft);
@@ -355,12 +384,13 @@ export function canliiHandoffs({ editor, draft, retrying, resolvedSources }: Awa
  *  the user attaches). */
 export async function resolveAuthoritySources(initial: AuthoritiesDraft, sources: SourceServices = authoritySourceServices,
   signal?: AbortSignal, onlyAuthorityId?: string, progress?: (message: string) => void,
-  citedCases: "resolve" | "warn" = "resolve") {
+  citedCases: "resolve" | "warn" = "resolve", report?: (actions: AuthoritiesAction[]) => void) {
   if (onlyAuthorityId && !initial.authorities[onlyAuthorityId]?.sourceLookupFailure)
     throw new ApplicationError(409, "This authority has nothing to retry.");
   const lookups = await lookUpAuthorities(initial, sources, signal, onlyAuthorityId, progress, citedCases,
-    (draft, authority) => !!authoritySourceRequirement(draft, authority, undefined));
+    (draft, authority) => !!authoritySourceRequirement(draft, authority, undefined), report);
   // A case no provider gave text for is handed to CanLII, where the user may take its PDF.
   canliiHandoffs(lookups, new Set());
+  if (report) { const made = lookups.editor.taken(); if (made.length) report(made); }
   return lookups.editor.result();
 }

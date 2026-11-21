@@ -9,6 +9,9 @@
 //! Read as equal: an empty string and an empty cell (Excel keeps no empty string), a link's target and its location
 //! as one address, the order of a font's properties, and `tabSelected` (the first sheet is selected either way).
 
+// The citation engine's data (legal-citations-data): this program runs the citation engine, whose data the program supplies.
+use legal_citations_data as _;
+use legal_citations as _;
 use calamine::{open_workbook_from_rs, Data, Reader, Xlsx};
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::XmlVersion;

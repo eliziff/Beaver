@@ -278,8 +278,10 @@ Follow-up, November 11 (architecture; corpus gates pending on the desktop):
   computes without bytes, else one host parse per key, the host's recognizers supplying OCR. The parse pool keeps
   no request memo of its own.
 - The A2AJ store builds the engine's own document (`make`); there is no second document type for it.
-- Authorities asks the engine for a source PDF's page count and the pages needing recognition (document route
-  `pdf-pages`, runtime operation `source-pages`) instead of reading the PDF again with pdf.js.
+- Authorities reads a source PDF's page count, printed page numbers and pages needing recognition from one plain
+  reading when it attaches the PDF, and keeps them with the source; nothing reads the PDF again for them.
+- In the browser each source PDF has one owning runtime (page-bridge.mjs), which parses it in its own engine and serves
+  every operation on it; the draft's own operations run on the first runtime, and a build reopens the stored parses.
 - A structure's revision is the digest of its JSON written without one; the old splitter that kept an earlier
   digest is gone, so revisions computed before November 11 differ.
 - legal-pdf-parser's structure stage is one crate (`legal-pdf-structure`): its 17 crates were one dependency chain.
@@ -414,7 +416,7 @@ throughput, memory, or authoritative-source preservation to pass new cases.
 | Gate | Required corpus/product |
 | --- | --- |
 | Instrument | 872 detector inputs: 124 agreements + 748 settled extracted texts; complete instrument product. |
-| Digital-born PDF ratchet | Separate 748 cached extractions, 24,707 pages/1,221,262 lines; complete derived PDF regression product, not comprehensive structure gold. |
+| Digital-born PDF ratchet | Separate 748 cached extractions, 24,707 pages/1,221,262 lines; complete derived PDF regression product, limited to the retained extractions. |
 | Full PDF lifecycle | Roughly 1,500 documents/111,542 pages: extraction/routing, digital and OCR, structure, page/line witnesses, tables/images, diagnostics and production rehydration. The ratchet cannot substitute. |
 | Providers | Frozen 323,374 A2AJ/CourtListener/journal rows, 18 Canadian gold documents, 79 pinned USLM documents: native facts, UTF-16 ranges, exact lookup/bounded queries. |
 | Other capabilities | Registered DOCX/table/numbering/definition/reference/citation/amendment corpora; complete typed products. |

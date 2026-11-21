@@ -3,7 +3,7 @@
 //! the bytes its slides inflate to. The bounded package reader and JavaScript's whitespace are shared with the email and
 //! redline readers.
 
-use legal_structure::trim_javascript_whitespace;
+use legal_structure_model::trim_javascript_whitespace;
 use std::cmp::Ordering;
 use std::io::{Cursor, Read};
 use zip::ZipArchive;

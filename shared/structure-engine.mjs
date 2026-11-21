@@ -58,16 +58,18 @@ function engineReply(reply, revive) {
  *   `call` runs an operation now; `callAsync`, where the host has one, off its thread. `restart`
  *   drops an engine that a call interrupted (a trap) and returns the reason it last gave.
  * @param {{ toBuffer?: (bytes: Uint8Array) => Uint8Array, recognizePdf?: Function,
- *   parser?: { prepare(bytes, request): Promise<object>, seed(sha256): Promise<void> } }} [host]
+ *   parser?: { prepare(bytes, request): Promise<object>, seed(sha256): Promise<void> },
+ *   cache?: { seed(sha256): Promise<void>, before(directory): unknown, store(sha256, directory, before): void } }} [host]
  *   `toBuffer` wraps result bytes as the host's Buffer; `recognizePdf` recognizes scanned pages in the
- *   host; `parser` prepares PDFs this engine has no cache of elsewhere, writing the parse cache where it reads it.
+ *   host; `parser` prepares PDFs this engine has no cache of elsewhere, writing the parse cache where it reads it;
+ *   `cache`, for an engine that parses its own PDFs, keeps its parse cache where the host keeps it.
  */
 /** A wait an abandoned asker leaves, without cancelling the work it shares with others. */
 export const abandonable = (pending, signal) => !signal ? pending : Promise.race([pending, new Promise((_, reject) => {
   signal.throwIfAborted(); signal.addEventListener("abort", () => reject(signal.reason), { once: true });
 })]);
 
-export function structureEngineAddon(transport, { toBuffer = (bytes) => bytes, recognizePdf, parser } = {}) {
+export function structureEngineAddon(transport, { toBuffer = (bytes) => bytes, recognizePdf, parser, cache } = {}) {
   // A trapped engine restarts; documents belong to the engine that made them.
   let generation = 1;
   // A released document is freed off this thread where the host can: freeing a large one holds up whatever runs here.
@@ -122,7 +124,12 @@ export function structureEngineAddon(transport, { toBuffer = (bytes) => bytes, r
   // own recognizers (`recognizePdf`) in place of the engine's, and reopened here by its cache key. A reading already
   // cached is reopened without asking the host.
   async function hostPdf(bytes, source, signal, progress) {
-    await parser?.seed(source.sourceSha256);
+    await (parser ?? cache)?.seed(source.sourceSha256);
+    // What the host keeps of this source's cache is told from what a parse of it writes: the cache is listed as one
+    // is about to be made, and not at every opening (it is every source's: 120 sources' openings walked all of it
+    // some hundreds of times).
+    let before;
+    const listed = () => before ??= cache?.before(source.pdf?.cacheDir);
     const { ocr, layout, cacheKey: named, ...pdf } = source.pdf ?? {};
     const reopen = (cacheKey) => invokeOff("openSource", [undefined, { ...source, pdf: { ...pdf, cacheKey } }]);
     if (named) {
@@ -143,7 +150,7 @@ export function structureEngineAddon(transport, { toBuffer = (bytes) => bytes, r
       const plainRequest = { ...plain, id: request.id, expectedSourceSha256: source.sourceSha256 };
       // In a parse worker where the host has them, whose extraction the parse after it then reads back.
       const needing = await (parser?.pagesNeedingOcr ? parser.pagesNeedingOcr(bytes, plainRequest)
-        : invokeOff("pdfPagesNeedingOcr", [bytes, plainRequest]));
+        : (listed(), invokeOff("pdfPagesNeedingOcr", [bytes, plainRequest])));
       const pages = needing.filter(index => !request.pages || request.pages.includes(index + 1));
       const supplied = pages.length ? await recognizePdf(bytes, source.sourceSha256, pages, signal,
         progress && (done => progress(done, pages.length))) : undefined;
@@ -157,15 +164,14 @@ export function structureEngineAddon(transport, { toBuffer = (bytes) => bytes, r
     if (kept) return kept;
     let pending = preparing.get(cacheKey);
     if (!pending) {
-      pending = (parser ? parser.prepare(bytes, request) : invokeOff("preparePdfDocument", [bytes, request], progress))
+      pending = (parser ? parser.prepare(bytes, request) : (listed(), invokeOff("preparePdfDocument", [bytes, request], progress))
+        .then((summary) => (cache?.store(source.sourceSha256, source.pdf?.cacheDir, before), summary)))
         .finally(() => preparing.delete(cacheKey));
       preparing.set(cacheKey, pending);
     }
     return reopen((await abandonable(pending, signal)).cacheKey);
   }
   async function invokeAsync(name, positional) {
-    // A host with parse workers extracts there, its extraction kept where the parse after it reads it back.
-    if (name === "pdfPagesNeedingOcr" && parser?.pagesNeedingOcr) return parser.pagesNeedingOcr(positional[0], positional[1]);
     if (OPERATIONS[name].mode !== "progress") return invokeOff(name, positional);
     const [bytes, request, signal, progress] = positional;
     signal?.throwIfAborted();

@@ -7,7 +7,8 @@
 use crate::engine::NativeProduct;
 use crate::dispatch::Progress;
 use crate::engine::{CoreResult, Failure, NativeDocument};
-use crate::formats;
+#[cfg(feature = "formats")]
+use document_formats as formats;
 use legal_structure::{analyze_instrument, utf16_prefix_ceil, DocumentStructure};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -113,8 +114,11 @@ fn output_bounded(text: String) -> Result<String, Failure> {
 /// its byte-order mark.
 fn format_text(format: Format, file_type: &str, bytes: &[u8]) -> Result<String, Failure> {
     Ok(match format {
+        #[cfg(feature = "formats")]
         Format::Sheet => formats::sheet::read(bytes, file_type)?.text,
+        #[cfg(feature = "formats")]
         Format::Slides => formats::slides::text(bytes)?,
+        #[cfg(feature = "formats")]
         Format::Email => formats::email::text(bytes),
         Format::Text => {
             let text = String::from_utf8_lossy(bytes);
@@ -132,7 +136,7 @@ pub fn source_text(bytes: &[u8], request: TextRequest) -> Result<String, Failure
     if format == Format::Docx {
         #[cfg(feature = "docx")]
         {
-            let read = |drafting| legalpdf::docx_text(bytes, drafting).map_err(|error| error.to_string());
+            let read = |drafting| legal_pdf_language::docx_text(bytes, drafting).map_err(|error| error.to_string());
             let text = if request.drafting { read(true).or_else(|_| read(false)) } else { read(false) }?;
             return output_bounded(limited(text, request.limit));
         }
@@ -179,11 +183,13 @@ pub fn open_source(bytes: &[u8], request: SourceRequest, progress: Progress) -> 
             let instrument = |text: String, id: String| analyze_instrument(text, id, &[], true).map_err(|error| error.to_string());
             Ok(match (format, mode) {
                 #[cfg(feature = "docx")]
-                (Format::Docx, Mode::Text) => legalpdf::analyze_docx_bytes(bytes, id.clone()).map_err(|error| error.to_string())?,
+                (Format::Docx, Mode::Text) => legal_pdf_language::analyze_docx_bytes(bytes, id.clone()).map_err(|error| error.to_string())?,
                 #[cfg(feature = "docx")]
-                (Format::Docx, Mode::Drafting) => legalpdf::analyze_docx_drafting_bytes(bytes, document_id.clone())
+                (Format::Docx, Mode::Drafting) => legal_pdf_language::analyze_docx_drafting_bytes(bytes, document_id.clone())
                     .map_err(|error| error.to_string())?,
+                #[cfg(feature = "formats")]
                 (Format::Docx, Mode::Redline) => instrument(formats::redline::text(bytes), document_id.clone())?,
+                #[cfg(feature = "formats")]
                 (Format::Sheet, _) => {
                     let grid = formats::sheet::read(bytes, &file_type)?;
                     analyze_instrument(grid.text, id.clone(), &grid.cells, false).map_err(|error| error.to_string())?

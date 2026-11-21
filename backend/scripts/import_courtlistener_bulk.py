@@ -40,7 +40,28 @@ CREATE TABLE cluster (
     slug TEXT,
     date_filed TEXT,
     filepath_json_harvard TEXT,
-    filepath_pdf_harvard TEXT
+    filepath_pdf_harvard TEXT,
+    source TEXT,
+    judges TEXT,
+    posture TEXT,
+    nature_of_suit TEXT,
+    other_dates TEXT,
+    precedential_status TEXT,
+    headmatter TEXT,
+    correction TEXT,
+    attorneys TEXT,
+    headnotes TEXT,
+    syllabus TEXT,
+    summary TEXT,
+    history TEXT,
+    disposition TEXT
+);
+CREATE TABLE person (
+    id INTEGER PRIMARY KEY,
+    name_first TEXT,
+    name_middle TEXT,
+    name_last TEXT,
+    name_suffix TEXT
 );
 CREATE TABLE opinion (
     id INTEGER PRIMARY KEY,
@@ -59,9 +80,19 @@ CREATE TABLE opinion (
     html_anon_2020 TEXT,
     xml_harvard TEXT,
     xml_scan TEXT,
-    html_with_citations TEXT
+    html_with_citations TEXT,
+    author_id INTEGER,
+    extracted_by_ocr TEXT
 );
 """
+
+# The case's fields its page prints (opinion_page/templates/includes/opinion_tabs_content.html), beside those kept to
+# find it: what the page model of a case is built from.
+CLUSTER_FIELDS = (
+    "id", "case_name", "case_name_short", "case_name_full", "slug", "date_filed", "filepath_json_harvard",
+    "filepath_pdf_harvard", "source", "judges", "posture", "nature_of_suit", "other_dates", "precedential_status",
+    "headmatter", "correction", "attorneys", "headnotes", "syllabus", "summary", "history", "disposition",
+)
 
 
 def default_output() -> Path:
@@ -139,6 +170,7 @@ def import_database(args: argparse.Namespace) -> None:
         "citations": Path(args.citations).expanduser().resolve(),
         "clusters": Path(args.clusters).expanduser().resolve(),
         "opinions": Path(args.opinions).expanduser().resolve(),
+        "people": Path(args.people).expanduser().resolve(),
     }
     for path in inputs.values():
         if not path.is_file():
@@ -156,22 +188,31 @@ def import_database(args: argparse.Namespace) -> None:
         counts: dict[str, int] = {}
         counts["clusters"] = insert_batches(
             connection,
-            "INSERT INTO cluster VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            f"INSERT INTO cluster VALUES ({','.join('?' for _ in CLUSTER_FIELDS)})",
             (
-                (
-                    required_integer(row["id"], "cluster.id"),
-                    row.get("case_name") or None,
-                    row.get("case_name_short") or None,
-                    row.get("case_name_full") or None,
-                    row.get("slug") or None,
-                    row.get("date_filed") or None,
-                    row.get("filepath_json_harvard") or None,
-                    row.get("filepath_pdf_harvard") or None,
+                tuple(
+                    required_integer(row["id"], "cluster.id") if field == "id" else row.get(field) or None
+                    for field in CLUSTER_FIELDS
                 )
                 for row in rows(
                     inputs["clusters"],
                     {"id", "case_name", "case_name_short", "case_name_full", "slug"},
                 )
+            ),
+        )
+        # The judges an opinion's author_id names, whose full names its page prints.
+        counts["people"] = insert_batches(
+            connection,
+            "INSERT INTO person VALUES (?, ?, ?, ?, ?)",
+            (
+                (
+                    required_integer(row["id"], "person.id"),
+                    row.get("name_first") or None,
+                    row.get("name_middle") or None,
+                    row.get("name_last") or None,
+                    row.get("name_suffix") or None,
+                )
+                for row in rows(inputs["people"], {"id", "name_first", "name_middle", "name_last", "name_suffix"})
             ),
         )
         counts["citations"] = insert_batches(
@@ -211,6 +252,8 @@ def import_database(args: argparse.Namespace) -> None:
             "xml_harvard",
             "xml_scan",
             "html_with_citations",
+            "author_id",
+            "extracted_by_ocr",
         )
         counts["opinions"] = insert_batches(
             connection,
@@ -218,7 +261,7 @@ def import_database(args: argparse.Namespace) -> None:
             (
                 tuple(
                     integer(row.get(field))
-                    if field == "page_count"
+                    if field in {"page_count", "author_id"}
                     else required_integer(row.get(field), f"opinion.{field}")
                     if field in {"id", "cluster_id"}
                     else row.get(field) or None
@@ -265,7 +308,7 @@ def import_database(args: argparse.Namespace) -> None:
                 """
             )
         metadata = {
-            "schema_version": "1",
+            "schema_version": "2",
             "imported_at": datetime.now(timezone.utc).isoformat(),
             "opinion_fts": "true" if args.opinion_fts else "false",
             **{f"{name}_file": path.name for name, path in inputs.items()},
@@ -295,6 +338,7 @@ def parser() -> argparse.ArgumentParser:
         "--clusters", required=True, help="Official opinion-clusters CSV/BZ2"
     )
     result.add_argument("--opinions", required=True, help="Official opinions CSV/BZ2")
+    result.add_argument("--people", required=True, help="Official people-db-people CSV/BZ2 (judges' names)")
     result.add_argument("--output", default=str(default_output()))
     result.add_argument(
         "--opinion-fts",

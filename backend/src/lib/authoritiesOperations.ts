@@ -11,12 +11,12 @@ import { authorityStatuteText, bookSourceServices, gatherAuthoritySources, resol
 import { authoritiesSourceText, createAuthoritiesPreparation } from "./authoritiesPreparation";
 import { attachBookFile, authoritiesBookFrontPdf, authorityAnnotations, buildAuthoritiesDraft } from "./authoritiesBookCore";
 import { sha256 } from "./hash";
+import { sourcePageLabels, type SourcePages } from "./authoritiesPageLabels";
 import { decodeAuthoritiesUserAction } from "./authoritiesActionContract";
 import { createAuthoritiesSourceOperations, draft, fileResult, givenSource, inRuns, json, keptByPage, requiredSource,
   sourceBytes, standaloneSource, value, type OperationContext, type OperationsOptions } from "./authoritiesSourceOperations";
 import { text } from "./authoritiesActionContract";
-import type { AuthoritiesAction, AuthoritiesDraft } from "./authoritiesDomain";
-import { updateAuthoritiesDraft } from "./authoritiesActions";
+import type { AuthoritiesDraft } from "./authoritiesDomain";
 import type { AuthoritiesOperationInput, AuthoritiesRuntimeResult } from "mike/shared/runtime/authoritiesRuntime.mjs";
 
 const MAX_BUILD_INPUT_BYTES = 512 * 1024 * 1024;
@@ -47,19 +47,25 @@ export function createAuthoritiesOperations(options: OperationsOptions = {}) {
     const sourceProgress = context.sourceProgress;
     const gathered = await gatherAuthoritySources(current, { progress, signal: context.signal,
       report: sourceProgress && ((actions, attachment) => sourceProgress({ actions, attachment })),
+      found: sourceProgress && (() => sourceProgress({ actions: [], found: true })),
+      // Each PDF's pages read by the runtime that will keep it, which reads that PDF for everything after.
+      readPages: context.elsewhere && (async (attachment, reading) => (await context.elsewhere!("source-labels", {
+        reading, sourceSha256: attachment.sourceSha256,
+        files: [{ filename: attachment.filename, modified: 0, bytes: Uint8Array.from(attachment.bytes) }] })).data as SourcePages),
       resolve: (state, report) => resolveAuthoritiesSources(state, { ...services, render: (source) => structureNative().renderSourcePdf(source) }, context.signal,
         onlyAuthorityId, progress, input?.keptOnly === true, citedCases, report),
       keep: async (attachments) => attachments.map(({ filename, bytes, sourceSha256 }) =>
         keptByPage(filename, bytes, sourceSha256, `stored:${sourceSha256}`)) });
     return draftResult(gathered.draft, gathered.attachments);
     },
-    // The steps gathering made (its `sourceProgress`), applied to the draft as it is now, which stays at its step as
-    // gathering's own draft does.
-    "apply-actions": async (input: AuthoritiesOperationInput): Promise<AuthoritiesRuntimeResult> => {
-      const current = draft(input?.draft), actions = json(input?.actions, "actions");
-      if (!Array.isArray(actions) || actions.length > 1_000) reject(400, "Invalid actions");
-      const applied = (actions as AuthoritiesAction[]).reduce(updateAuthoritiesDraft, current);
-      return value(applied.stage === current.stage ? applied : { ...applied, stage: current.stage });
+    // A fetched PDF's pages, read where it will be read from now on (gathering's `readPages`).
+    "source-labels": async (input: AuthoritiesOperationInput): Promise<AuthoritiesRuntimeResult> => {
+      const bytes = sourceBytes(requiredSource(input)), sourceSha256 = sha256(bytes);
+      const { instrument, forms } = (input?.reading ?? {}) as { instrument?: unknown; forms?: unknown };
+      if (input?.sourceSha256 !== sourceSha256) reject(400, "The PDF does not match its hash.");
+      if (typeof instrument !== "boolean" || !Array.isArray(forms) || forms.some((form) => typeof form !== "string"))
+        return reject(400, "The PDF's reading is invalid.");
+      return value(await sourcePageLabels({ instrument, forms }, { sourceSha256 }, bytes));
     },
     "source-read": async (input: AuthoritiesOperationInput, context: OperationContext): Promise<AuthoritiesRuntimeResult> => {
       const progress = context.progress;

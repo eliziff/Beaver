@@ -2,6 +2,9 @@
 //! engine extracted: `page_images PDF DIRECTORY LONG_SIDE DPI_CAP` writes each page to DIRECTORY/page-NNNNNN-DPI.png,
 //! its long side LONG_SIDE pixels at most DPI_CAP dpi, and prints the files in page order as one JSON array.
 
+// The citation engine's data (legal-citations-data): this program runs the citation engine, whose data the program supplies.
+use legal_citations_data as _;
+use legal_citations as _;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let [pdf, directory, long_side, dpi_cap] = arguments.as_slice() else {

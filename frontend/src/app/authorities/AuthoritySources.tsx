@@ -220,7 +220,8 @@ function Row({ authority, tab, citationLine, italicName, busy, needsPdf, require
   ocr?: Omit<SourceOcrPanel, "tracked">;
   recognition?: SourceOcrStatus;
 }) {
-  const name = authority.displayName || authority.name || "";
+  // A case the note cites by its citation alone is known by the name the sentence it hangs from gives it.
+  const name = authority.displayName || authority.name || authority.mentionedAs || "";
   const nameLabel = authority.kind === "case" ? "Style of cause" : "Title";
   const [editing, setEditing] = useState(false), [linking, setLinking] = useState(false);
   const sources = authority.source.kind === "attached" ? authority.source.sources : [];
@@ -250,7 +251,7 @@ function Row({ authority, tab, citationLine, italicName, busy, needsPdf, require
   const lookup = !sources.length ? authority.sourceLookupFailure : undefined;
   const missingLabel = issue ? "File access was denied. Allow access to this PDF to use it."
     : lookup ? `${lookupReason(lookup)}, so this authority wasn't checked. ${lookup.reason === "rate-limited"
-      ? "Beaver will try again" : "Retry"}, or upload the PDF.`
+      ? "The app will try again" : "Retry"}, or upload the PDF.`
     : missingIssue?.status === "changed" ? "The PDF changed. Its source is being refreshed."
     : missingIssue?.status === "missing" && missingIssue.reason === "deleted"
       ? "The PDF could not be found. Upload it again."
@@ -332,10 +333,10 @@ function Row({ authority, tab, citationLine, italicName, busy, needsPdf, require
         : subline && <p className="line-clamp-2 text-[0.8125rem] leading-5 text-gray-500" title={subline}>{subline}</p>}
     </div>
     {/* Excerpt or Whole has its own column, so it sits in one place on every row whatever actions follow it; the actions
-        start right after it, not at the far edge. */}
+        end at the row's edge, so the options menu sits in one place on every row however many actions come before it. */}
     {choosing && <div className="hidden @min-[30rem]/sources:col-start-4 @min-[30rem]/sources:row-start-1 @min-[30rem]/sources:flex">
       {copy?.choosable && choice}</div>}
-    <div className="col-span-3 row-start-1 flex items-center justify-end gap-1 @min-[30rem]/sources:col-span-1 @min-[30rem]/sources:col-start-5 @min-[30rem]/sources:-ml-2 @min-[30rem]/sources:justify-start">
+    <div className="col-span-3 row-start-1 flex items-center justify-end gap-1 @min-[30rem]/sources:col-span-1 @min-[30rem]/sources:col-start-5">
       {choosing && <span className="contents @min-[30rem]/sources:hidden">{copy?.choosable ? choice : <span className="w-10" />}</span>}
       {!needsPdf && authority.sourceUrl && sourceLink}
       {needsPdf && (publisherUrl
@@ -362,8 +363,7 @@ function Row({ authority, tab, citationLine, italicName, busy, needsPdf, require
                 disabled: busy || !!sourceIssues[source.bindingRole], onSelect: () => onOpen(source.bindingRole) }))}>
               <Eye className="h-3.5 w-3.5" /><span className={rowLabel}>View</span></ActionMenu>)
         // A citation that prints its own link (a news story, a report online) opens it, as CanLII's do.
-        : authority.sourceUrl ? sourceLink
-        : <span className="w-10 @min-[44rem]/sources:w-[6.5rem]" />)}
+        : authority.sourceUrl ? sourceLink : null)}
       {/* A lookup can change the source while this chooser is open. Its actions depend on the host,
           so the same chooser stays mounted; one available action needs no menu. */}
       {needsPdf && (onLibrary
@@ -396,7 +396,9 @@ function Row({ authority, tab, citationLine, italicName, busy, needsPdf, require
             onSelect: () => onAction({ type: "remove-authority", authorityId: authority.id }) }]} />
     </div>
     {caseWarning && <p role="status" className="col-span-full text-sm text-amber-800">
-      Citation names a different case: <i>{caseWarning.name}</i> ({caseWarning.citation}). Check the manuscript citation.
+      {name ? <>The manuscript names <i>{name}</i>, but {caseWarning.citation} is <i>{caseWarning.name}</i>.</>
+        : <>{caseWarning.citation} is <i>{caseWarning.name}</i>, not the case the manuscript names.</>}
+      {caseWarning.named ? <> <i>{caseWarning.named.name}</i> is {caseWarning.named.citation}.</> : null} Check the citation.
     </p>}
   </article>;
 }
@@ -482,7 +484,7 @@ function LookupFailures({ authorities, busy, onRetry }: {
         // A few are named; more are left to their rows, each marked.
         return <p key={reason}>{reason}, so {names.length === 1 ? "this authority wasn't" : `${names.length} authorities weren't`} checked{names.length <= 3
           ? `: ${names.join("; ")}.` : ". Each is marked in the list."}
-          {again && items[0].sourceLookupFailure!.reason === "rate-limited" && ` Beaver will try again ${again}.`}</p>;
+          {again && items[0].sourceLookupFailure!.reason === "rate-limited" && ` The app will try again ${again}.`}</p>;
       })}
     </div>
     {failed.length > limited.length && <Button type="button" variant="outline" className={cn(control, "bg-white")}

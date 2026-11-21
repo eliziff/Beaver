@@ -8,7 +8,7 @@
 //! header block and then its own text, every other leaf part an attachment; a body read line by line with its line
 //! breaks as newlines unless base64 carries them; a charset found by its WHATWG label, windows-1252 when it has none.
 
-use legal_structure::{javascript_whitespace, trim_javascript_whitespace};
+use legal_structure_model::{javascript_whitespace, trim_javascript_whitespace};
 use mail_parser::{Address, DateTime, Encoding, HeaderForm, MessageParser, MessagePart, MessageRef, PartFlags, PartId};
 use regex::Regex;
 use std::collections::HashMap;

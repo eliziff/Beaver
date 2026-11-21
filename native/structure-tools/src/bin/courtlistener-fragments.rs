@@ -2,16 +2,22 @@
 #![cfg_attr(target_arch = "wasm32", allow(dead_code, unused_imports))]
 //! Links to passages of CourtListener's pages, built from its bulk data only: the exam's seeds and their targets.
 //!
-//!   courtlistener-fragments plan --pack FILE --clusters FILE --pages FILE --out FILE [--pins FILE] [--part tune|judge|all]
+//!   courtlistener-fragments plan --pack FILE --clusters FILE --people FILE --citations FILE --pins FILE --out FILE [--pages FILE]
+//!     [--render DIR] [--texts FILE] [--part tune|judge|all] [--threads N]
 //!
-//! --pack holds each opinion in pack_kept.py's form, --clusters the cluster fields, --pages one JSON line each ({"url",
-//! "cluster"}, the pages an exam holds: the served HTML itself is never read here). --pins adds judges' quotations
-//! ({"cluster", "quote"}). A passage comes from what Beaver reads of the opinion (analyze_native_markup, as
-//! legalSources/courtlistener.ts calls it); each row carries the link of each arm: `existing`, passage_link over that
-//! opinion's own text, and `page`, courtlistener_link over the page's text. A cluster goes to `tune` or `judge` by a fixed
-//! hash of its id: one in four tunes.
+//! --pack holds each opinion in pack_kept.py's form, --clusters the cluster fields, --people bulk's people-db-people
+//! table (its CSV, decompressed), whose judges' full names the page prints, --pages one JSON line each ({"url",
+//! "cluster"}, served pages an exam holds: the served HTML itself is never read here), else every case in the pack.
+//! --pins the seeds: judges' quotations of each case (pin_stream.py's rows, {"cluster", "form", "pin", "quote"}), each
+//! distinct one a link. As the product links a quotation (engine.rs quote_locate_document, quote_link), each opinion is
+//! read by opinion_structure, the quotation located in it by locate_document_quotes with the judge's pinpoint, and the
+//! link planned by courtlistener_link over the page's text from the source's words where it was found, never from
+//! the judge's. A cluster goes to `tune` or `judge` by a fixed hash of its id: one in four tunes.
 //! Built with --no-default-features: no PDF stack is needed here.
 
+// The citation engine's data (legal-citations-data): this program runs the citation engine, whose data the program supplies.
+use legal_citations_data as _;
+use legal_citations as _;
 #[cfg(target_arch = "wasm32")]
 fn main() {}
 
@@ -22,8 +28,11 @@ fn main() {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod tool {
-    use legal_structure::{analyze_native_markup, DocumentQuery, DocumentStructure, NativeMarkupInput, NodeKind};
-    use legal_structure_features::{courtlistener_link, passage_link, CourtListenerCluster, CourtListenerOpinion, CourtListenerPage, PassageLinkRequest};
+    use legal_structure::{DocumentQuery, DocumentStructure};
+
+    use legal_structure_markup::opinion::{opinion_structure, OpinionCitation, OpinionRecord};
+    use legal_structure_features::{courtlistener_page_document, courtlistener_printed_renditions, locate_document_quotes, location_order, courtlistener_quote_link, CitedPinpoint, CourtListenerCluster,
+        CourtListenerOpinion, CourtListenerPage, QuoteLocator, QuoteSource, QuoteToLocate};
     use serde_json::{json, Value};
     use std::collections::HashMap;
     use std::fs::File;
@@ -46,167 +55,60 @@ mod tool {
         id: String,
         kind: String,
         markup: Option<String>,
-        plain: Option<String>,
         /// The record as the page model reads it.
-        record: CourtListenerOpinion,
+        page: CourtListenerOpinion,
+        /// The record as the product reads it (stores/courtlistener.rs): every rendition, with the case's fields.
+        record: OpinionRecord,
     }
 
-    fn structure_of(opinion: &Opinion) -> Option<DocumentStructure> {
-        let input: NativeMarkupInput = serde_json::from_value(json!({
-            "provider": "courtlistener", "id": opinion.id, "url": null,
-            "text": opinion.plain.clone().unwrap_or_default(), "markup": opinion.markup, "pageCitations": [],
-        })).ok()?;
-        analyze_native_markup(input).ok()
-    }
-
-    struct Random(u64);
-
-    impl Random {
-        fn below(&mut self, limit: usize) -> usize {
-            self.0 ^= self.0 << 13;
-            self.0 ^= self.0 >> 7;
-            self.0 ^= self.0 << 17;
-            (self.0 % limit.max(1) as u64) as usize
-        }
-    }
-
-    /// A node's words in the document's text, whose ranges count UTF-16 units.
-    fn slicer<'a>(text: &'a str) -> impl Fn(usize, usize) -> &'a str {
-        let mut bytes = Vec::with_capacity(text.len());
-        for (at, character) in text.char_indices() {
-            bytes.resize(bytes.len() + character.len_utf16(), at);
-        }
-        bytes.push(text.len());
-        move |start, end| &text[bytes[start.min(bytes.len() - 1)]..bytes[end.min(bytes.len() - 1)]]
-    }
-
+    /// A judge's quotation of the case: its words, the pinpoint the citing opinion gave it, and how many citing opinions
+    /// wrote the same words.
     struct Seed {
-        shape: &'static str,
-        opinion: usize,
-        block: String,
-        quotes: Vec<String>,
+        form: String,
+        quote: String,
+        pinpoints: Vec<CitedPinpoint>,
+        /// The pins as the judges wrote them, each once.
+        pins: Vec<String>,
+        citing: usize,
     }
 
-    fn words_from(block: &str, start: usize, count: usize) -> Option<String> {
-        let words = block.split_whitespace().collect::<Vec<_>>();
-        (start + count <= words.len()).then(|| words[start..start + count].join(" "))
-    }
-
-    /// A printed paragraph label at a window's start, as harvest.mjs strips it ("[12]", "12.", "(a)", "a)").
-    fn strip_label(quote: &str) -> String {
-        static LABEL: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-        let label = LABEL.get_or_init(|| regex::Regex::new(r"^(?:\[\s*\d{1,4}\s*\]|\d{1,4}\]|\d{1,4}(?:\.\d{1,4})*\s*(?:\(\s*[A-Za-z0-9]{1,5}\s*\)\s*)+|\(\s*[A-Za-z0-9]{1,5}\s*\)|[A-Za-z]{1,3}\)|\d{1,4}[.)]|¶\s*\d{1,4}\.?)\s*").unwrap());
-        label.replace(quote, "").trim().to_owned()
-    }
-
-    /// Windows around the hard words of an American opinion, as harvest.mjs finds Canadian ones: a pinpointed reporter
-    /// citation ("380 U.S. 460, 468", "at 468"), a statute's section sign, "section 5", an act's or code's name.
-    fn hard_windows(text: &str) -> Vec<(usize, &'static str)> {
-        static PATTERNS: std::sync::OnceLock<Vec<(regex::Regex, &'static str)>> = std::sync::OnceLock::new();
-        let patterns = PATTERNS.get_or_init(|| [
-            (r"\b\d{1,4} [a-z][a-z0-9.\s]{0,18}? \d{1,5}, \d{1,5}\b|\bat \d{1,5}\b", "hard-case-cite"),
-            (r"§+\s?\d", "hard-statute-ref"),
-            (r"\bsections?\s+\d", "hard-section-word"),
-            (r"\b(act|code|regulations?|rules)\b", "hard-act-name"),
-        ].into_iter().map(|(pattern, tag)| (regex::Regex::new(pattern).unwrap(), tag)).collect());
-        let lower = text.to_lowercase();
-        patterns.iter().filter_map(|(pattern, tag)| pattern.find(&lower).map(|found| (found.start(), *tag))).collect()
-    }
-
-    /// harvest.mjs's receipts for one decision, over the opinion's paragraphs as Beaver reads them: a short exact window,
-    /// a window around a hard word (else a long one), two short cores of one paragraph; and judges' quotations of it.
-    fn seeds(structures: &[Option<DocumentStructure>], pins: &[String], random: &mut Random) -> Vec<Seed> {
-        let mut out = Vec::new();
-        let Some(structure) = structures.first().and_then(Option::as_ref) else { return out };
-        let text = structure.query_text();
-        let slice = slicer(text);
-        let blocks = structure.nodes.iter().filter(|node| matches!(node.kind, NodeKind::Paragraph | NodeKind::Prose))
-            .map(|node| { let range = structure.query_range(node); slice(range.start, range.end).split_whitespace().collect::<Vec<_>>().join(" ") })
-            .filter(|block| (45..=400).contains(&block.split_whitespace().count())).collect::<Vec<_>>();
-        if !blocks.is_empty() {
-            let short = &blocks[random.below(blocks.len())];
-            if let Some(quote) = words_from(short, 2, 9) {
-                out.push(Seed { shape: "short-exact", opinion: 0, block: short.clone(), quotes: vec![quote] });
-            }
-            let mut hard = false;
-            for fraction in [0.5, 0.25, 0.75, 0.08, 0.92] {
-                let block = &blocks[((blocks.len() as f64 * fraction) as usize).min(blocks.len() - 1)];
-                for (at, tag) in hard_windows(block) {
-                    let centre = block[..at].split_whitespace().count();
-                    let Some(raw) = words_from(block, centre.saturating_sub(8), if tag == "hard-act-name" { 16 } else { 22 }) else { continue };
-                    let quote = strip_label(&raw);
-                    if quote.split_whitespace().count() < 10 {
-                        continue;
-                    }
-                    out.push(Seed { shape: tag, opinion: 0, block: block.clone(), quotes: vec![quote] });
-                    hard = true;
-                    break;
-                }
-                if hard {
-                    break;
-                }
-            }
-            if !hard {
-                let long = &blocks[random.below(blocks.len())];
-                let start = (long.split_whitespace().count() as f64 * 0.15) as usize;
-                if let Some(quote) = words_from(long, start, 70) {
-                    let cleaned = strip_label(&quote);
-                    out.push(Seed { shape: "long-range", opinion: 0, block: long.clone(), quotes: vec![if cleaned.is_empty() { quote } else { cleaned }] });
-                }
-            }
-            let mut order = (0..blocks.len()).collect::<Vec<_>>();
-            for at in (1..order.len()).rev() {
-                order.swap(at, random.below(at + 1));
-            }
-            for index in order {
-                let block = &blocks[index];
-                let count = block.split_whitespace().count();
-                if count < 32 {
-                    continue;
-                }
-                let unique = |quote: &str| block.matches(quote).count() == 1;
-                let Some(first) = words_from(block, 2, 9).map(|quote| strip_label(&quote)) else { continue };
-                if first.split_whitespace().count() < 6 || !unique(&first) {
-                    continue;
-                }
-                let (least, most) = (2 + 9 + 10, count - 9);
-                if least > most {
-                    continue;
-                }
-                let middle = (count / 2).max(least);
-                let base = if middle > most { least } else { middle };
-                let second = [base, base + 3, base.saturating_sub(5).max(least), least, most.saturating_sub(4)].into_iter()
-                    .filter(|start| (least..=most).contains(start))
-                    .filter_map(|start| words_from(block, start, 9).map(|quote| strip_label(&quote)))
-                    .find(|quote| quote.split_whitespace().count() >= 6 && *quote != first && unique(quote));
-                if let Some(second) = second {
-                    out.push(Seed { shape: "multi-directive", opinion: 0, block: block.clone(), quotes: vec![first, second] });
-                    break;
-                }
-            }
-        }
-        // A judge's quotation is a seed where the case's own records hold it, as quoted-seeds.mts keeps only quotations
-        // the quotation check finds in their source: its pieces between elisions, in order, letters and digits alone.
+    /// The seeds of a case: each quotation later judges wrote of it, once however many of them wrote it (the same words,
+    /// letters and digits alone), with the first pinpoint given it.
+    fn seeds(pins: &[Pin]) -> Vec<Seed> {
         let letters = |text: &str| text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
-        let records = structures.iter().flatten().map(|structure| letters(structure.query_text())).collect::<Vec<_>>();
-        let elision = regex::Regex::new(r"\.\s?\.\s?\.|…|\*\s\*\s\*").unwrap();
-        let held = |quote: &str| records.iter().any(|record| {
-            let mut from = 0;
-            elision.split(quote).map(letters).filter(|piece| !piece.is_empty()).all(|piece| match record[from..].find(&piece) {
-                Some(at) => { from += at + piece.len(); true }
-                None => false,
-            })
-        });
-        for quote in pins.iter().filter(|quote| held(quote)).take(2) {
-            out.push(Seed { shape: "real-quote", opinion: 0, block: quote.clone(), quotes: vec![quote.clone()] });
+        let mut out = Vec::<Seed>::new();
+        let mut seen = HashMap::<String, usize>::new();
+        for pin in pins {
+            let key = letters(&pin.quote);
+            if key.is_empty() {
+                continue;
+            }
+            let at = *seen.entry(key).or_insert_with(|| {
+                out.push(Seed { form: pin.form.clone(), quote: pin.quote.trim().to_owned(), pinpoints: Vec::new(), pins: Vec::new(), citing: 0 });
+                out.len() - 1
+            });
+            let seed = &mut out[at];
+            seed.citing += 1;
+            // Every pinpoint the citing judges gave the words, each once.
+            if !pin.pin.is_empty() && matches!(pin.form.as_str(), "page" | "paragraph") && !seed.pins.contains(&pin.pin) {
+                seed.pins.push(pin.pin.clone());
+                seed.pinpoints.push(CitedPinpoint { kind: pin.form.clone(), first: Some(pin.pin.clone()), last: None });
+            }
         }
         out
+    }
+
+    /// A judge's quotation as pin_stream.py harvests it: how it is pinned, the pin, its words.
+    struct Pin {
+        form: String,
+        pin: String,
+        quote: String,
     }
 
     pub fn main() {
         let args = std::env::args().skip(1).collect::<Vec<_>>();
         if args.first().map(String::as_str) != Some("plan") {
-            eprintln!("courtlistener-fragments plan --pack FILE --clusters FILE --pages FILE --out FILE [--pins FILE] [--part tune|judge|all]");
+            eprintln!("courtlistener-fragments plan --pack FILE --clusters FILE --people FILE --pages FILE --pins FILE --out FILE [--part tune|judge|all]");
             return;
         }
         std::panic::set_hook(Box::new(|_| {}));
@@ -235,28 +137,69 @@ mod tool {
             .filter_map(|line| serde_json::from_str::<Value>(&line).ok()) {
             if let Some(id) = row["id"].as_u64() { clusters.insert(id, row); }
         }
-        let mut pins = HashMap::<u64, Vec<String>>::new();
-        if let Some(file) = flag(&args, "--pins") {
-            for row in BufReader::new(File::open(file).unwrap()).lines().map_while(Result::ok).filter_map(|line| serde_json::from_str::<Value>(&line).ok()) {
-                if let (Some(cluster), Some(quote)) = (row["cluster"].as_str().and_then(|id| id.parse().ok()), row["quote"].as_str()) {
-                    pins.entry(cluster).or_default().push(quote.to_owned());
-                }
+        // Each judge's Person.name_full (people_db/models.py): the names and the suffix's display, joined by spaces.
+        let mut people = HashMap::<String, String>::new();
+        let mut table = csv::Reader::from_path(flag(&args, "--people").expect("--people FILE")).unwrap();
+        let header = table.headers().unwrap().clone();
+        let column = |name: &str| header.iter().position(|field| field == name).unwrap_or_else(|| panic!("people table has no {name}"));
+        let (id, first, middle, last, suffix) = (column("id"), column("name_first"), column("name_middle"), column("name_last"), column("name_suffix"));
+        for row in table.records().map_while(Result::ok) {
+            people.insert(row[id].to_owned(), legal_structure_stores::courtlistener::person_name_full(&row[first], &row[middle], &row[last], &row[suffix]));
+        }
+        // Each case's citations, CourtListener's table of them (citations-*.csv: id, volume, reporter, page, type,
+        // cluster_id), as the product's store hands them to the parser.
+        let mut citations = HashMap::<u64, Vec<OpinionCitation>>::new();
+        let mut table = csv::Reader::from_path(flag(&args, "--citations").expect("--citations FILE")).unwrap();
+        for row in table.records().map_while(Result::ok) {
+            let Some(cluster) = row.get(5).and_then(|id| id.parse().ok()) else { continue };
+            citations.entry(cluster).or_default().push(OpinionCitation { volume: row[1].to_owned(),
+                reporter: row[2].split_whitespace().collect::<Vec<_>>().join(" "), page: row[3].to_owned(), kind: row[4].to_owned() });
+        }
+        let mut pins = HashMap::<u64, Vec<Pin>>::new();
+        for row in BufReader::new(File::open(flag(&args, "--pins").expect("--pins FILE")).unwrap()).lines().map_while(Result::ok)
+            .filter_map(|line| serde_json::from_str::<Value>(&line).ok()) {
+            if let (Some(cluster), Some(quote)) = (row["cluster"].as_str().and_then(|id| id.parse().ok()), row["quote"].as_str()) {
+                pins.entry(cluster).or_default().push(Pin { form: row["form"].as_str().unwrap_or("").to_owned(),
+                    pin: row["pin"].as_str().unwrap_or("").to_owned(), quote: quote.to_owned() });
             }
         }
-        let mut pages = BufReader::new(File::open(flag(&args, "--pages").expect("--pages FILE")).unwrap()).lines().map_while(Result::ok)
-            .filter_map(|line| serde_json::from_str::<Value>(&line).ok()).filter_map(|row| Some((row["cluster"].as_u64()?, row["url"].as_str()?.to_owned()))).collect::<Vec<_>>();
+        // The pages: those --pages names (served pages an exam holds), else every case in the pack at its page's address.
+        let mut pages = match flag(&args, "--pages") {
+            Some(file) => BufReader::new(File::open(file).unwrap()).lines().map_while(Result::ok)
+                .filter_map(|line| serde_json::from_str::<Value>(&line).ok()).filter_map(|row| Some((row["cluster"].as_u64()?, row["url"].as_str()?.to_owned()))).collect::<Vec<_>>(),
+            None => lines.keys().map(|cluster| (*cluster, format!("https://www.courtlistener.com/opinion/{cluster}/"))).collect(),
+        };
         pages.sort_unstable();
-        let mut pack = File::open(&pack).unwrap();
-        let mut out = BufWriter::new(File::create(flag(&args, "--out").expect("--out FILE")).unwrap());
+        // --render DIR: each page as CourtListener's code publishes it (courtlistener_page_document), for a browser to
+        // load, with DIR/page-html-manifest.jsonl as courtlistener-pages.mjs reads a store's.
+        let render = flag(&args, "--render");
+        let manifest = render.as_ref().map(|dir| {
+            std::fs::create_dir_all(dir).unwrap();
+            std::sync::Mutex::new(BufWriter::new(File::create(std::path::Path::new(dir).join("page-html-manifest.jsonl")).unwrap()))
+        });
+        let pack_path = pack;
+        let out = std::sync::Mutex::new(BufWriter::new(File::create(flag(&args, "--out").expect("--out FILE")).unwrap()));
         let texts = flag(&args, "--texts").map(|file| std::sync::Mutex::new(BufWriter::new(File::create(file).unwrap())));
-        let mut tally = std::collections::BTreeMap::<String, u64>::new();
-        for (cluster, url) in pages {
+        let tally = std::sync::Mutex::new(std::collections::BTreeMap::<String, u64>::new());
+        // The pages planned on --threads workers (six by default), each taking the next page.
+        let workers = flag(&args, "--threads").and_then(|count| count.parse().ok()).unwrap_or(6usize);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| for _ in 0..workers { scope.spawn(|| {
+        let mut pack = File::open(&pack_path).unwrap();
+        while let Some((cluster, url)) = pages.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)).cloned() {
             let part = part_of(cluster);
             if wanted_part != "all" && wanted_part != part { continue; }
             let Some(places) = lines.get(&cluster) else {
-                *tally.entry("page with no bulk record".to_owned()).or_default() += 1;
+                *tally.lock().unwrap().entry("page with no bulk record".to_owned()).or_default() += 1;
                 continue;
             };
+            // A page no quotation seeds is read only where it is rendered, dumped or its text kept.
+            if render.is_none() && dump.is_none() && texts.is_none() && pins.get(&cluster).is_none_or(|cited| seeds(cited).is_empty()) { continue; }
+            let fields = clusters.get(&cluster);
+            // The case's text fields, as the product hands them to the parser with each opinion.
+            let case_fields = fields.and_then(Value::as_object).into_iter().flatten()
+                .filter_map(|(name, value)| Some((name.clone(), value.as_str().filter(|value| !value.is_empty())?.to_owned()))).collect::<Vec<_>>();
+            let clock = std::time::Instant::now();
             let mut opinions = places.iter().filter_map(|(at, length)| {
                 pack.seek(SeekFrom::Start(*at)).ok()?;
                 let mut bytes = vec![0; *length];
@@ -266,24 +209,32 @@ mod tool {
                 let fields = serde_json::from_str::<Value>(files["fields.json"].as_str()?).ok()?;
                 let file = |name: &str| files[name].as_str().unwrap_or("").to_owned();
                 let field = |name: &str| fields[name].as_str().unwrap_or("").to_owned();
-                let record = CourtListenerOpinion {
+                let page = CourtListenerOpinion {
                     id: row["id"].as_str()?.parse().ok()?, kind: field("type"), author_str: field("author_str"),
-                    has_author: !field("author_id").is_empty(), extracted_by_ocr: field("extracted_by_ocr") == "t",
+                    author: people.get(&field("author_id")).cloned().unwrap_or_default(), extracted_by_ocr: field("extracted_by_ocr") == "t",
+                    ordering_key: None, local_path: field("local_path"),
                     html_with_citations: file("html_with_citations.html"), xml_harvard: file("xml_harvard.xml"),
                     xml_scan: file("xml_scan.xml"), html: file("html.html"), html_columbia: file("html_columbia.html"),
                     html_lawbox: file("html_lawbox.html"), html_anon_2020: file("html_anon_2020.html"), plain_text: file("plain_text.txt"),
                 };
+                let present = |name: &str| (!field(name).is_empty()).then(|| field(name));
+                let record = OpinionRecord {
+                    id: row["id"].as_str()?.to_owned(), opinion_type: present("type"), author: present("author_str"),
+                    page_count: present("page_count").and_then(|count| count.parse().ok()),
+                    renditions: files.as_object()?.iter().filter(|(name, _)| *name != "fields.json")
+                        .filter_map(|(name, text)| Some((name.clone(), text.as_str()?.to_owned()))).collect(),
+                    citations: citations.get(&cluster).cloned().unwrap_or_default(), cluster: case_fields.clone(),
+                };
                 Some(Opinion {
                     id: row["id"].as_str()?.to_owned(), kind: fields["type"].as_str().unwrap_or("").to_owned(),
                     markup: MARKUP.iter().find_map(|name| files[*name].as_str().filter(|text| !text.is_empty()).map(str::to_owned)),
-                    plain: files["plain_text.txt"].as_str().map(str::to_owned),
-                    record,
+                    page, record,
                 })
             }).collect::<Vec<_>>();
+            let decode_ms = clock.elapsed().as_millis() as u64;
             // The order seeds are drawn in (the page prints its own, courtlistener_page.rs).
             opinions.sort_by(|left, right| left.kind.cmp(&right.kind).then(left.markup.is_none().cmp(&right.markup.is_none()))
                 .then(left.id.len().cmp(&right.id.len())).then(left.id.cmp(&right.id)));
-            let fields = clusters.get(&cluster);
             let field = |name: &str| fields.and_then(|row| row[name].as_str()).unwrap_or("").to_owned();
             let record = CourtListenerCluster {
                 source: field("source"), case_name: field("case_name"), case_name_full: field("case_name_full"),
@@ -291,11 +242,18 @@ mod tool {
                 posture: field("posture"), nature_of_suit: field("nature_of_suit"), other_dates: field("other_dates"),
                 precedential_status: field("precedential_status"), headmatter: field("headmatter"), correction: field("correction"),
                 attorneys: field("attorneys"), headnotes: field("headnotes"), syllabus: field("syllabus"), summary: field("summary"),
-                history: field("history"), disposition: field("disposition"),
-                opinions: opinions.iter().map(|opinion| opinion.record.clone()).collect(),
+                history: field("history"), disposition: field("disposition"), filepath_pdf_harvard: field("filepath_pdf_harvard"),
+                opinions: opinions.iter().map(|opinion| opinion.page.clone()).collect(),
             };
             let done = catch_unwind(AssertUnwindSafe(|| {
+                let clock = std::time::Instant::now();
                 let page = CourtListenerPage::new(&record);
+                let page_ms = clock.elapsed().as_millis() as u64;
+                if let (Some(dir), Some(manifest)) = (render.as_ref(), manifest.as_ref()) {
+                    let file = std::path::Path::new(dir).join(format!("{cluster}.html"));
+                    std::fs::write(&file, courtlistener_page_document(&record)).unwrap();
+                    writeln!(manifest.lock().unwrap(), "{}", json!({ "url": url, "cluster": cluster, "file": file })).unwrap();
+                }
                 if let Some(dump) = dump.as_ref() {
                     if dump.0 == cluster { std::fs::write(&dump.1, page.text()).unwrap(); }
                 }
@@ -309,42 +267,75 @@ mod tool {
                         return Vec::new();
                     }
                 }
-                let structures = opinions.iter().map(structure_of).collect::<Vec<_>>();
+                // Each opinion as the product reads it (stores/courtlistener.rs builds its record: every rendition, the
+                // case's fields and citations; engine derive_document_structure reads it), each quotation located as the
+                // product locates one (quote_locate_document) and linked as it links one (quote_link, with the case's page).
+                let clock = std::time::Instant::now();
+                let structures = opinions.iter().map(|opinion| opinion_structure(&opinion.record, Some(url.clone()))).collect::<Vec<DocumentStructure>>();
+                let read_ms = clock.elapsed().as_millis() as u64;
+                // Each opinion's place on the page (courtlistener_printed_renditions' order), an opinion the page does
+                // not print after them all.
+                let printed = courtlistener_printed_renditions(&record);
+                let printed_order = opinions.iter().map(|opinion| printed.iter().position(|(id, _)| *id == opinion.page.id).unwrap_or(printed.len())).collect::<Vec<_>>();
                 let queries = structures.iter().map(|_| DocumentQuery::new()).collect::<Vec<_>>();
-                let mut random = Random(cluster.wrapping_mul(0x9E3779B97F4A7C15) | 1);
                 let mut rows = Vec::new();
                 let cited = pins.get(&cluster).map_or(&[][..], Vec::as_slice);
-                for (index, seed) in seeds(&structures, cited, &mut random).into_iter().enumerate() {
-                    let quotes = seed.quotes.clone();
-                    let existing = structures[seed.opinion].as_ref().and_then(|structure| passage_link(&queries[seed.opinion], structure, &PassageLinkRequest {
-                        url: url.clone(), anchor: None, block_text: seed.block.clone(), quotes: quotes.clone(),
-                        prefer_independent_html_blocks: false, verified_pdf: None,
-                    }));
-                    let anchors = ["page", "block", "section", "note"].map(|kind| (kind, page.anchor_before(&seed.block, &seed.quotes[0], kind).map(|anchor| anchor.id.clone())));
-                    let linked = courtlistener_link(&page, &url, None, &seed.block, &quotes);
+                let seeds = seeds(cited);
+                // Every quotation located in each opinion at once, as the product locates a document's quotations.
+                let asked = seeds.iter().map(|seed| QuoteToLocate { quote: seed.quote.clone(), pinpoints: seed.pinpoints.clone(), id: None }).collect::<Vec<_>>();
+                let clock = std::time::Instant::now();
+                let mut located = structures.iter().zip(&queries).map(|(structure, query)|
+                    locate_document_quotes(&mut QuoteLocator::default(), structure, query, QuoteSource::Text, &asked, false).into_iter().map(|quote| Some(quote.found)).collect::<Vec<_>>())
+                    .collect::<Vec<_>>();
+                let locate_ms = clock.elapsed().as_millis() as u64 / seeds.len().max(1) as u64;
+                for (index, seed) in seeds.into_iter().enumerate() {
+                    // Of the opinions, the one the product links from (location_order), each opinion at its place on
+                    // the page.
+                    let found = located.iter_mut().enumerate().filter_map(|(order, found)| Some((order, found.get_mut(index)?.take()?)))
+                        .min_by(|(left, left_found), (right, right_found)| location_order((printed_order[*left], left_found), (printed_order[*right], right_found)));
+                    let Some((_, found)) = found else { continue };
+                    let clock = std::time::Instant::now();
+                    // As quote_link links a CourtListener source.
+                    let link = courtlistener_quote_link(&page, &url, &found, &seed.quote);
+                    let link_ms = clock.elapsed().as_millis() as u64;
+                    // The page words the plan meant (the CourtListener text the judge's words matched, where the page
+                    // prints it, its page labels and note calls left out as the check reads the page); else the words it
+                    // was planned from.
+                    let planned = if found.correction.fragment.is_empty() { seed.quote.clone() } else { found.correction.fragment.clone() };
+                    let spans = page.quoted_words(&found, &seed.quote);
+                    let words = if spans.is_empty() { vec![planned] } else { spans.iter().map(|&(start, end)| page.unmarked(start, end)).collect() };
+                    // Which of the places the page prints the first of them the plan meant.
+                    let (ordinal, occurrences) = spans.first().map_or((0, 0), |&(start, end)| page.occurrence(start, end));
+                    let link = link.map(|link| link.target);
                     rows.push(json!({
-                        "label": format!("{cluster}_{index}_{}", seed.shape), "shape": seed.shape, "part": part, "cluster": cluster,
-                        "opinions": opinions.len(), "rendition": opinions[seed.opinion].markup.as_deref().map_or("plain", |markup| if markup.contains("<pre") { "pre" } else if markup.contains("<opinion") { "harvard" } else { "html" }),
-                        "url": url, "quotes": quotes, "blockText": seed.block,
-                        "existing": existing.map(|link| link.target), "page": linked.as_ref().map(|link| link.target.clone()),
-                        "complete": linked.and_then(|link| link.plan).map(|plan| plan.source_safe_complete),
-                        "anchors": Value::Object(anchors.into_iter().filter_map(|(kind, id)| Some((kind.to_owned(), Value::String(id?)))).collect()),
+                        "label": format!("{cluster}_{index}"), "shape": "judge-quote", "form": seed.form, "citing": seed.citing,
+                        "part": part, "cluster": cluster, "opinions": opinions.len(),
+                        "rendition": opinions[0].markup.as_deref().map_or("plain", |markup| if markup.contains("<pre") { "pre" } else if markup.contains("<opinion") { "harvard" } else { "html" }),
+                        "url": url, "judgeQuote": seed.quote, "pins": seed.pins, "located": found.location, "score": found.score,
+                        "quotes": [seed.quote], "page": link,
+                        // The page words the plan meant (the CourtListener text the judge's words matched) and their passage.
+                        "printed": words, "ordinal": ordinal, "occurrences": occurrences,
+                        // The case's text the words were found in: the locator's region around them, else its passage.
+                        "within": if found.correction.region.is_empty() { &found.text } else { &found.correction.region }, "ms": { "decode": if rows.is_empty() { decode_ms } else { 0 }, "page": if rows.is_empty() { page_ms } else { 0 },
+                            "read": if rows.is_empty() { read_ms } else { 0 }, "locate": locate_ms, "link": link_ms },
                     }));
                 }
                 rows
             }));
             match done {
                 Ok(rows) => {
+                    let mut tally = tally.lock().unwrap();
                     *tally.entry("pages".to_owned()).or_default() += 1;
                     *tally.entry("links".to_owned()).or_default() += rows.len() as u64;
+                    let mut out = out.lock().unwrap();
                     for row in rows {
                         writeln!(out, "{row}").unwrap();
                     }
                 }
-                Err(_) => *tally.entry("panic".to_owned()).or_default() += 1,
+                Err(_) => *tally.lock().unwrap().entry("panic".to_owned()).or_default() += 1,
             }
         }
-        out.flush().unwrap();
-        eprintln!("{}", serde_json::to_string(&tally).unwrap());
-    }
+        }); });
+        out.lock().unwrap().flush().unwrap();
+        eprintln!("{}", serde_json::to_string(&*tally.lock().unwrap()).unwrap());    }
 }

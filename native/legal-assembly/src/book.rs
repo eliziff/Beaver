@@ -5,7 +5,7 @@ use super::{citation_lines, fit, pdf_normalized, pdf_text, wrapped, Run};
 use legal_structure::PartyGroup;
 use legalpdf::compose::{map_outline, nested_outline, read_outline, source_outline, Composer, Face, Label, Meta, Outline, Position, Rgb, Target};
 use serde::{Deserialize, Serialize};
-use crate::dispatch::{Buffer, Bytes};
+use engine_bytes::{Buffer, Bytes};
 use std::collections::HashMap;
 
 #[derive(Deserialize, Clone)]

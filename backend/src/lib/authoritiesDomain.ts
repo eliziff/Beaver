@@ -93,7 +93,8 @@ export type AuthoritiesAction =
   | { type: "attach-source"; authorityId: string; bindingRole: string;
       binding: WorkProductInput; filename: string; sourceSha256: string;
       sourceUrl: string | null; language: AuthoritySourceLanguage;
-      origin?: "manual" | "original" | "reconstructed"; pageCount?: number; pageLabels?: Array<string | null> }
+      origin?: "manual" | "original" | "reconstructed"; pageCount?: number; pageLabels?: Array<string | null>;
+      pagesNeedingOcr?: number[] }
   | { type: "clear-authority-source"; authorityId: string }
   | { type: "set-source-verification"; authorityId: string; pageUrl: string | null;
       reason?: NonNullable<AuthorityIdentity["sourceDownloadFailure"]> }
@@ -225,7 +226,8 @@ const attachedSource = closed<AttachedAuthoritySource>({ bindingRole: text, file
   sourceSha256: text, sourceUrl: nullable(text),
   origin: oneOf(["manual", "original", "reconstructed"]),
   language: oneOf(["en", "fr", "bilingual"]), pageCount: maybe((value) => integer(value) && Number(value) > 0),
-  pageLabels: maybe(list(100_000, nullable(text))) });
+  pageLabels: maybe(list(100_000, nullable(text))),
+  pagesNeedingOcr: maybe(list(100_000, (value) => integer(value) && Number(value) > 0)) });
 const decisionShape = tagged<AuthoritySourceDecision>({ unresolved: {}, resolved: {},
   attached: { sources: list(50_000, attachedSource) },
   "pending-canlii": { authorityKey: text, pageUrl: text, pdfUrl: text } });
@@ -1087,6 +1089,7 @@ function applyAuthoritiesAction(draft: AuthoritiesDraft, action: AuthoritiesActi
         origin: action.origin ?? "manual", language: action.language,
         ...(action.pageCount && { pageCount: action.pageCount }),
         ...(action.pageLabels && { pageLabels: action.pageLabels }),
+        ...(action.pagesNeedingOcr && { pagesNeedingOcr: action.pagesNeedingOcr }),
       }, action.binding);
       break;
     }

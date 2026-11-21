@@ -28,7 +28,7 @@ import {
   listWorkProducts,
   updateWorkProduct,
 } from "@/app/lib/api/workProducts";
-import { directoryResource, downloadDocument, getDocument, readDocumentFile, getDocumentPdfPages, getDocumentPdfQuotes, getDocumentPdfTextLayer } from "@/app/lib/api/documents";
+import { directoryResource, downloadDocument, getDocument, readDocumentFile, getDocumentPdfQuotes, getDocumentPdfTextLayer } from "@/app/lib/api/documents";
 import { pdfProgress, waitForPdfPreparation } from "@/app/lib/pdfPreparation";
 import type { WorkProductStore } from "@/app/lib/workProducts";
 import { watchedFolder } from "@/app/lib/standaloneWorkProducts";
@@ -144,10 +144,6 @@ export const beaverAuthoritiesHost: AuthoritiesHost = {
   async sourceQuotes(draft, role, quotes, signal) {
     const { documentId, versionId, sourceSha256 } = attachedDocument(draft, role);
     return getDocumentPdfQuotes(documentId, versionId, quotes, signal, sourceSha256);
-  },
-  async sourcePages(draft, role, signal) {
-    const { documentId, versionId, sourceSha256 } = attachedDocument(draft, role);
-    return getDocumentPdfPages(documentId, versionId, signal, sourceSha256);
   },
   sourceOcr: { progress: pdfProgress,
     start: (id, roles, pages) => authoritiesSourceOcr(id, roles, false, pages),

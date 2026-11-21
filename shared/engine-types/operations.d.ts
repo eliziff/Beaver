@@ -349,7 +349,10 @@ export interface EngineOperations {
   registerExtents(pack: string): null;
   /**
    * The identity key of the one full citation a text holds, and every citation's key.
+   * One of the citation engine's warm-up steps, by its place, and how many there are (legal_citations::warm_step): a
+   * host warming while it waits for its first document runs them one at a time and stops when the document arrives.
    */
+  citationWarmStep(step: number): number;
   citationKeyForText(text: string): KeyForTextResponse;
   /**
    * Whether a page's running head ("[2019] 4 R.C.S. / CANADA c. VAVILOV / 653") prints the volume and first page of

@@ -7,16 +7,16 @@ import path from "node:path";
 export function defaultNativeAddon(root) {
   const name = process.platform === "win32" ? "legal_structure_node.dll" :
     process.platform === "darwin" ? "liblegal_structure_node.dylib" : "liblegal_structure_node.so";
-  const [debug, release] = ["debug", "release"].map((profile) =>
+  const [iterate, release] = ["iterate", "release"].map((profile) =>
     statSync(path.join(root, "target", profile, name), { throwIfNoEntry: false })?.mtimeMs ?? 0);
-  if (!release || debug > release) throw new Error(`The ${release ? "debug engine is newer than the release engine"
+  if (!release || iterate > release) throw new Error(`The ${release ? "iterate engine is newer than the release engine"
     : "release engine is missing"}; set LEGAL_STRUCTURE_NATIVE to the build you mean, or run npm run native:build:release.`);
   return path.join(root, "target", "release", name);
 }
 
 export function nativeAddonFile(filename, root) {
   if (process.platform !== "win32" ||
-      !/^target\/(debug|release)\/legal_structure_node\.dll$/.test(path.relative(root, filename).replaceAll("\\", "/")))
+      !/^target\/(iterate|release)\/legal_structure_node\.dll$/.test(path.relative(root, filename).replaceAll("\\", "/")))
     return filename;
   // Windows locks loaded DLLs. Load an immutable copy so Cargo can replace its output.
   const bytes = readFileSync(filename), hash = createHash("sha256").update(bytes).digest("hex");

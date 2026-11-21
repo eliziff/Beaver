@@ -12,7 +12,7 @@ import { storedLegalEvidenceReceipt, storedLegalResearchQueryReceipt,
 const text = z.string();
 const checkpoint = z.object({ type: z.literal("context_checkpoint"), schema_version: z.literal(1),
   summary: text.optional(), keep_current: z.boolean(), provider: z.enum(["claude", "openai"]).optional(),
-  payload: z.record(z.unknown()).optional() }).strict();
+  payload: z.record(z.string(), z.unknown()).optional() }).strict();
 const evidence = z.custom<LegalEvidenceReceipt>((value) => storedLegalEvidenceReceipt(value) !== null);
 const query = z.custom<LegalResearchQueryReceipt>((value) => storedLegalResearchQueryReceipt(value) !== null);
 const receipt = z.object({ type: z.literal("legal_evidence_receipt"), schema_version: z.literal(7),

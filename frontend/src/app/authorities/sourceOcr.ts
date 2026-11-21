@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { PdfPages } from "@/app/lib/api/documents";
 import { authorityName } from "./authorityPresentation";
 import type { AuthoritiesHost } from "./host";
 import type { AuthoritiesProduct } from "./types";
@@ -104,72 +103,21 @@ export function useSourceOcr(host: AuthoritiesHost, draftId?: string) {
     reset: useCallback(() => { operations.current.clear(); setTracked({}); }, []) };
 }
 
-/** Each source's pages that need recognizing, as the engine reads them, read once per content. */
-type ScanCache = Map<string, PdfPages>;
-
-async function inspectSources(host: AuthoritiesHost, draft: AuthoritiesProduct, cache: ScanCache,
-  report: (message: string) => void, signal: AbortSignal) {
-  const files: ScannedPdf[] = [], errors: string[] = [];
+/** The sources whose pages need recognizing, as their attaching read them. A source whose pages are not read yet is
+ *  found once they are. */
+export function scannedPdfs(draft: AuthoritiesProduct) {
+  const files: ScannedPdf[] = [];
   for (const id of draft.state.authorityOrder) {
     const authority = draft.state.authorities[id];
     if (authority.excluded || authority.source.kind !== "attached") continue;
     for (const source of authority.source.sources) {
-      signal.throwIfAborted();
-      if (source.origin === "reconstructed" || !host.sourcePages) continue;
-      // A PDF is read once per content: binding another source does not rescan the book.
-      const cacheKey = `${source.bindingRole}:${source.sourceSha256}`;
-      let inspected = cache.get(cacheKey);
-      if (inspected === undefined) {
-        report(`Checking pages in ${authorityName(authority)}`);
-        try {
-          inspected = await host.sourcePages(draft, source.bindingRole, signal);
-          if (!inspected.pageCount) throw new Error(`Unlock the PDF for ${authorityName(authority)} before continuing.`);
-          cache.set(cacheKey, inspected);
-        } catch (error) {
-          // One unreadable source is reported without hiding the scans after it.
-          signal.throwIfAborted();
-          errors.push(error instanceof Error ? error.message : String(error));
-          continue;
-        }
-      }
-      const textlessPages = inspected.pagesNeedingOcr;
-      if (textlessPages.length) {
-        const file = { role: source.bindingRole, sourceSha256: source.sourceSha256,
-          name: authorityName(authority), textlessPages,
-          demand: canonicalJson([authority.locators, Object.values(draft.state.occurrences)
-            .filter(item => item.authorityId === id).map(item => [item.citation, item.pinpoints]),
-          draft.state.settings.scannedPdfPolicy]) };
-        files.push(file);
-      }
+      const textlessPages = source.origin === "reconstructed" ? [] : source.pagesNeedingOcr ?? [];
+      if (textlessPages.length) files.push({ role: source.bindingRole, sourceSha256: source.sourceSha256,
+        name: authorityName(authority), textlessPages,
+        demand: canonicalJson([authority.locators, Object.values(draft.state.occurrences)
+          .filter(item => item.authorityId === id).map(item => [item.citation, item.pinpoints]),
+        draft.state.settings.scannedPdfPolicy]) });
     }
   }
-  return { files, error: errors[0] ?? "" };
-}
-
-type ScanStatus = { key: string; host: AuthoritiesHost; files: ScannedPdf[]; checking: boolean;
-  progress: string; error: string };
-const scanStart = (key: string, host: AuthoritiesHost): ScanStatus =>
-  ({ key, host, files: [], checking: true, progress: "Checking PDFs", error: "" });
-
-export function useScannedSources(host: AuthoritiesHost, draft: AuthoritiesProduct | undefined,
-  key: string) {
-  const [stored, setStatus] = useState<ScanStatus>();
-  const cache = useRef<ScanCache>(new Map());
-  useEffect(() => {
-    const abort = new AbortController();
-    // Every update starts from this scan's own status, never a previous key's.
-    const update = (patch: Partial<ScanStatus>) => setStatus((current) =>
-      ({ ...(current?.key === key && current.host === host ? current : scanStart(key, host)), ...patch }));
-    void (draft && host.readSource ? inspectSources(host, draft, cache.current,
-      (progress) => { if (!abort.signal.aborted) update({ progress }); },
-      abort.signal)
-      : Promise.resolve({ files: [], error: "" }))
-      .then(({ files, error }) => { if (!abort.signal.aborted) update({ files, checking: false, progress: "", error }); })
-      .catch((error: Error) => { if (!abort.signal.aborted) update({ checking: false, progress: "", error: error.message }); });
-    return () => abort.abort();
-  }, [host, key]);
-  // A scan that has not reported yet reads as just started.
-  const { files, checking, progress, error } =
-    stored?.key === key && stored.host === host ? stored : scanStart(key, host);
-  return { key, files, checking, progress, error };
+  return files;
 }

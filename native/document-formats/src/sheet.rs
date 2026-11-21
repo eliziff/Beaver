@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Cursor, Read};
 
 use calamine::{open_workbook_from_rs, CellErrorType, Data, Dimensions, Reader, Xls, XlsError, Xlsx, XlsxError};
-use legal_structure::{trim_javascript_whitespace, utf16_len, AuthoritativeTableCell, ScalarRange};
+use legal_structure_model::{trim_javascript_whitespace, utf16_len, AuthoritativeTableCell, ScalarRange};
 use ooxml_numfmt::{DateSystem, FormatOptions, NumberFormat};
 
 const MAX_SHEETS: usize = 256;

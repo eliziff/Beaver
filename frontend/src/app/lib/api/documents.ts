@@ -22,12 +22,6 @@ export const getDocumentReaderText = (id: string, versionId: string, signal?: Ab
 export type PdfRecognizedText = { pages: Array<{ number: number; width: number; height: number;
   lines: Array<{ id: string; text: string; bbox: [number, number, number, number];
     words: Array<{ text: string; bbox: [number, number, number, number] }> }> }> };
-/** A PDF's pages as the engine reads them without recognition: how many, and which (from 1) need recognizing. */
-export type PdfPages = { pageCount: number; pagesNeedingOcr: number[] };
-export const getDocumentPdfPages = (id: string, versionId: string | undefined, signal?: AbortSignal,
-  sourceSha256?: string) =>
-  apiRequest<PdfPages>(pagePath(`/single-documents/${segment(id)}/pdf-pages`,
-    { version_id: versionId, source_sha256: sourceSha256 }), { signal });
 /** Where each quotation stands in a PDF as the engine reads it: its page (from 1) and rectangles, or null. */
 export const getDocumentPdfQuotes = async (id: string, versionId: string | undefined | null, quotes: string[],
   signal?: AbortSignal, sourceSha256?: string) =>

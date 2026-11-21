@@ -28,7 +28,23 @@ TAG = re.compile(r"<[^>]+>")
 CLOSE = re.compile(r'[”"]')
 OPEN = re.compile(r'[“"]([^“”"]{40,600})$', re.S)
 # Between a quotation and its citation stand a signal and a case's name at most: no sentence ends there, no other citation.
-SIGNAL = r"(?:(?i:see|see also|accord|quoting|citing|in|e\.g\.,?|cf\.)\s+)*"
+# Only a signal that names the source of the words: "see also", "accord", "cf.", "e.g." and "citing" say the case that
+# follows is not where they come from (a string cite's next case; 812 credited with another case's words, 2026-11-19).
+SIGNAL = r"(?:(?i:see|quoting|in)\s+)*"
+# A citing opinion's page furniture caught inside a quotation (a docket header, "Page 4 of 12", "- 10 -"): the words
+# after it are the quotation's.
+FURNITURE = re.compile(r"USCA\d+ Case:.*?(?:Page:? \d+(?: of \d+)?|Date Filed:? [\d/]+)|Case:? [\w-]+ +Document:? \d+.*?Page:? \d+(?: of \d+)?"
+    r"|Court of Appeals of Indiana \| Memorandum Decision.*?Page \d+ of \d+|For the current opinion, go to \S+"
+    r"|\b\d{2}-\d{2}-\d{5}-C[VR]\b|Page:? \d+ of \d+|(?:^|\s)-\s*\d{1,4}\s*-(?=\s)|_{3,}"
+    # Ohio's docket heads ("Warren CA2018-09-106 thru -111", "CA2016-10-086") and Illinois' ("No. 1-20-1269").
+    r"|\b[A-Z][a-z]+ CA\d{4}-\d{2}-\d{3}(?:\s*(?:thru|through|,|and)\s*-?\d{3})*|\bNo\. \d-\d{2}-\d{4}\b"
+    # Nevada's scanned page foot ("SUPREME COURT OF NEVADA 4 p) 1947A").
+    r"|\bSUPREME COURT\s+OF\s+NEVADA(?:\s+\S{1,4}){0,3}?\s+[(O0]?\)?\s*1947A?\b"
+    # A citing opinion's running head: its page number and its case's name in capitals ("34 APACHE STRONGHOLD V. UNITED STATES").
+    r"|\b\d{1,4} +[A-Z][A-Z.,'&\- ]{2,80}? V\. [A-Z][A-Z.,'&\- ]{2,80}?(?=\s+[a-z\[(]|$)", re.S)
+# A citing opinion's note calls inside the quoted words ("constitutional 17 right"): its superscripts and footnote
+# links, taken out before the tags are.
+NOTE_CALL = re.compile(r"<sup\b[^>]*>.*?</sup>|<a\b[^>]*class=\"[^\"]*footnote[^\"]*\"[^>]*>.*?</a>", re.S | re.I)
 GAP = re.compile(r"^[\s.,;:)\]\u2019']*" + SIGNAL + r"(?:[A-Z][^;:()\d]{0,90}?)?[\s,]*\(?$")
 # "83 Wis. 2d at 453", "320 U.S. at page 281", "318 F.2d, at page 154", "26 U.S. (1 Pet.) 386, 439".
 VOLUME = re.compile(r"^\s*(\d{1,4})\s+(.+?)\s*(?:\(\d+\s+[^)]*\)\s*)?,?\s*(?:at\s+(?:pp?\.\s*|page\s+)?\*?\d|\d+\s*(?:[,(]|$))")
@@ -43,13 +59,17 @@ def form(cite):
 
 
 def quote_before(text, at):
-    before = html.unescape(TAG.sub("", text[max(0, at - WIDE):at]))
+    before = html.unescape(TAG.sub("", NOTE_CALL.sub("", text[max(0, at - WIDE):at])))
     closes = list(CLOSE.finditer(before))
     if not closes: return None
     last = closes[-1]
     if len(before) - last.end() > LEAD or not GAP.match(before[last.end():]): return None
     found = OPEN.search(before[:last.start()])
-    return re.sub(r"\s+", " ", found.group(1)).strip() if found else None
+    if not found: return None
+    # The furniture goes and the words either side of it stay.
+    quote = re.sub(r"\s+", " ", FURNITURE.sub(" ", found.group(1))).strip()
+    # The quotation itself was 40 characters or more (OPEN); what is left once furniture goes stands if it still holds words.
+    return quote if len(quote) >= 20 else None
 
 
 def reporter_of(cite):

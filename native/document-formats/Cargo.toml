@@ -1,0 +1,24 @@
+[package]
+name = "document-formats"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Readers of the formats that are neither PDF nor Word's own structure: a workbook's grid, slides, an email, a redline"
+
+[dependencies]
+legal-structure-model.workspace = true
+regex = "1.13"
+serde_json = { version = "1.0", features = ["preserve_order", "float_roundtrip"] }
+# A workbook's grid (sheet.rs): calamine reads xlsx, xlsm and xls, its zip bounds the package, ooxml-numfmt writes a
+# number in its number format, ryu-js writes a number as JavaScript prints it.
+calamine = "0.38"
+cfb = "0.16"
+zip = { version = "9", default-features = false }
+ooxml-numfmt = { version = "0.2.3", default-features = false }
+ryu-js = "1.0.3"
+# A presentation's slides, an email and a Word redline (slides.rs, email.rs, redline.rs): the packages open with the zip
+# above, Word's XML parses with quick-xml (the version calamine reads with), an email's MIME with mail-parser, and a
+# charset is found by its WHATWG label with encoding_rs.
+quick-xml = "0.42"
+mail-parser = { version = "1.0.1", features = ["full_encoding"] }
+encoding_rs = "0.8.35"

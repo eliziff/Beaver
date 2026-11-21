@@ -231,6 +231,19 @@ A page cannot read the `Retry-After` A2AJ sends with a 429, so Beaver says it wi
 try again in about a minute, then asks once and doubles the wait while A2AJ is still
 limiting; only a time A2AJ itself named is shown as A2AJ's.
 
+The page's runtime has one thread, and the engine's requests do not hold it: a request is begun and the engine call
+that asked made again when the answer is in, up to four requests out at once (as the server's lookups run), and two
+calls that ask the same thing share one request. The engine counts each request against A2AJ's published limit
+(1,000 an hour and 5,000 a day for an address) as before. Eighteen lookups answered in 0.7 s each took 12.1 s one
+after another and take 1.7 s (the stress suite's `slow-a2aj`, 2026-11-17).
+
+The page's engine takes its memory from the system allocator, kept ahead of what it is asked (`wasi.rs`). A
+WebAssembly memory never shrinks, so what an allocator takes beyond what the engine holds stays the page's: with
+mimalloc an engine holding 146 MB had grown to 248 MB, and it grows to 202 MB. Each growth costs the browser in
+proportion to the memory's size, so the allocator is asked for a sixteenth of it after each one. The page held about
+460 MB 45 s after an import and holds about 420 MB; a cold import took 2.09 s and takes 2.15 s (medians of six,
+2026-11-17).
+
 `publisherPdfCandidate(url)` in `backend/src/lib/legalSourcePresentation.ts` is
 the shared, pure URL primitive; unsupported URLs return null. Lite and the HTML
 runtime import the owning Beaver source directly. Host and representation-control

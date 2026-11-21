@@ -47,7 +47,7 @@ const sameReadCursor = (left: ResearchReadCursor, right: ResearchReadCursor) =>
   left.resource === right.resource && left.offset === right.offset && (left.start_char ?? 0) === (right.start_char ?? 0) &&
   JSON.stringify(left.section) === JSON.stringify(right.section) && (left.references ?? "none") === (right.references ?? "none") &&
   (left.reference_offset ?? 0) === (right.reference_offset ?? 0);
-const readProgress = z.object({ next: z.array(readCursor), fingerprints: z.record(z.string()) }).strict();
+const readProgress = z.object({ next: z.array(readCursor), fingerprints: z.record(z.string(), z.string()) }).strict();
 export const researchReadContextSchema = z.object({
   workspace: z.object({ documentId: z.string(), versionId: z.string(),
     workingRevision: z.number().int().nonnegative() }).strict().optional(),
@@ -62,7 +62,7 @@ export const researchReadContextSchema = z.object({
     savedEvidence: z.array(z.custom<LegalEvidenceReceipt>((value) => storedLegalEvidenceReceipt(value) !== null)).optional(),
     sourceSha256: z.string().optional(), sourceSha256s: z.array(z.string()).optional(),
   }).strict()).optional(),
-  reads: z.record(readProgress).optional(),
+  reads: z.record(z.string(), readProgress).optional(),
 }).strict();
 export type ResearchReadContext = z.infer<typeof researchReadContextSchema>;
 type ResearchResultScope = { resource: string; evidence?: readonly LegalEvidenceReceipt[] };

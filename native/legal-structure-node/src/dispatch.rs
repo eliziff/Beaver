@@ -5,26 +5,25 @@
 //! A request is `[u32 json length][json {op, args}][bytes]`; the reply is
 //! `[u8 ok][u32 json length][json][bytes]`, the json being the result or the failure (`engine::Failure`).
 
-#[cfg(feature = "a2aj")]
-use legal_structure_features::a2aj_store as a2aj;
+#[cfg(feature = "stores")]
+use legal_structure_stores::a2aj_store as a2aj;
 use crate::engine::{self, Failure, NativeDocument};
 use crate::source;
-use legal_structure::citations as cite;
+use legal_citations as cite;
 use serde::de::{DeserializeOwned, Error as _};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
-use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
-#[cfg(feature = "a2aj")]
+#[cfg(feature = "stores")]
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 /// Reports OCR progress, `(recognized, total)` pages.
-#[cfg(feature = "docx")]
+#[cfg(feature = "legalpdf")]
 pub use legalpdf::RecognitionProgress as Progress;
 /// An engine without the parser recognizes nothing.
-#[cfg(not(feature = "docx"))]
+#[cfg(not(feature = "legalpdf"))]
 pub type Progress<'a> = Option<&'a (dyn Fn(usize, usize) + Sync)>;
 
 /// Documents live here behind numeric handles until their holder releases them. Calls run on
@@ -85,69 +84,7 @@ impl<'de> Deserialize<'de> for Handle {
     }
 }
 
-thread_local! {
-    /// The bytes after a request's JSON while its call runs, and those its reply carries after its own.
-    static REQUEST_BYTES: Cell<&'static [u8]> = const { Cell::new(&[]) };
-    static REPLY_BYTES: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
-}
-
-/// Bytes a request holds: each Uint8Array its arguments hold, which structure-engine.mjs writes as
-/// `{"$bytes": [offset, length]}` and puts after the JSON.
-#[derive(Clone)]
-pub struct Bytes(pub Vec<u8>);
-
-/// Bytes a reply holds, put after its JSON the same way, which structure-engine.mjs revives as the host's buffer.
-pub struct Buffer(pub Vec<u8>);
-
-impl std::ops::Deref for Bytes {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
-        &self.0
-    }
-}
-
-#[derive(serde::Deserialize, Serialize)]
-struct BytesAt {
-    #[serde(rename = "$bytes")]
-    at: (usize, usize),
-}
-
-impl<'de> Deserialize<'de> for Bytes {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let BytesAt { at: (start, length) } = BytesAt::deserialize(deserializer)?;
-        let bytes = REQUEST_BYTES.with(|bytes| bytes.get().get(start..start.saturating_add(length)).map(<[u8]>::to_vec));
-        bytes.map(Bytes).ok_or_else(|| D::Error::custom("bytes past the request's end"))
-    }
-}
-
-impl Serialize for Buffer {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let start = REPLY_BYTES.with_borrow_mut(|reply| {
-            reply.extend_from_slice(&self.0);
-            reply.len() - self.0.len()
-        });
-        BytesAt { at: (start, self.0.len()) }.serialize(serializer)
-    }
-}
-
-/// What TypeScript is told of bytes: any Uint8Array in a request, Node's buffer in a reply.
-#[cfg(feature = "binding-types")]
-macro_rules! bytes_ts {
-    ($($type:ty => $name:literal),*) => {$(
-        impl ts_rs::TS for $type {
-            type WithoutGenerics = Self;
-            type OptionInnerType = Self;
-            fn name(_: &ts_rs::Config) -> String {
-                $name.to_owned()
-            }
-            fn inline(config: &ts_rs::Config) -> String {
-                Self::name(config)
-            }
-        }
-    )*};
-}
-#[cfg(feature = "binding-types")]
-bytes_ts!(Bytes => "Uint8Array", Buffer => "Buffer");
+pub use engine_bytes::{Buffer, Bytes};
 
 impl Serialize for Handle {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -166,7 +103,7 @@ impl Serialize for Handle {
 
 /// An A2AJ document as JavaScript is given it: its metadata, and each of its readings, its full text's being its
 /// provisions' where it has none of its own.
-#[cfg(feature = "a2aj")]
+#[cfg(feature = "stores")]
 #[derive(Serialize)]
 #[cfg_attr(feature = "binding-types", derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
@@ -175,14 +112,14 @@ pub(crate) struct StoreDocument {
     #[cfg_attr(feature = "binding-types", ts(optional))]
     id: Option<i64>,
     #[serde(flatten)]
-    metadata: legal_structure_features::a2aj::Metadata,
+    metadata: legal_structure_stores::a2aj::Metadata,
     /// The document's CanLII page, as its metadata read it.
     canlii_url: Option<String>,
     native: Handle,
     search_native: Handle,
 }
 
-#[cfg(feature = "a2aj")]
+#[cfg(feature = "stores")]
 impl StoreDocument {
     fn of(id: Option<i64>, found: a2aj::Found<NativeDocument>) -> Self {
         let search = found.search.unwrap_or_else(|| Arc::clone(&found.native));
@@ -196,8 +133,10 @@ impl StoreDocument {
     }
 }
 
-use legal_structure_features::journal_store as journal;
+#[cfg(feature = "stores")]
+use legal_structure_stores::journal_store as journal;
 
+#[cfg(feature = "stores")]
 /// A journal article as JavaScript is given it: its fields and its document.
 #[derive(Serialize)]
 #[cfg_attr(feature = "binding-types", derive(ts_rs::TS))]
@@ -226,8 +165,10 @@ pub(crate) struct ForeignCase {
     native: Handle,
 }
 
-use legal_structure_features::courtlistener as court_listener;
+#[cfg(feature = "stores")]
+use legal_structure_stores::courtlistener as court_listener;
 
+#[cfg(feature = "stores")]
 /// One opinion of a CourtListener case: its id, type, author, page and PDF, and its document where CourtListener holds a
 /// rendition of it.
 #[derive(Serialize)]
@@ -242,6 +183,7 @@ pub(crate) struct CourtListenerOpinion {
     native: Option<Handle>,
 }
 
+#[cfg(feature = "stores")]
 /// A CourtListener case: its cluster's id, name and date, its page, its one PDF, its citations as printed, its opinions.
 #[derive(Serialize)]
 #[cfg_attr(feature = "binding-types", derive(ts_rs::TS), ts(rename = "CourtListenerCase"))]
@@ -256,12 +198,71 @@ pub(crate) struct CourtListenerCase {
     opinions: Vec<CourtListenerOpinion>,
 }
 
+#[cfg(feature = "stores")]
+/// The page CourtListener prints for a case (courtlistener_page.rs), modelled from its opinions' records: their
+/// renditions, the case's fields, each author's full name and whether its text was read from a scan.
+fn court_listener_page(opinions: &[court_listener::Opinion]) -> Option<(legal_structure_features::CourtListenerPage, Vec<u64>)> {
+    use legal_structure_features::{CourtListenerCluster, CourtListenerOpinion as PageOpinion, CourtListenerPage};
+    let records = opinions.iter().filter_map(|opinion| Some((opinion, opinion.record.as_ref()?))).collect::<Vec<_>>();
+    let fields = &records.first()?.1.cluster;
+    let field = |name: &str| fields.iter().find(|(key, _)| key == name).map(|(_, value)| value.clone()).unwrap_or_default();
+    let cluster = CourtListenerCluster {
+        source: field("source"), case_name: field("case_name"), case_name_full: field("case_name_full"), case_name_short: field("case_name_short"),
+        date_filed: field("date_filed"), judges: field("judges"), posture: field("posture"), nature_of_suit: field("nature_of_suit"),
+        other_dates: field("other_dates"), precedential_status: field("precedential_status"), headmatter: field("headmatter"),
+        correction: field("correction"), attorneys: field("attorneys"), headnotes: field("headnotes"), syllabus: field("syllabus"),
+        summary: field("summary"), history: field("history"), disposition: field("disposition"),
+        filepath_pdf_harvard: field("filepath_pdf_harvard"),
+        opinions: records.iter().map(|(opinion, record)| {
+            let rendition = |name: &str| record.renditions.iter().find(|(file, _)| file == name).map(|(_, text)| text.clone()).unwrap_or_default();
+            PageOpinion { id: opinion.id.unwrap_or_default(), kind: opinion.kind.clone().unwrap_or_default(),
+                author_str: record.author.clone().unwrap_or_default(), author: opinion.author_full.clone().unwrap_or_default(),
+                extracted_by_ocr: opinion.extracted_by_ocr, ordering_key: opinion.ordering_key,
+                local_path: opinion.pdf_url.clone().unwrap_or_default(),
+                html_with_citations: rendition("html_with_citations.html"), xml_harvard: rendition("xml_harvard.xml"), xml_scan: rendition("xml_scan.xml"),
+                html: rendition("html.html"), html_columbia: rendition("html_columbia.html"), html_lawbox: rendition("html_lawbox.html"),
+                html_anon_2020: rendition("html_anon_2020.html"), plain_text: rendition("plain_text.txt") }
+        }).collect(),
+    };
+    // The opinions in the order the page prints them, an opinion it does not print after them all.
+    let printed = legal_structure_features::courtlistener_printed_renditions(&cluster).into_iter().map(|(id, _)| id).collect();
+    Some((CourtListenerPage::new(&cluster), printed))
+}
+
+#[cfg(feature = "stores")]
 fn court_listener_case(access: &court_listener::Access, id: u64, opinion: Option<u64>) -> Result<Option<CourtListenerCase>, http::Error> {
-    let Some(case) = court_listener::case(access, id, opinion)? else { return Ok(None) };
-    let opinions = case.opinions.into_iter().map(|opinion| Ok(CourtListenerOpinion { id: opinion.id, kind: opinion.kind,
-        author: opinion.author, native: opinion.record.map(|record| engine::derive_document_structure(
-            engine::StructureRequest::Opinion { record, url: opinion.url.clone() })).transpose()?.map(Handle::new),
-        url: opinion.url, pdf_url: opinion.pdf_url })).collect::<Result<Vec<_>, String>>()?;
+    let Some(mut case) = court_listener::case(access, id, opinion)? else { return Ok(None) };
+    // One page for the case, every opinion's quotations linked on it, and the case's opinions to locate them in: read
+    // from all its opinions, whichever the caller asked for.
+    let asked_ids = case.opinions.iter().map(|opinion| opinion.id).collect::<Vec<_>>();
+    let mut all = match opinion {
+        Some(_) => court_listener::case(access, id, None)?.map_or_else(|| std::mem::take(&mut case.opinions), |whole| whole.opinions),
+        None => std::mem::take(&mut case.opinions),
+    };
+    let modelled = court_listener_page(&all);
+    let printed = modelled.as_ref().map(|(_, printed)| printed.clone()).unwrap_or_default();
+    let shared = modelled.map(|(page, _)| std::sync::Arc::new(engine::CourtListenerCase { page, opinions: Default::default(), kept: Default::default() }));
+    let asked = |id: Option<u64>| asked_ids.contains(&id);
+    // Every opinion of the case read once: those asked for hold the case and are handed back; the others the case keeps.
+    let mut documents = Vec::new();
+    for opinion in &mut all {
+        let document = opinion.record.take().map(|record| engine::derive_document_structure(
+            engine::StructureRequest::Opinion { record, url: opinion.url.clone() }).map(|mut document| {
+                if asked(opinion.id) { document.courtlistener = shared.clone(); }
+                std::sync::Arc::new(document)
+            })).transpose()?;
+        documents.push((opinion.id, document));
+    }
+    if let Some(shared) = &shared {
+        let mut ordered = documents.iter().filter_map(|(id, document)| Some((printed.iter().position(|printed| Some(*printed) == *id).unwrap_or(printed.len()), document.as_ref()?))).collect::<Vec<_>>();
+        ordered.sort_by_key(|(order, _)| *order);
+        let _ = shared.opinions.set(ordered.iter().map(|(_, document)| std::sync::Arc::downgrade(document)).collect());
+        let _ = shared.kept.set(documents.iter().filter(|(id, _)| !asked(*id)).filter_map(|(_, document)| document.clone()).collect());
+    }
+    let opinions = all.into_iter().filter(|opinion| asked(opinion.id)).map(|opinion| {
+        let native = documents.iter().find(|(id, _)| *id == opinion.id).and_then(|(_, document)| document.clone()).map(Handle);
+        CourtListenerOpinion { id: opinion.id, kind: opinion.kind, author: opinion.author, native, url: opinion.url, pdf_url: opinion.pdf_url }
+    }).collect::<Vec<_>>();
     Ok(Some(CourtListenerCase { id: case.id, case_name: case.case_name, date_filed: case.date_filed, url: case.url,
         pdf_url: case.pdf_url, citations: case.citations, opinions }))
 }
@@ -347,11 +348,11 @@ pub(crate) struct Written {
 pub(crate) struct TrackedEdited {
     bytes: Buffer,
     #[serde(flatten)]
-    edits: legalpdf::TrackedEdits,
+    edits: legal_pdf_language::TrackedEdits,
 }
 
 #[cfg(feature = "docx")]
-fn tracked(mut edits: legalpdf::TrackedEdits) -> TrackedEdited {
+fn tracked(mut edits: legal_pdf_language::TrackedEdits) -> TrackedEdited {
     TrackedEdited { bytes: Buffer(std::mem::take(&mut edits.bytes)), edits }
 }
 
@@ -362,7 +363,7 @@ fn tracked(mut edits: legalpdf::TrackedEdits) -> TrackedEdited {
 pub(crate) struct Compared {
     bytes: Buffer,
     #[serde(flatten)]
-    compared: legalpdf::ComparedVersions,
+    compared: legal_pdf_language::ComparedVersions,
 }
 
 /// A Word document the assistant's text ops were written into, with each op's report.
@@ -372,7 +373,7 @@ pub(crate) struct Compared {
 pub(crate) struct TextOpsWritten {
     bytes: Buffer,
     #[serde(flatten)]
-    applied: legalpdf::TextOpsApplied,
+    applied: legal_pdf_language::TextOpsApplied,
 }
 
 #[cfg(feature = "legalpdf")]
@@ -421,7 +422,7 @@ pub(crate) struct ProvisionsPdf {
 pub(crate) struct SupraCleanup {
     bytes: Buffer,
     #[serde(flatten)]
-    cleanup: legalpdf::DocxSupraCleanup,
+    cleanup: legal_pdf_language::DocxSupraCleanup,
 }
 
 /// A Word document written into: its bytes, whether each write was made, and the ids of the revisions written.
@@ -435,25 +436,26 @@ pub(crate) struct DocxWritten {
 }
 
 #[cfg(feature = "docx")]
-fn docx_written(written: legalpdf::DocxSpansWritten) -> DocxWritten {
+fn docx_written(written: legal_pdf_language::DocxSpansWritten) -> DocxWritten {
     DocxWritten { bytes: Buffer(written.bytes), written: written.written, revisions: written.revisions }
 }
 
 /// Accepted corrections written as tracked changes by "Beaver", each word they change its own; refused whole where any
 /// no longer matches the document.
 #[cfg(feature = "docx")]
-fn docx_corrected(bytes: &[u8], units: &[legalpdf::DocxUnit], corrections: &[legal_structure_features::BriefCorrection]) -> Result<DocxWritten, String> {
+fn docx_corrected(bytes: &[u8], units: &[legal_pdf_language::DocxUnit], corrections: &[legal_structure_features::BriefCorrection]) -> Result<DocxWritten, String> {
     let refused = || "The accepted correction no longer matches the reviewed Word document.".to_owned();
     let writes = corrections.iter().map(|correction| units.iter().find(|unit| unit.id == correction.unit_id)
         .and_then(|unit| legal_structure_features::correction_words(&unit.text, correction)).ok_or_else(refused))
-        .collect::<Result<Vec<_>, _>>()?.into_iter().flatten().map(|word| legalpdf::DocxSpanWrite { unit_id: word.unit_id,
-            start: word.start, end: word.end, expected: word.expected, edit: legalpdf::DocxEdit::Replace { replacement: word.replacement } })
+        .collect::<Result<Vec<_>, _>>()?.into_iter().flatten().map(|word| legal_pdf_language::DocxSpanWrite { unit_id: word.unit_id,
+            start: word.start, end: word.end, expected: word.expected, edit: legal_pdf_language::DocxEdit::Replace { replacement: word.replacement } })
         .collect::<Vec<_>>();
-    let written = legalpdf::write_docx_spans(bytes, units, &writes, "Beaver").map_err(|error| error.to_string())?;
+    let written = legal_pdf_language::write_docx_spans(bytes, units, &writes, "Beaver").map_err(|error| error.to_string())?;
     if written.written.iter().any(|made| !made) { return Err(refused()); }
     Ok(docx_written(written))
 }
 
+#[cfg(feature = "alr")]
 /// A source the ALR verifier's run reads: the document the host read for a part.
 impl alr_verifier::Source for Handle {
     fn query(&self) -> &legal_structure::DocumentQuery { &self.0.query }
@@ -462,10 +464,12 @@ impl alr_verifier::Source for Handle {
     fn key(&self) -> usize { Arc::as_ptr(&self.0) as usize }
 }
 
+#[cfg(feature = "alr")]
 /// The ALR verifier's runs waiting on their host's answers, by number; a run its host abandoned gives way to newer ones.
 static RUNS: Mutex<(u32, Vec<(u32, alr_verifier::Run<Handle>)>)> = Mutex::new((0, Vec::new()));
 const RUNS_KEPT: usize = 8;
 
+#[cfg(feature = "alr")]
 /// Where an ALR verifier run stands: asking its host (`run` resumes it), or its workbook written.
 #[derive(Serialize)]
 #[cfg_attr(feature = "binding-types", derive(ts_rs::TS), ts(rename = "AlrStep"))]
@@ -475,6 +479,7 @@ pub(crate) enum AlrStep {
     Done { name: String, workbook: Buffer, rows: Vec<alr_verifier::Row>, references: alr_verifier::References, signature: Option<String> },
 }
 
+#[cfg(feature = "alr")]
 /// A run's next step; one still asking is kept until its answer comes.
 fn alr_step(mut run: alr_verifier::Run<Handle>, answer: Option<alr_verifier::Answer<Handle>>, number: Option<u32>) -> Result<AlrStep, String> {
     Ok(match run.resume(answer)? {
@@ -558,15 +563,15 @@ macro_rules! operations {
 
 /// Each key's exact aliases and authored forms in the A2AJ store's inventory; its own key alone where there is no store.
 fn alias_groups(store: &std::path::Path, keys: &[String]) -> Result<Vec<engine::AliasGroup>, String> {
-    #[cfg(feature = "a2aj")]
+    #[cfg(feature = "stores")]
     return a2aj::alias_groups(store, keys);
-    #[cfg(not(feature = "a2aj"))]
+    #[cfg(not(feature = "stores"))]
     { let _ = store; Ok(keys.iter().map(|key| engine::AliasGroup::own(key)).collect()) }
 }
 
-#[cfg(feature = "a2aj")]
-fn language(language: Option<legal_structure_features::a2aj::Language>) -> legal_structure_features::a2aj::Language {
-    language.unwrap_or(legal_structure_features::a2aj::Language::En)
+#[cfg(feature = "stores")]
+fn language(language: Option<legal_structure_stores::a2aj::Language>) -> legal_structure_stores::a2aj::Language {
+    language.unwrap_or(legal_structure_stores::a2aj::Language::En)
 }
 
 operations! { progress;
@@ -578,69 +583,69 @@ operations! { progress;
     /// write's span replaced as a tracked change by `author`, highlighted, or linked; a write the document no longer
     /// holds, or that crosses a tab, a break or a field, is left out and said to be.
     #[cfg(feature = "docx")]
-    off "docxWriteSpans" (bytes: Bytes, units: Vec<legalpdf::DocxUnit>, writes: Vec<legalpdf::DocxSpanWrite>, author: String) -> DocxWritten {
-        docx_written(legalpdf::write_docx_spans(&bytes, &units, &writes, &author).map_err(|error| error.to_string())?)
+    off "docxWriteSpans" (bytes: Bytes, units: Vec<legal_pdf_language::DocxUnit>, writes: Vec<legal_pdf_language::DocxSpanWrite>, author: String) -> DocxWritten {
+        docx_written(legal_pdf_language::write_docx_spans(&bytes, &units, &writes, &author).map_err(|error| error.to_string())?)
     }
     /// The brief with its table of authorities as `delivery` asks: TA marks at the citations `marks` names in `units`,
     /// and the table appended where asked (Word's own fields, a linked list or a ruled table).
     #[cfg(feature = "docx")]
-    off "docxTableOfAuthorities" (bytes: Bytes, units: Vec<legalpdf::DocxUnit>, marks: Vec<legalpdf::DocxAuthorityMark>,
-        delivery: legalpdf::DocxTableDelivery, linked: Vec<legalpdf::DocxLinkedAuthority>) -> DocxWritten {
-        DocxWritten { bytes: Buffer(legalpdf::apply_table_of_authorities(&bytes, &units, &marks, delivery, &linked).map_err(|error| error.to_string())?),
+    off "docxTableOfAuthorities" (bytes: Bytes, units: Vec<legal_pdf_language::DocxUnit>, marks: Vec<legal_pdf_language::DocxAuthorityMark>,
+        delivery: legal_pdf_language::DocxTableDelivery, linked: Vec<legal_pdf_language::DocxLinkedAuthority>) -> DocxWritten {
+        DocxWritten { bytes: Buffer(legal_pdf_language::apply_table_of_authorities(&bytes, &units, &marks, delivery, &linked).map_err(|error| error.to_string())?),
             written: Vec::new(), revisions: Vec::new() }
     }
     /// Accepted corrections written as tracked changes by "Beaver", each word they change its own revision, with the
     /// ids that reject them again; refused whole where any no longer matches the document.
     #[cfg(feature = "docx")]
-    off "docxApplyCorrections" (bytes: Bytes, units: Vec<legalpdf::DocxUnit>, corrections: Vec<legal_structure_features::BriefCorrection>) -> DocxWritten {
+    off "docxApplyCorrections" (bytes: Bytes, units: Vec<legal_pdf_language::DocxUnit>, corrections: Vec<legal_structure_features::BriefCorrection>) -> DocxWritten {
         docx_corrected(&bytes, &units, &corrections)?
     }
     /// Accepts or rejects the tracked changes `ids` names, in every story; none where any is not one of the document's.
     #[cfg(feature = "docx")]
     off "docxResolveTrackedChanges" (bytes: Bytes, ids: Vec<String>, accept: bool) -> Option<Written> {
-        legalpdf::resolve_tracked_changes(&bytes, &ids, accept).map_err(|error| error.to_string())?.map(|bytes| Written { bytes: Buffer(bytes) })
+        legal_pdf_language::resolve_tracked_changes(&bytes, &ids, accept).map_err(|error| error.to_string())?.map(|bytes| Written { bytes: Buffer(bytes) })
     }
     /// An assistant's edits, each found by its text and context on the document's accepted text (or at its pinned
     /// offsets), written as tracked changes by `author` or directly ("auto"); an edit left out says why.
     #[cfg(feature = "docx")]
-    off "docxTrackedEdits" (bytes: Bytes, edits: Vec<legalpdf::EditInput>, author: String, mode: legalpdf::EditMode) -> TrackedEdited {
-        tracked(legalpdf::apply_tracked_edits(&bytes, &edits, &author, mode).map_err(|error| error.to_string())?)
+    off "docxTrackedEdits" (bytes: Bytes, edits: Vec<legal_pdf_language::EditInput>, author: String, mode: legal_pdf_language::EditMode) -> TrackedEdited {
+        tracked(legal_pdf_language::apply_tracked_edits(&bytes, &edits, &author, mode).map_err(|error| error.to_string())?)
     }
     /// Deterministic text ops (case, find and replace, spacing, quotes, dashes, ellipses, spelling flags) run on their
     /// scopes of the accepted text, each change written as its own edit by `author`; with each op's report.
     #[cfg(feature = "docx")]
-    off "docxTextOps" (bytes: Bytes, ops: Vec<legalpdf::TextOpRequest>, author: String, mode: legalpdf::EditMode) -> TextOpsWritten {
-        let mut applied = legalpdf::apply_text_ops(&bytes, &ops, &author, mode).map_err(|error| error.to_string())?;
+    off "docxTextOps" (bytes: Bytes, ops: Vec<legal_pdf_language::TextOpRequest>, author: String, mode: legal_pdf_language::EditMode) -> TextOpsWritten {
+        let mut applied = legal_pdf_language::apply_text_ops(&bytes, &ops, &author, mode).map_err(|error| error.to_string())?;
         TextOpsWritten { bytes: Buffer(std::mem::take(&mut applied.edits.bytes)), applied }
     }
     /// The new version with what changed from the old one as tracked changes by `author`.
     #[cfg(feature = "docx")]
     off "docxCompareVersions" (before: Bytes, after: Bytes, author: String) -> Compared {
-        let mut compared = legalpdf::compare_docx_versions(&before, &after, &author).map_err(|error| error.to_string())?;
+        let mut compared = legal_pdf_language::compare_docx_versions(&before, &after, &author).map_err(|error| error.to_string())?;
         Compared { bytes: Buffer(std::mem::take(&mut compared.bytes)), compared }
     }
     /// New paragraphs inserted as tracked text by `author`, where `insert` puts them.
     #[cfg(feature = "docx")]
-    off "docxInsertTrackedBlocks" (bytes: Bytes, insert: legalpdf::BlockInsert, author: String) -> TrackedEdited {
-        tracked(legalpdf::insert_tracked_blocks(&bytes, &insert, &author).map_err(|error| error.to_string())?)
+    off "docxInsertTrackedBlocks" (bytes: Bytes, insert: legal_pdf_language::BlockInsert, author: String) -> TrackedEdited {
+        tracked(legal_pdf_language::insert_tracked_blocks(&bytes, &insert, &author).map_err(|error| error.to_string())?)
     }
     /// The document's accepted text as edits are found on it: its body's paragraphs joined by a newline.
     #[cfg(feature = "docx")]
-    off "docxBodyText" (bytes: Bytes) -> String { legalpdf::docx_body_text(&bytes).map_err(|error| error.to_string())? }
+    off "docxBodyText" (bytes: Bytes) -> String { legal_pdf_language::docx_body_text(&bytes).map_err(|error| error.to_string())? }
     /// Every tracked change in the document's stories, in reading order: its kind ("ins" or "del") and id.
     #[cfg(feature = "docx")]
     off "docxTrackedChangeIds" (bytes: Bytes) -> Vec<(&'static str, String)> {
-        legalpdf::docx_tracked_change_ids(&bytes).map_err(|error| error.to_string())?
+        legal_pdf_language::docx_tracked_change_ids(&bytes).map_err(|error| error.to_string())?
     }
     /// A Word document's supra references made cross-references, and what was found and changed.
     #[cfg(feature = "docx")]
     off "fixDocxSupraCrossReferences" (bytes: Bytes) -> SupraCleanup {
-        let mut cleanup = legalpdf::fix_docx_supra_cross_references(&bytes).map_err(|error| error.to_string())?;
+        let mut cleanup = legal_pdf_language::fix_docx_supra_cross_references(&bytes).map_err(|error| error.to_string())?;
         SupraCleanup { bytes: Buffer(std::mem::take(&mut cleanup.bytes)), cleanup }
     }
     #[cfg(feature = "docx")]
     off "docxAuthorityTextUnits" (bytes: Bytes) -> Vec<legal_structure_model::AuthorityTextUnit> {
-        legalpdf::docx_to_toa_text_units(&bytes).map_err(|error| error.to_string())?
+        legal_pdf_language::docx_to_toa_text_units(&bytes).map_err(|error| error.to_string())?
     }
     /// The first two pages' native witnesses for source identification; no recognition or structure inference.
     #[cfg(feature = "legalpdf")]
@@ -767,7 +772,8 @@ operations! { progress;
     now "queryPdfDocument" (document: Handle, request: legalpdf::PdfLookupRequest) -> legalpdf::PdfStructureLookup {
         engine::pdf(&document)?.lookup(&document.query, &request)
     }
-    now "docxStructureLint" (document: Handle) -> legal_structure::DocxLintReport { engine::docx_structure_lint_json(&document)? }
+    #[cfg(feature = "docx")]
+    now "docxStructureLint" (document: Handle) -> legal_pdf_language::DocxLintReport { engine::docx_structure_lint_json(&document)? }
     now "documentText" (document: Handle, limit: Option<u32>) -> &str { engine::document_text(&document, limit) }
     now "documentTextBytes" (document: Handle) -> usize { document.structure().query_text().len() }
     now "documentRevision" (document: Handle) -> &str { document.revision() }
@@ -932,7 +938,7 @@ operations! { progress;
     /// A brief's citations read (legal_structure_features::brief_reading), each cited case's aliases from the A2AJ store
     /// at `store`, and kept here for its review (`briefReview`, by `reading`); what the host looks up for it first: the
     /// statutes whose CanLII pages A2AJ is to confirm. `fileNumber`: the brief's own court file number, which cites nothing.
-    now "briefReading" (units: Vec<legal_structure_model::AuthorityTextUnit>, split_tier: legal_structure::citations::SplitTier,
+    now "briefReading" (units: Vec<legal_structure_model::AuthorityTextUnit>, split_tier: legal_citations::SplitTier,
         join_bodies: bool, file_number: Option<String>, store: std::path::PathBuf) -> BriefStatutes {
         let reading = legal_structure_features::brief_reading(&units, split_tier, join_bodies, file_number.as_deref(),
             |keys| Ok(alias_groups(&store, &keys)?.into_iter().map(|group| group.keys).collect()))?;
@@ -962,12 +968,12 @@ operations! { progress;
     /// A statute's name as statute names are compared: two names alike give one key.
     now "statuteNameKey" (name: String) -> String { legal_structure_features::statute_name_key(&name) }
     now "citationLookupKeys" (texts: Vec<String>) -> Vec<String> {
-        texts.iter().map(|text| legal_structure::citation_lookup_key(text)).collect()
+        texts.iter().map(|text| legal_structure_features::citation_lookup_key(text)).collect()
     }
     /// What the lookup keys are made by: the key version and the alias table ("4:1a2b3c4d5e6f").
     now "citationKeyVersion" () -> String { engine::citation_key_version() }
-    now "providerCitationsInText" (text: String) -> Vec<legal_structure::ProviderCitationMatch> {
-        legal_structure::provider_citations_in_text(&text)
+    now "providerCitationsInText" (text: String) -> Vec<legal_structure_features::ProviderCitationMatch> {
+        legal_structure_features::provider_citations_in_text(&text)
     }
     /// A passage's link on a source's page with the fragments planned against the document (legal-structure
     /// passage_links). A page on the host stays a path.
@@ -986,8 +992,10 @@ operations! { progress;
     }
     /// The ALR Quote Verifier's "[CHECKED]" workbook of a draft and its quote check, read in one run (native/alr-verifier):
     /// its first step, which asks the host what only it can answer, or its workbook written.
+    #[cfg(feature = "alr")]
     off "alrWorkbook" (request: alr_verifier::Request) -> AlrStep { alr_step(alr_verifier::Run::start(request), None, None)? }
     /// A run's next step, given its host's answer to the question it asked.
+    #[cfg(feature = "alr")]
     off "alrAnswer" (run: u32, answer: alr_verifier::Answer<Handle>) -> AlrStep {
         let waiting = {
             let mut runs = RUNS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -998,7 +1006,7 @@ operations! { progress;
     }
     /// Whether the engine's registry routes a court code to CanLII.
     /// Whether a model's answer links a Canadian decision, which it must cite by citation, not address.
-    now "canadianDecisionLink" (answer: String) -> bool { legal_structure::canadian_decision_link(&answer) }
+    now "canadianDecisionLink" (answer: String) -> bool { legal_structure_features::canadian_decision_link(&answer) }
     /// The citations read in a text, placed in UTF-16 units of the unit it starts at `offset` in.
     now "citationOccurrencesInText" (text: String, offset: Option<usize>) -> Vec<legal_structure::CitationOccurrence> {
         legal_structure::citation_occurrences_in_text(&text, offset.unwrap_or(0))
@@ -1006,7 +1014,7 @@ operations! { progress;
     now "authorityReferencesInText" (text: String, offset: Option<usize>) -> Vec<legal_structure::AuthorityReferenceOccurrence> {
         legal_structure::authority_references_in_text(&text, offset.unwrap_or(0))
     }
-    now "hasCitationInText" (text: String) -> bool { legal_structure::has_citation_in_text(&text)? }
+    now "hasCitationInText" (text: String) -> bool { legal_structure_features::has_citation_in_text(&text)? }
     now "groundedProseErrors" (text: String, cited_evidence_ids: Vec<String>, visible_evidence: Vec<legal_structure_features::VisibleEvidenceText>)
         -> Vec<String> {
         legal_structure_features::grounded_prose_errors(&text, &cited_evidence_ids, &visible_evidence)
@@ -1085,33 +1093,33 @@ operations! { progress;
     }
     /// The document a citation names (`request`), with its provisions' document and its full text's: the store's at
     /// `store`, else A2AJ's where `request.remote`.
-    #[cfg(feature = "a2aj")]
+    #[cfg(feature = "stores")]
     off "a2ajLookup" (store: PathBuf, request: a2aj::remote::Request) -> Outcome<a2aj::remote::Looked<StoreDocument>> {
         http::outcome(a2aj::remote::document_asking(&store, &request, NativeDocument::reading)
             .map(|looked| looked.map(|found| StoreDocument::of(None, found))))?
     }
     /// One provision (`section`) of the statute `request` names, as an excerpt of the document `excerpt` describes: the
     /// store's, else A2AJ's; null where neither holds its text.
-    #[cfg(feature = "a2aj")]
-    off "a2ajProvisionLookup" (store: PathBuf, request: a2aj::remote::Request, section: String, excerpt: legal_structure_features::a2aj::Excerpt)
+    #[cfg(feature = "stores")]
+    off "a2ajProvisionLookup" (store: PathBuf, request: a2aj::remote::Request, section: String, excerpt: legal_structure_stores::a2aj::Excerpt)
         -> Outcome<Option<Handle>> {
         http::outcome(a2aj::remote::provision_asking(&store, &request, &section, excerpt, NativeDocument::reading).map(|found| found.map(Handle)))?
     }
     /// The citation of the one decision the store holds (else A2AJ, where `remote`) under a style of cause, in a year, of one of
     /// `courts` (any where none): a decision cited by an identifier A2AJ does not carry, a CanLII number. Null where
     /// none answers, or several.
-    #[cfg(feature = "a2aj")]
-    off "a2ajNamedLookup" (store: PathBuf, named: a2aj::Named, language: Option<legal_structure_features::a2aj::Language>, remote: bool)
+    #[cfg(feature = "stores")]
+    off "a2ajNamedLookup" (store: PathBuf, named: a2aj::Named, language: Option<legal_structure_stores::a2aj::Language>, remote: bool)
         -> Outcome<Option<String>> {
         http::outcome(a2aj::remote::named_asking(&store, &named, self::language(language), remote))?
     }
     /// The courts and tribunals (`cases`) or statute collections (`laws`) A2AJ holds, as its coverage lists them.
-    #[cfg(feature = "a2aj")]
+    #[cfg(feature = "stores")]
     off "a2ajCoverage" (doc_type: String) -> Outcome<Vec<a2aj::remote::Coverage>> {
-        http::outcome(a2aj::remote::coverage(legal_structure_features::a2aj::doc_type(&doc_type)))?
+        http::outcome(a2aj::remote::coverage(legal_structure_stores::a2aj::doc_type(&doc_type)))?
     }
     /// The name of the jurisdiction a statute collection's suffix names ("LEGISLATION-ON" is Ontario); null where none.
-    #[cfg(feature = "a2aj")]
+    #[cfg(feature = "stores")]
     now "a2ajCollectionJurisdiction" (collection: String) -> Option<String> {
         a2aj::remote::collection_jurisdiction(&collection).map(|(_, name)| name)
     }
@@ -1137,26 +1145,32 @@ operations! { progress;
         http::outcome(foreign_case(&text, only.as_deref(), saved.as_deref()))?
     }
     /// The one CourtListener case a US reporter citation in `text` names: the bulk store's, else its citation lookup's.
+    #[cfg(feature = "stores")]
     off "courtlistenerCluster" (access: court_listener::Access, text: String) -> Outcome<Option<u64>> {
         http::outcome(court_listener::cluster_of(&access, &text))?
     }
     /// A CourtListener case with its opinions (`opinion` alone where given), each read whole: the bulk store's, else
     /// the API's.
+    #[cfg(feature = "stores")]
     off "courtlistenerCase" (access: court_listener::Access, cluster: u64, opinion: Option<u64>) -> Outcome<Option<CourtListenerCase>> {
         http::outcome(court_listener_case(&access, cluster, opinion))?
     }
     /// The CourtListener cases a search finds: the bulk store's, else CourtListener's search.
+    #[cfg(feature = "stores")]
     off "courtlistenerSearch" (access: court_listener::Access, search: court_listener::Search) -> Outcome<Vec<court_listener::Hit>> {
         http::outcome(court_listener::search(&access, &search))?
     }
     /// The PDF a Decisia decision's page offers, its index asked for; null where none could be had.
     off "decisiaPdf" (page: String) -> Option<legal_structure_features::VerifiedPdf> { legal_structure_features::decisia_pdf(&page) }
     /// The journals database's path: as configured, else the shared one, else the one the search index was built from.
+    #[cfg(feature = "stores")]
     now "journalPath" (stores: journal::JournalStores) -> String { journal::database_path(&stores)?.to_string_lossy().into_owned() }
     /// The journal articles answering a search, at most 25.
+    #[cfg(feature = "stores")]
     now "journalSearch" (stores: journal::JournalStores, search: journal::Search) -> Vec<journal::Hit> { journal::search(&stores, &search)? }
     /// The article an identifier (its number, citation or name) names, with its document; null where no one article
     /// with a public text and address answers.
+    #[cfg(feature = "stores")]
     off "journalDocument" (stores: journal::JournalStores, identifier: String) -> Option<JournalDocument> {
         journal::document(&stores, &identifier, |source| {
             let filename = source.package.map(|package| package.to_string_lossy().into_owned());
@@ -1165,65 +1179,68 @@ operations! { progress;
         })?.map(|(article, native)| JournalDocument { article, native: Handle(native) })
     }
     /// The number of the article a citation (or one of its other forms) names; null where none, or several.
+    #[cfg(feature = "stores")]
     now "journalNamed" (stores: journal::JournalStores, texts: Vec<String>) -> Option<i64> { journal::named(&stores, &texts)? }
     /// An article's PDF opened at a printed page; null where its page map lacks the page.
+    #[cfg(feature = "stores")]
     now "journalPageLink" (stores: journal::JournalStores, identity: String, page: String) -> Option<String> {
         journal::page_link(&stores, &identity, &page)?
     }
     /// Closes the journal files and forgets what was read of them.
+    #[cfg(feature = "stores")]
     now "journalForget" () -> () { journal::forget() }
     /// The document a record A2AJ's API answered with holds, read and derived as a store's row is; null for a record
     /// without a text or a citation.
-    #[cfg(feature = "a2aj")]
-    off "a2ajRecord" (record: Untyped<Value>, language: Option<legal_structure_features::a2aj::Language>, doc_type: String) -> Option<StoreDocument> {
+    #[cfg(feature = "stores")]
+    off "a2ajRecord" (record: Untyped<Value>, language: Option<legal_structure_stores::a2aj::Language>, doc_type: String) -> Option<StoreDocument> {
         a2aj::record(&record.0, self::language(language), &doc_type, NativeDocument::reading)?.map(|found| StoreDocument::of(None, found))
     }
     /// Each citation's exact aliases and authored forms in the store's inventory; its own key alone where there is
     /// no store.
     now "a2ajAliasGroups" (store: std::path::PathBuf, keys: Vec<String>) -> Vec<engine::AliasGroup> { alias_groups(&store, &keys)? }
     /// Each style of cause compared as its words: the key of the store's names and of CanLII's titles.
-    #[cfg(feature = "a2aj")]
+    #[cfg(feature = "stores")]
     now "a2ajNameKeys" (names: Vec<String>) -> Vec<String> { names.iter().map(|name| a2aj::name_key(name)).collect() }
     /// The documents answering a search, as a search lists them (never their text): the store's, else A2AJ's where the
     /// store has no full-text indexes, where `remote`.
-    #[cfg(feature = "a2aj")]
-    off "a2ajSearch" (store: PathBuf, search: a2aj::Search, remote: bool) -> Outcome<Vec<legal_structure_features::a2aj::Listing>> {
+    #[cfg(feature = "stores")]
+    off "a2ajSearch" (store: PathBuf, search: a2aj::Search, remote: bool) -> Outcome<Vec<legal_structure_stores::a2aj::Listing>> {
         http::outcome(a2aj::remote::search_asking(&store, search, remote))?
     }
     /// The id of the one document the store holds under a citation; null where none, or no store.
-    #[cfg(feature = "a2aj")]
+    #[cfg(feature = "stores")]
     now "a2ajFind" (store: PathBuf, lookup: a2aj::Lookup) -> Option<i64> { a2aj::find_id(&store, &lookup)? }
     /// Every court and jurisdiction in the store, with how many documents each has and the file it was installed
     /// from where the installer recorded it; null where there is no store.
-    #[cfg(feature = "a2aj")]
+    #[cfg(feature = "stores")]
     now "a2ajCourts" (store: PathBuf) -> Option<Vec<a2aj::Court>> { a2aj::courts(&store)? }
     /// The store's documents with these ids, of a kind, each in the language asked for where it has text in it, else
     /// the other, derived as a2ajDocument derives one: what experiments sample the store by.
-    #[cfg(feature = "a2aj")]
-    off "a2ajStoreDocuments" (store: PathBuf, ids: Vec<i64>, doc_type: Option<String>, language: Option<legal_structure_features::a2aj::Language>)
+    #[cfg(feature = "stores")]
+    off "a2ajStoreDocuments" (store: PathBuf, ids: Vec<i64>, doc_type: Option<String>, language: Option<legal_structure_stores::a2aj::Language>)
         -> Option<Vec<StoreDocument>> {
         a2aj::documents(&store, &ids, doc_type.as_deref().unwrap_or("cases"), self::language(language), NativeDocument::reading)?
             .map(|found| found.into_iter().map(|(id, found)| StoreDocument::of(Some(id), found)).collect())
     }
     /// The same documents' text and provisions as the store holds them, for experiments that read the text itself.
-    #[cfg(feature = "a2aj")]
-    now "a2ajReads" (store: PathBuf, ids: Vec<i64>, doc_type: Option<String>, language: Option<legal_structure_features::a2aj::Language>)
+    #[cfg(feature = "stores")]
+    now "a2ajReads" (store: PathBuf, ids: Vec<i64>, doc_type: Option<String>, language: Option<legal_structure_stores::a2aj::Language>)
         -> Option<Vec<a2aj::StoreRead>> {
         a2aj::reads(&store, &ids, doc_type.as_deref().unwrap_or("cases"), self::language(language))?
     }
     /// The decisions citing a decision and what they and journal authors say it stands for, from the graph beside
     /// the A2AJ store at `store` (which gives the decision's keys); null where no graph is built.
-    #[cfg(feature = "a2aj")]
-    now "citatorNoteUp" (store: PathBuf, request: legal_structure_features::citator_graph::NoteUpRequest)
-        -> Option<legal_structure_features::citator_graph::NoteUp> {
+    #[cfg(feature = "stores")]
+    now "citatorNoteUp" (store: PathBuf, request: legal_structure_stores::citator_graph::NoteUpRequest)
+        -> Option<legal_structure_stores::citator_graph::NoteUp> {
         let mut request = request;
         request.keys = a2aj::alias_keys(&store, &request.citation)?;
-        legal_structure_features::citator_graph::note_up(&store, &request).map_err(|error| error.to_string())?
+        legal_structure_stores::citator_graph::note_up(&store, &request).map_err(|error| error.to_string())?
     }
     /// How much each citation is cited, by the graph beside the store at `store`; null where none is built.
-    #[cfg(feature = "a2aj")]
-    now "citatorMetrics" (store: PathBuf, citations: Vec<String>) -> Option<Vec<Option<legal_structure_features::citator_graph::AuthorityMetric>>> {
-        legal_structure_features::citator_graph::authority_metrics(&store, &citations).map_err(|error| error.to_string())?
+    #[cfg(feature = "stores")]
+    now "citatorMetrics" (store: PathBuf, citations: Vec<String>) -> Option<Vec<Option<legal_structure_stores::citator_graph::AuthorityMetric>>> {
+        legal_structure_stores::citator_graph::authority_metrics(&store, &citations).map_err(|error| error.to_string())?
     }
     now "readDocumentRange" (document: Handle, kind: legal_structure::NodeKind, from: String, to: String, context_blocks: usize)
         -> Option<legal_structure::DocumentRangeLookup<'_>> {
@@ -1267,12 +1284,9 @@ pub fn call(request: &[u8], progress: Progress) -> Vec<u8> {
             documents().1.remove(&argument("document", args.first())?);
             return Ok(Value::Null);
         }
-        // SAFETY: the request outlives the call, and its bytes are forgotten before the call returns.
-        REQUEST_BYTES.set(unsafe { std::mem::transmute::<&[u8], &'static [u8]>(&request[4 + json_length..]) });
-        dispatch(op, args, progress)
+        engine_bytes::with_request_bytes(&request[4 + json_length..], || dispatch(op, args, progress))
     }));
-    REQUEST_BYTES.set(&[]);
-    let bytes = REPLY_BYTES.take();
+    let bytes = engine_bytes::take_reply_bytes();
     let (ok, json, bytes) = match result {
         Ok(Ok(output)) => (true, serde_json::to_vec(&output).unwrap_or_default(), bytes),
         Ok(Err(failure)) => (false, serde_json::to_vec(&failure).unwrap_or_default(), Vec::new()),

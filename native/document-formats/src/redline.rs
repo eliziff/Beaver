@@ -8,7 +8,7 @@
 //! numeric reference left as written unless XML forbids its character, which is dropped.
 
 use super::slides::{bounded_entries, read_entry, Bounds, Package};
-use legal_structure::{javascript_whitespace, trim_javascript_whitespace};
+use legal_structure_model::{javascript_whitespace, trim_javascript_whitespace};
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
 use std::collections::HashMap;

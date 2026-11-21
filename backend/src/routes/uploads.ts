@@ -7,7 +7,7 @@ import { requiredFile, singleFileUpload } from "../lib/upload";
 import type { createUploadApplication } from "../lib/uploadApplication";
 
 export function createUploadsRouter(application: ReturnType<typeof createUploadApplication>) {
-  const router = Router(), id = (value: unknown) => z.string().uuid().parse(value);
+  const router = Router(), id = (value: unknown) => z.guid().parse(value);
   router.use(requireAuth);
   router.get("/", asyncRoute(async (_req, res) => { res.json(await application.list(applicationScope(res))); }));
   router.get("/:id", asyncRoute(async (req, res) => { res.json(await application.get(applicationScope(res), id(req.params.id))); }));

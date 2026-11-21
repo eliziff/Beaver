@@ -97,9 +97,10 @@ export async function authorityPdfReading(input: {
         recognizedPages = new Set([...located.flat(), ...(retained?.profile.ocr ? native.ocrRoutedPages : [])]);
         openingPages.forEach(page => recognizedPages!.add(page - 1));
       }
-    } else if (!targets.length) recognizedPages = new Set();
-    // A paragraph or section on a scan cannot be located until the scan is read.
-    // This fallback is disclosed beside the cited-pages option in the UI.
+    } else if (!targets.length || native.pagesNeedingOcr.length && (await structureNative().pdfPassageGeometry(
+      native.document, targets, citations)).targets.every(({ status }) => status === "found")) recognizedPages = new Set();
+    // A paragraph or section is placed in the text layer first; one it cannot place may be on a scan, which cannot be
+    // located until the scan is read. This fallback is disclosed beside the cited-pages option in the UI.
     if (recognized.pagesNeedingOcr.some(index => !recognizedPages || recognizedPages.has(index)))
       recognized = await preparePdf({ ...recognition,
       // Recognized pages are held zero-based for indexing; the engine numbers them from one.
