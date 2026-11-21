@@ -6,7 +6,6 @@ import type { Form } from "./Form";
 import type { Linking } from "./Linking";
 import type { NoteRange } from "./NoteRange";
 import type { SplitTier } from "./SplitTier";
-import type { SupraMode } from "./SupraMode";
 
 /**
  * Options for [`extract`].
@@ -86,14 +85,6 @@ yearRuns: boolean,
  */
 ocrRepairs: boolean, 
 /**
- * Supra hint capture uses aggressive mode by default.
- */
-supraHintMode: SupraMode, 
-/**
- * Inferred and bare-note linking runs only in aggressive mode.
- */
-supraLinkingMode: SupraMode, 
-/**
  * The guides whose own forms are recognized; every guide's when absent.
  */
 styles: Array<CitationStyle> | null, 
@@ -109,13 +100,12 @@ skipAuthorityLists: boolean,
  */
 earlyReferences: boolean, 
 /**
- * Resolve references as a note splitter's rows read them, at this tier ([`SplitTier`]) in place of
- * `supra_linking_mode`: an ibid continues from the last part that is a
- * source, past prose, a part inside another part's parentheses and a decision's subsequent
- * history, or from the part its own name names in the note before; a supra whose numbered note
- * cites another work, or none, is read by its name. Absent, references resolve as before.
+ * How far references are linked ([`SplitTier`], safe by default). A document's notes are read as their rows: an ibid
+ * continues from the last part that is a source, past prose, a part inside another part's parentheses and a
+ * decision's subsequent history, or from the part its own name names in the note before; a supra whose numbered
+ * note cites another work, or none, is read by its name.
  */
-splitTier: SplitTier | null, 
+splitTier: SplitTier, 
 /**
  * The linking rules a split tier's references resolve with, each its own mechanism ([`Linking`]);
  * absent, the tier's own.
