@@ -878,7 +878,7 @@ operations! { progress;
     /// where the target names no decision.
     now "canliiAliasTarget" (target: String, french: Option<bool>, pdf: Option<bool>) -> Option<String> {
         let language = if french.unwrap_or(false) { cite::format::Language::Fr } else { cite::format::Language::En };
-        let page = cite::url::canlii_alias_target(&target, language);
+        let page = cite::url::canlii_alias_target_info(&target, language).map(|info| info.url);
         if pdf.unwrap_or(false) { page.and_then(|page| cite::url::canlii_pdf_url(&page)) } else { page }
     }
     /// Each number the pinpoints write, linked on its own to the place the page at `url` has for it.

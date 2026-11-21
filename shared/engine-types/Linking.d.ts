@@ -52,7 +52,7 @@ nearNames: boolean,
 descriptiveNames: boolean, 
 /**
  * A supra whose name is exactly one earlier work's short form names it even where its number
- * names another note ([`SupraMode::Named`]'s rule, for any tier).
+ * names another note ([`SplitTier::Moderate`]'s rule, for any tier).
  */
 namedOverride: boolean, 
 /**
