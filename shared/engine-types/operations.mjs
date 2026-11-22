@@ -67,7 +67,6 @@ export const OPERATIONS = {
   citationFormat: { args: ["kind", "locators"], mode: "now" },
   formatArticle: { args: ["article"], mode: "now" },
   citationUrl: { args: ["citation", "anchor"], mode: "now" },
-  canliiRoutes: { args: [], mode: "now" },
   canliiAliasTarget: { args: ["target", "french", "pdf"], mode: "now" },
   pinpointLinks: { args: ["pinpoints", "url"], mode: "now" },
   expandLabels: { args: ["labels", "kind", "limit"], mode: "now" },
