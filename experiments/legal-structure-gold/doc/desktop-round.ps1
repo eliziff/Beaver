@@ -39,7 +39,7 @@ powercfg /setactive $plan
 # The packs are the dump's arrays laid out for the fit, written anew from the dump in seconds: not kept beside it.
 Remove-Item -Recurse -Force $Packs -ErrorAction SilentlyContinue
 Stamp ((Get-Content D:\docfit\fit.out | Select-String 'development ' | Select-Object -Last 1) -join '')
-if ($rc -or -not (Test-Path "$Out\export\docparse.json")) { Done 'fit failed' 1 }
+if ($rc -or -not (Test-Path "$Out\export\doc.safetensors")) { Done 'fit failed' 1 }
 # The export graded on the store (train and development, every document the dump holds) against the last round's grade.
 New-Item -ItemType Directory -Force $Grades | Out-Null
 $earlier = Get-ChildItem "$Grades\grade-*.json" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1

@@ -61,7 +61,8 @@ python docparse.py fit PACKS OUT_DIR [--width D] [--init CHECKPOINT [--reset]] [
     fits on the packs `structure-gold training STORE DUMP PACKS` wrote (their manifest names the stages fitted, the
     heads, the statistics and the epochs' plan), reports each head on development's; where fewer stages than all are
     fitted, --init's others are held fixed, their outputs read once and kept.
-python docparse.py export CHECKPOINT TEXT OUT_DIR: the stages as ONNX graphs with docparse.json (`export`)."""
+python docparse.py export CHECKPOINT TEXT OUT_DIR [--vocab-size N] [--packs PACKS]:
+    exports the single-file pure-Rust runtime bundle (`OUT_DIR/doc.safetensors`)."""
 import argparse, copy, gc, json, math, os, sys, threading, time
 # The allocator grows its segments in place (no fragmenting into blocks no step can use).
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
@@ -153,9 +154,10 @@ class PairHead(nn.Module):
     number is a mark the other sets; a pair beyond takes `far` in its place, so its cost grows with the regions, not with
     how densely they stand."""
 
-    def __init__(self, d):
+    def __init__(self, d, link_dim=None):
         super().__init__()
-        self.q, self.k = nn.Linear(d, d), nn.Linear(d, d)
+        self.link_dim = link_dim or d
+        self.q, self.k = nn.Linear(d, self.link_dim), nn.Linear(d, self.link_dim)
         self.r = nn.Sequential(nn.Linear(PAIR, 64), nn.ReLU(), nn.Linear(64, 1))
         self.far = nn.Parameter(torch.zeros(()))
 
@@ -172,7 +174,7 @@ class PairHead(nn.Module):
         i, j, r = pairs
         near = ((j.long() - i.long()).abs() <= ORDER_WINDOW[0]) | (r[:, -1] > 0.5)
         term = self.r(r).squeeze(-1)
-        return self.q(x) / x.shape[-1] ** 0.5, self.k(x), torch.where(near, term, self.far.to(term.dtype))
+        return self.q(x) / self.link_dim ** 0.5, self.k(x), torch.where(near, term, self.far.to(term.dtype))
 
 
 def row_loss(logits, i, target, w):
@@ -447,8 +449,8 @@ def moved(value, device, pin=False):
         return new
     return value
 
-def encoder(d, heads, layers, rotary=False):
-    return nn.Sequential(*[Layer(d, heads, rotary) for _ in range(layers)])
+def encoder(d, heads, layers, rotary=False, ffn_mult=4):
+    return nn.Sequential(*[Layer(d, heads, rotary, ffn_mult=ffn_mult) for _ in range(layers)])
 
 
 ROPE = {}
@@ -506,8 +508,14 @@ class Layer(nn.Module):
     (the same attention, never holding the n-by-n matrix); with `rotary`, queries and keys rotated by their
     reading-order place (RoPE)."""
 
-    def __init__(self, d, heads, rotary=False, dropout=0.1):
+    def __init__(self, d, heads, rotary=False, dropout=0.1, ffn_mult=4):
         super().__init__()
+        size = d // heads
+        if (size & (size - 1)) != 0 or size < 16:
+            if d % 32 == 0 and d >= 256:
+                heads = d // 32
+            elif d % 16 == 0 and d >= 16:
+                heads = d // 16
         self.heads, self.size, self.rotary, self.dropout = heads, d // heads, rotary, dropout
         self.drop = nn.Dropout(dropout)
         self.norm1, self.norm2 = nn.LayerNorm(d), nn.LayerNorm(d)
@@ -515,7 +523,7 @@ class Layer(nn.Module):
         # QK-Norm (each head's queries and keys normalized before their product), ReLU² in the feed-forward, and the
         # residual branches' output projections starting at zero, as the NanoGPT speedrun trains (modded-nanogpt).
         self.q_norm, self.k_norm = nn.LayerNorm(self.size), nn.LayerNorm(self.size)
-        self.feed = nn.Sequential(nn.Linear(d, 4 * d), ReLU2(), nn.Linear(4 * d, d))
+        self.feed = nn.Sequential(nn.Linear(d, ffn_mult * d), ReLU2(), nn.Linear(ffn_mult * d, d))
         nn.init.zeros_(self.out.weight)
         nn.init.zeros_(self.feed[2].weight)
 
@@ -548,18 +556,62 @@ class Layer(nn.Module):
         return x[0] if single else x
 
 
-class SpatialBlockLayer(Layer):
-    """Document-stream block-local RoPE transformer with 2D relative layout bias over `(block x 3*block)` windows."""
+def spatial_window_features(valid, boxes, pages, blk, self_mask, doc_ids=None):
+    """Compute the 2D relative spatial bias features and window attention mask once per stream/document pass."""
+    mask = valid.reshape(-1, blk)  # (B, blk)
+    edge_mask = torch.zeros_like(mask[:1])
+    around = lambda t, edge: torch.cat([torch.cat([edge, t[:-1]]), t, torch.cat([t[1:], edge])], dim=-1)
+    k_valid = around(mask, edge_mask)  # (B, 3*blk)
 
-    def __init__(self, d, heads, rotary=True, dropout=0.1, block=LINE_BLOCK):
-        super().__init__(d, heads, rotary, dropout)
+    q_box = boxes.reshape(-1, blk, 4)
+    edge_box = torch.zeros_like(q_box[:1])
+    k_box = torch.cat([torch.cat([edge_box, q_box[:-1]]), q_box, torch.cat([q_box[1:], edge_box])], dim=1)
+
+    q_page = pages.reshape(-1, blk)
+    k_page = around(q_page, torch.full_like(q_page[:1], -1))
+
+    seen_2d = k_valid[:, None, :]
+    if doc_ids is not None:
+        q_doc = doc_ids.reshape(-1, blk)
+        k_doc = around(q_doc, torch.full_like(q_doc[:1], -1))
+        seen_2d = seen_2d & (q_doc[:, :, None] == k_doc[:, None, :])
+    seen_2d = seen_2d | self_mask  # keep center self unmasked so padded queries stay finite
+
+    ax0, ay0, ax1, ay1 = (q_box[:, :, None, c] for c in range(4))
+    bx0, by0, bx1, by1 = (k_box[:, None, :, c] for c in range(4))
+    ay, by = 0.5 * (ay0 + ay1), 0.5 * (by0 + by1)
+    same_page = ((q_page[:, :, None] == k_page[:, None, :]) & (q_page[:, :, None] >= 0)).float()
+    ah = (ay1 - ay0).clamp(min=1e-3)
+    bh = (by1 - by0).clamp(min=1e-3)
+    same_y = same_page * ((by - ay).abs() < 0.5 * torch.maximum(ah, bh)).float()
+    same_x0 = same_page * ((bx0 - ax0).abs() < 0.015).float()
+    x_ov = same_page * (torch.minimum(ax1, bx1) - torch.maximum(ax0, bx0)).clamp(min=0.0) / torch.maximum(ax1 - ax0, bx1 - bx0).clamp(min=1e-3)
+    feats = torch.stack([
+        (bx0 - ax0).clamp(-1.0, 1.0),
+        (bx1 - ax1).clamp(-1.0, 1.0),
+        ((by - ay) / torch.maximum(ah, bh)).clamp(-8.0, 8.0) / 8.0,
+        same_y,
+        same_x0,
+        x_ov,
+        same_page,
+    ], dim=-1)
+    return feats, seen_2d
+
+
+class SpatialBlockLayer(Layer):
+    """Document-stream block-local RoPE transformer with shared linear 2D relative layout bias over `(block x 3*block)` windows."""
+
+    def __init__(self, d, heads, rotary=True, dropout=0.1, block=LINE_BLOCK, ffn_mult=4):
+        super().__init__(d, heads, rotary, dropout, ffn_mult=ffn_mult)
         self.block = block
-        self.spatial_bias = nn.Sequential(nn.Linear(7, 16), nn.SiLU(), nn.Linear(16, heads))
+        self.spatial_bias = nn.Linear(7, self.heads)
+        nn.init.zeros_(self.spatial_bias.weight)
+        nn.init.zeros_(self.spatial_bias.bias)
         eye = torch.eye(block, dtype=torch.bool)
         zeros = torch.zeros(block, block, dtype=torch.bool)
         self.register_buffer("self_mask", torch.cat([zeros, eye, zeros], dim=1)[None, :, :], persistent=False)
 
-    def forward(self, x, valid, boxes, pages, doc_ids=None, rope=None):
+    def forward(self, x, valid, boxes, pages, doc_ids=None, rope=None, feats=None, seen_2d=None):
         n, blk = x.shape[0], self.block
         q, k, v = lin(self.qkv, self.norm1(x)).reshape(n, 3, self.heads, self.size).permute(1, 2, 0, 3)
         q, k = self.q_norm(q), self.k_norm(k)
@@ -568,45 +620,11 @@ class SpatialBlockLayer(Layer):
             q, k = self.rotate(q, rope), self.rotate(k, rope)
         blocks = lambda t: t.reshape(self.heads, -1, blk, self.size).transpose(0, 1)  # (B, H, blk, S)
         qb, kb, vb = blocks(q), blocks(k), blocks(v)
-        mask = valid.reshape(-1, blk)  # (B, blk)
         edge_kv = torch.zeros_like(kb[:1])
-        edge_mask = torch.zeros_like(mask[:1])
-        around = lambda t, edge: torch.cat([torch.cat([edge, t[:-1]]), t, torch.cat([t[1:], edge])], dim=-2 if t.dim() == 4 else -1)
+        around = lambda t, edge: torch.cat([torch.cat([edge, t[:-1]]), t, torch.cat([t[1:], edge])], dim=-2)
         keys, values = around(kb, edge_kv), around(vb, edge_kv)
-        k_valid = around(mask, edge_mask)  # (B, 3*blk)
-
-        q_box = boxes.reshape(-1, blk, 4)
-        edge_box = torch.zeros_like(q_box[:1])
-        k_box = torch.cat([torch.cat([edge_box, q_box[:-1]]), q_box, torch.cat([q_box[1:], edge_box])], dim=1)
-
-        q_page = pages.reshape(-1, blk)
-        k_page = around(q_page, torch.full_like(q_page[:1], -1))
-
-        seen_2d = k_valid[:, None, :]
-        if doc_ids is not None:
-            q_doc = doc_ids.reshape(-1, blk)
-            k_doc = around(q_doc, torch.full_like(q_doc[:1], -1))
-            seen_2d = seen_2d & (q_doc[:, :, None] == k_doc[:, None, :])
-        seen_2d = seen_2d | self.self_mask  # keep center self unmasked so padded queries stay finite
-
-        ax0, ay0, ax1, ay1 = (q_box[:, :, None, c] for c in range(4))
-        bx0, by0, bx1, by1 = (k_box[:, None, :, c] for c in range(4))
-        ay, by = 0.5 * (ay0 + ay1), 0.5 * (by0 + by1)
-        same_page = ((q_page[:, :, None] == k_page[:, None, :]) & (q_page[:, :, None] >= 0)).float()
-        ah = (ay1 - ay0).clamp(min=1e-3)
-        bh = (by1 - by0).clamp(min=1e-3)
-        same_y = same_page * ((by - ay).abs() < 0.5 * torch.maximum(ah, bh)).float()
-        same_x0 = same_page * ((bx0 - ax0).abs() < 0.015).float()
-        x_ov = same_page * (torch.minimum(ax1, bx1) - torch.maximum(ax0, bx0)).clamp(min=0.0) / torch.maximum(ax1 - ax0, bx1 - bx0).clamp(min=1e-3)
-        feats = torch.stack([
-            (bx0 - ax0).clamp(-1.0, 1.0),
-            (bx1 - ax1).clamp(-1.0, 1.0),
-            ((by - ay) / torch.maximum(ah, bh)).clamp(-8.0, 8.0) / 8.0,
-            same_y,
-            same_x0,
-            x_ov,
-            same_page,
-        ], dim=-1)
+        if feats is None or seen_2d is None:
+            feats, seen_2d = spatial_window_features(valid, boxes, pages, blk, self.self_mask, doc_ids=doc_ids)
         bias = self.spatial_bias(feats).permute(0, 3, 1, 2).masked_fill(~seen_2d[:, None, :, :], -1e4)
         y = F.scaled_dot_product_attention(qb, keys, values, attn_mask=bias.to(qb.dtype), dropout_p=self.dropout if self.training else 0.0)
         y = y.transpose(0, 1).reshape(self.heads, n, self.size).permute(1, 0, 2).reshape(n, -1)
@@ -615,7 +633,7 @@ class SpatialBlockLayer(Layer):
 
 
 class Detect(nn.Module):
-    def __init__(self, width, text_dim, d):
+    def __init__(self, width, text_dim, d, ffn_mult=4, line_block=LINE_BLOCK):
         super().__init__()
         self.text = nn.Sequential(nn.Linear(text_dim, d), nn.ReLU(), nn.LayerNorm(d))
         self.position = nn.Sequential(nn.Linear(6, d), nn.ReLU(), nn.Linear(d, d), nn.ReLU(), nn.LayerNorm(d))
@@ -623,8 +641,8 @@ class Detect(nn.Module):
         self.anchor = nn.Embedding(ANCHORS, d)
         self.decided = nn.Sequential(nn.Linear(T0, d), nn.ReLU(), nn.LayerNorm(d))
         self.fuse = nn.Linear(5 * d, d)
-        self.pre = SpatialBlockLayer(d, 8, rotary=True, block=LINE_BLOCK)
-        self.post = SpatialBlockLayer(d, 8, rotary=True, block=LINE_BLOCK)
+        self.pre = SpatialBlockLayer(d, 8, rotary=True, block=line_block, ffn_mult=ffn_mult)
+        self.post = SpatialBlockLayer(d, 8, rotary=True, block=line_block, ffn_mult=ffn_mult)
         self.trans_geom = nn.Sequential(nn.Linear(12, d), nn.SiLU(), nn.Linear(d, d))
         self.trans_fuse = nn.Sequential(nn.LayerNorm(3 * d), nn.Linear(3 * d, d), nn.SiLU(), nn.Linear(d, d))
         nn.init.zeros_(self.trans_fuse[-1].weight)
@@ -679,12 +697,12 @@ class Detect(nn.Module):
         g = self.trans_geom(geom.to(x.dtype)).to(x.dtype)
         return x + self.trans_fuse(torch.cat([dp, dn, g], dim=-1))
 
-    def run_layer(self, layer, u, boxes, pages, line_doc, line_pos):
-        """One document-stream 2D spatial local RoPE layer over flat pack lines (padded once to `LINE_BLOCK`)."""
-        n = u.shape[0]
+    def run_stream(self, u, boxes, pages, line_doc, line_pos, templates_fn):
+        """Run Detect's pre-layer, stylesheet, and post-layer once over flat pack lines, sharing RoPE and spatial features."""
+        n, blk = u.shape[0], self.pre.block
         if n == 0:
             return u
-        pad = (-n) % LINE_BLOCK
+        pad = (-n) % blk
         if pad:
             u_p = F.pad(u, (0, 0, 0, pad))
             b_p = F.pad(boxes, (0, 0, 0, pad))
@@ -694,9 +712,13 @@ class Detect(nn.Module):
         else:
             u_p, b_p, pg_p, ld_p, lp_p = u, boxes, pages, line_doc, line_pos
         valid = torch.arange(n + pad, device=u.device) < n
-        rope = rotary(n + pad, layer.size, u.device, lp_p.long())
-        y = layer(u_p, valid, b_p, pg_p, doc_ids=ld_p, rope=rope)
-        return y[:n] if pad else y
+        rope = rotary(n + pad, self.pre.size, u.device, lp_p.long())
+        feats, seen_2d = spatial_window_features(valid, b_p, pg_p, self.pre.block, self.pre.self_mask, doc_ids=ld_p)
+        x = self.pre(u_p, valid, b_p, pg_p, doc_ids=ld_p, rope=rope, feats=feats, seen_2d=seen_2d)
+        s = templates_fn(x[:n] if pad else x)
+        s_p = F.pad(s, (0, 0, 0, pad)) if pad else s
+        post = self.post(s_p, valid, b_p, pg_p, doc_ids=ld_p, rope=rope, feats=feats, seen_2d=seen_2d)
+        return post[:n] if pad else post
 
 
 class BlockLayer(Layer):
@@ -705,8 +727,8 @@ class BlockLayer(Layer):
     (`seen`, where given: those of them a pack's block may see, its own document's); queries and keys rotated by their
     places (`rope`)."""
 
-    def __init__(self, d, heads, rotary=False, dropout=0.1, block=BLOCK):
-        super().__init__(d, heads, rotary, dropout)
+    def __init__(self, d, heads, rotary=False, dropout=0.1, block=BLOCK, ffn_mult=4):
+        super().__init__(d, heads, rotary, dropout, ffn_mult=ffn_mult)
         self.block = block
 
     def forward(self, x, valid, seen=None, rope=None, block_mask=None):
@@ -745,12 +767,12 @@ class Templates(nn.Module):
     """The document's stylesheet read across the document: each template a node of its measured row and its lines'
     pooled states, a transformer over the templates, each line's state given its template's."""
 
-    def __init__(self, d, row_width):
+    def __init__(self, d, row_width, layers=2, ffn_mult=4):
         super().__init__()
         self.row_width = max(row_width, 1)
         self.row = nn.Sequential(nn.Linear(self.row_width, d), nn.ReLU(), nn.LayerNorm(d))
         self.pool = nn.Linear(d, d)
-        self.encoder = encoder(d, 8, 2)
+        self.encoder = encoder(d, 8, layers, ffn_mult=ffn_mult)
         self.back = nn.Sequential(nn.Linear(d, d), nn.LayerNorm(d))
 
     def forward(self, states, templates, rows, layout=None, line_valid=None):
@@ -796,13 +818,13 @@ def region_bounds(states, line_region, m):
 
 
 class Order(nn.Module):
-    def __init__(self, d, regions=17, layers=3):
+    def __init__(self, d, regions=17, layers=3, ffn_mult=4, link_dim=None):
         super().__init__()
         self.pool = nn.Sequential(nn.Linear(d, d), nn.Tanh(), nn.Linear(d, 1))
         self.role = nn.Sequential(nn.Embedding(regions, d), nn.ReLU(), nn.LayerNorm(d))
         self.fuse = nn.Linear(4 * d, d)
-        self.encoder = nn.ModuleList([BlockLayer(d, 8, rotary=True, block=BLOCK) for _ in range(layers)])
-        self.goes_on, self.note_of, self.successor = PairHead(d), PairHead(d), PairHead(d)
+        self.encoder = nn.ModuleList([BlockLayer(d, 8, rotary=True, block=BLOCK, ffn_mult=ffn_mult) for _ in range(layers)])
+        self.goes_on, self.note_of, self.successor = PairHead(d, link_dim=link_dim), PairHead(d, link_dim=link_dim), PairHead(d, link_dim=link_dim)
         self.role_head = nn.Linear(d, regions)
         self.start_head = nn.Linear(d, 1)
         self.doc_kind_head = nn.Linear(d, len(DOC_KINDS))
@@ -914,19 +936,21 @@ def pair_bias(codes, table, x0, size, scale):
 
 
 class Construct(nn.Module):
-    def __init__(self, d):
+    def __init__(self, d, tree_d=None, layers=3, ffn_mult=4, link_dim=None):
         super().__init__()
-        self.node_role = nn.Embedding(17, d)
-        self.node_fam = nn.Embedding(64, d)
-        self.node_geom = nn.Linear(4, d)
-        self.enclosing = nn.Linear(d, d, bias=False)
-        self.opener_proj = nn.Linear(d, d, bias=False)
+        td = tree_d or d
+        self.in_proj = nn.Linear(d, td) if td != d else nn.Identity()
+        self.node_role = nn.Embedding(17, td)
+        self.node_fam = nn.Embedding(64, td)
+        self.node_geom = nn.Linear(4, td)
+        self.enclosing = nn.Linear(d, td, bias=False)
+        self.opener_proj = nn.Linear(d, td, bias=False)
         nn.init.zeros_(self.enclosing.weight)
         nn.init.zeros_(self.opener_proj.weight)
         self.extra_drop = nn.Dropout(0.2)
-        self.layers = nn.ModuleList([Layer(d, 8, rotary=True, dropout=0.1) for _ in range(3)])
-        self.parent, self.sibling = RelationHead(d, spatial_term=False), RelationHead(d, spatial_term=False)
-        self.gap = nn.Linear(d, GAPS)
+        self.layers = nn.ModuleList([Layer(td, 8, rotary=True, dropout=0.1, ffn_mult=ffn_mult) for _ in range(layers)])
+        self.parent, self.sibling = RelationHead(td, spatial_term=False, link_dim=link_dim or td), RelationHead(td, spatial_term=False, link_dim=link_dim or td)
+        self.gap = nn.Linear(td, GAPS)
         # Biases on every two nodes: shared template, outline anchor difference, and factored grammar/geometry tables.
         self.same = nn.Parameter(torch.zeros(2))
         self.levels = nn.Embedding(2 * ANCHORS - 1, 2)
@@ -956,7 +980,8 @@ class Construct(nn.Module):
         extra = self.node_role(roles.clamp(0, 16)) + self.node_fam(family.clamp(0, 63)) + self.node_geom(node_feat) + self.enclosing(heading_states.float())
         if opener_states is not None:
             extra = extra + self.opener_proj(opener_states.float())
-        states = states + self.extra_drop(extra.to(states.dtype))
+        base = self.in_proj(states.float()).to(states.dtype) if not isinstance(self.in_proj, nn.Identity) else states
+        states = base + self.extra_drop(extra.to(states.dtype))
         rope = rotary(states.shape[-2], self.layers[0].size, states.device)
         for layer in self.layers:
             states = layer(states, valid, rope)
@@ -1047,14 +1072,17 @@ class Text(nn.Module):
 
 
 class DocParser(nn.Module):
-    def __init__(self, own, text, d, row_width=0, order_layers=3, text_parts=3):
+    def __init__(self, own, text, d, row_width=0, order_layers=3, text_parts=3,
+                 ffn_mult=4, line_block=LINE_BLOCK, template_layers=2, order_link_dim=None,
+                 tree_d=None, tree_layers=3, tree_link_dim=None):
         super().__init__()
         self.context, self.text = Context(), Text(text)
         self.text_parts = text_parts
-        self.detect = Detect(own + CONTEXT, text_parts * self.text.dim, d)
-        self.templates = Templates(d, row_width)
-        self.order = Order(d, layers=order_layers)
-        self.headings, self.bodies = Construct(d), Construct(d)
+        self.detect = Detect(own + CONTEXT, text_parts * self.text.dim, d, ffn_mult=ffn_mult, line_block=line_block)
+        self.templates = Templates(d, row_width, layers=template_layers, ffn_mult=ffn_mult)
+        self.order = Order(d, layers=order_layers, ffn_mult=ffn_mult, link_dim=order_link_dim)
+        self.headings = Construct(d, tree_d=tree_d, layers=tree_layers, ffn_mult=ffn_mult, link_dim=tree_link_dim)
+        self.bodies = Construct(d, tree_d=tree_d, layers=tree_layers, ffn_mult=ffn_mult, link_dim=tree_link_dim)
 
 
 def model_of(saved, text):
@@ -1064,7 +1092,11 @@ def model_of(saved, text):
     in_text = state["detect.text.0.weight"].shape[1]
     text_parts = saved.get("text_parts", max(1, in_text // max(1, text_dim_file)))
     model = DocParser(state["detect.look.0.weight"].shape[1] - CONTEXT, text, saved["width"], saved.get("row_width", 0),
-                      order_layers=saved.get("order_layers", 3), text_parts=text_parts)
+                      order_layers=saved.get("order_layers", 3), text_parts=text_parts,
+                      ffn_mult=saved.get("ffn_mult", 4), line_block=saved.get("line_block", LINE_BLOCK),
+                      template_layers=saved.get("template_layers", 2), order_link_dim=saved.get("order_link_dim"),
+                      tree_d=saved.get("tree_d"), tree_layers=saved.get("tree_layers", 3),
+                      tree_link_dim=saved.get("tree_link_dim"))
     missing, unexpected = model.load_state_dict(state, strict=False)
     if unexpected or any(not (key.endswith(".far") or key.startswith(("order.role_head.", "order.start_head.", "order.doc_kind_head.", "detect.table_col.", "detect.speaker.", "detect.trans_geom.", "detect.trans_fuse."))) for key in missing):
         raise SystemExit(f"the checkpoint does not fit the model: missing {missing}, unexpected {unexpected}")
@@ -1151,20 +1183,20 @@ def line_states(model, p):
         return p.states
     features = model.context(p.own, p.line_doc, p.line_page, p.shape).to(torch.bfloat16)
     if model.training and model.detect.training:
-        doc_aug = torch.rand(p.docs.shape[0] - 1, device=p.own.device) < 0.15
+        doc_aug = torch.rand(p.docs.shape[0] - 1, device=p.own.device) < 0.25
         line_aug = doc_aug[p.line_doc.long()]
-        boxes = torch.where(line_aug[:, None], (p.b + torch.randn_like(p.b) * 0.002).clamp(0.0, 1.0), p.b)
+        boxes = torch.where(line_aug[:, None], (p.b + torch.randn_like(p.b) * 0.004).clamp(0.0, 1.0), p.b)
         boxes = torch.stack([boxes[:, 0], boxes[:, 1], torch.maximum(boxes[:, 0], boxes[:, 2]), torch.maximum(boxes[:, 1], boxes[:, 3])], dim=-1)
-        features = features + torch.randn_like(features) * (0.04 * line_aug[:, None].to(features.dtype))
-        drop_mask = ((torch.rand(p.tokens.shape[0], device=p.tokens.device) < 0.05) & line_aug[p.token_lines.long()]) if p.tokens.shape[0] > 0 else None
-        z = p.z
+        features = features + torch.randn_like(features) * (0.06 * line_aug[:, None].to(features.dtype))
+        drop_mask = ((torch.rand(p.tokens.shape[0], device=p.tokens.device) < 0.08) & line_aug[p.token_lines.long()]) if p.tokens.shape[0] > 0 else None
+        drop_z = ((torch.rand(p.z.shape[0], device=p.z.device) < 0.15) & line_aug)[:, None]
+        z = torch.where(drop_z, torch.zeros_like(p.z), p.z)
     else:
         boxes, z, drop_mask = p.b, p.z, None
     texts = model.text(p.tokens, p.token_lines, p.token_counts, drop_mask=drop_mask).to(torch.bfloat16)
     u = model.detect.embed(features, texts, boxes, p.anchors, z)
-    x = model.detect.run_layer(model.detect.pre, u, boxes, p.line_page, p.line_doc, p.line_pos)
-    s = model.templates(x, p.templates, p.template_rows, p.template_layout)
-    post = model.detect.run_layer(model.detect.post, s, boxes, p.line_page, p.line_doc, p.line_pos)
+    post = model.detect.run_stream(u, boxes, p.line_page, p.line_doc, p.line_pos,
+                                   lambda x: model.templates(x, p.templates, p.template_rows, p.template_layout))
     return model.detect.refine(post, boxes, p.line_page, doc_ids=p.line_doc)
 
 
@@ -1461,6 +1493,14 @@ def distill_loss(student_out, teacher_out, p, temp=2.0):
                 total = total + (kl(s_l[name], t_l[name]) * getattr(batch, f"w_{name}")).sum() * t2
     if "region_role" in student_out and "region_role" in teacher_out:
         total = total + (kl(student_out["region_role"], teacher_out["region_role"]) * p.w.goes_on * p.region_valid.float()).sum() * t2
+    if "region_start" in student_out and "region_start" in teacher_out and getattr(p, "region_start", None) is not None:
+        total = total + 0.5 * (F.binary_cross_entropy_with_logits(student_out["region_start"].float(), torch.sigmoid(teacher_out["region_start"].detach().float()), reduction="none") * p.w.region_start * (p.region_start >= 0).float()).sum()
+    if "region_doc_kind" in student_out and "region_doc_kind" in teacher_out and getattr(p, "region_doc_kind", None) is not None:
+        total = total + 0.5 * (kl(student_out["region_doc_kind"], teacher_out["region_doc_kind"]) * p.w.region_doc_kind * (p.region_doc_kind >= 0).float()).sum() * t2
+    if "table_col" in student_out and "table_col" in teacher_out:
+        total = total + 0.5 * (kl(student_out["table_col"], teacher_out["table_col"]) * p.w.table_col * (p.table_col >= 0).float()).sum() * t2
+    if "speaker" in student_out and "speaker" in teacher_out:
+        total = total + 0.5 * (F.binary_cross_entropy_with_logits(student_out["speaker"].float(), torch.sigmoid(teacher_out["speaker"].detach().float()), reduction="none") * p.w.speaker * (p.speaker >= 0).float()).sum()
     for name in ("heading", "body"):
         if name in student_out and name in teacher_out:
             for t, (sp, ss, sg), (tp, ts, tg) in zip(getattr(p, name), student_out[name], teacher_out[name]):
@@ -1642,13 +1682,18 @@ def local_memory(release=False):
 CUDART = {}  # the CUDA runtime's library, opened by `local_memory`
 
 
-def preflight(model, p, heads, capacity, limit=0.85):
+def preflight(model, p, heads, capacity, limit=0.85, teacher=None):
     """A full step (forward and backward, no update) on a pack, its peak device memory and time; the fit stops if it
     comes within `limit` of the device's memory. The memory the step takes beyond what it found held."""
     torch.cuda.reset_peak_memory_stats()
     held, started = torch.cuda.memory_allocated(), time.time()
     with autocast():
-        parts = losses(run(model, p, heads), p)
+        out = run(model, p, heads)
+        parts = losses(out, p)
+        if teacher is not None:
+            with torch.no_grad():
+                t_out = run(teacher, p, heads)
+            parts["distill"] = distill_loss(out, t_out, p)
     (sum(parts.values()) / p.k).backward()
     model.zero_grad(set_to_none=True)
     torch.cuda.synchronize()
@@ -1666,7 +1711,7 @@ BEGAN = time.time()  # the process's start, for the start-up's own time (`main`)
 BUDGET = [0]  # the device memory this fit may use, in bytes (set in `main`, read by `build`)
 
 
-def build(model, packs, heads, trained, extra=None):
+def build(model, packs, heads, trained, extra=None, teacher=None):
     """The packs placed: the heaviest first (by lines, regions, body nodes and line pairs), each one's step tried
     (`preflight`) unless `extra` (the heaviest step's own memory) is given; the fixed stages' outputs kept in each
     (`keep_states`); each held on the device while it holds it beside the heaviest step, else its file mapped (copied in
@@ -1689,7 +1734,10 @@ def build(model, packs, heads, trained, extra=None):
         if i in heavy and capacity:
             # Always tried: the heaviest packs' steps first compile each graph with its sizes dynamic, so the epoch after
             # them meets no recompiles.
-            extra = max(extra, preflight(model, p, heads, capacity))
+            try:
+                extra = max(extra, preflight(model, p, heads, capacity, teacher=teacher))
+            except torch.OutOfMemoryError:
+                print(f"  preflight {p.k} documents: OOM, skipping preflight", flush=True)
             torch.cuda.empty_cache()
         # To 85% of the budget: a step past its preflight's measure leaves the allocator room.
         if capacity and torch.cuda.memory_allocated() + extra + 2 * largest > 0.85 * capacity:
@@ -1730,7 +1778,7 @@ def compiled(model, flex=True, cudagraphs=False):
             for module in model.modules():
                 if isinstance(module, Layer):
                     module.compile(dynamic=True, mode="reduce-overhead" if cudagraphs else None)
-        for name in ("measures", "page_term", "pair_dot", "tree_codes", "pair_bias", "role_loss", "two_way", "link_loss", "row_loss", "tree_loss", "region_pairs"):
+        for name in ("spatial_window_features", "measures", "page_term", "pair_dot", "tree_codes", "pair_bias", "role_loss", "two_way", "link_loss", "row_loss", "tree_loss", "region_pairs"):
             EAGER.setdefault(name, globals()[name])
             globals()[name] = torch.compile(EAGER[name], dynamic=True)
         if flex and DEVICE == "cuda":
@@ -1747,7 +1795,15 @@ def main():
     parser.add_argument("packs")
     parser.add_argument("out")
     parser.add_argument("--width", type=int, default=None)  # --init's own where not given, else 256
+    parser.add_argument("--text", default=None)
+    parser.add_argument("--ffn-mult", type=int, default=None)
+    parser.add_argument("--line-block", type=int, default=None)
+    parser.add_argument("--template-layers", type=int, default=None)
     parser.add_argument("--order-layers", type=int, default=None)  # Order transformer depth (default: 2 for <=128, else 3)
+    parser.add_argument("--order-link-dim", type=int, default=None)
+    parser.add_argument("--tree-width", type=int, default=None)
+    parser.add_argument("--tree-layers", type=int, default=None)
+    parser.add_argument("--tree-link-dim", type=int, default=None)
     parser.add_argument("--epochs", type=int, default=None)
     # A fitted checkpoint to start from (its weights where their shapes match, its feature statistics), at a tenth of the
     # learning rate and a short warm-up: a gold or label change refits in a few epochs, not ten from nothing.
@@ -1830,9 +1886,20 @@ def main():
     row_width = manifest["row_width"]
     # A fit from a checkpoint is of the checkpoint's width (its tensors would not fit another's).
     args.width = args.width or (start["width"] if start else 256)
+    text_dir = args.text or manifest["text"]
+    ffn_mult = args.ffn_mult if args.ffn_mult is not None else (start.get("ffn_mult", 4) if start else 4)
+    line_block = args.line_block if args.line_block is not None else (start.get("line_block", LINE_BLOCK) if start else LINE_BLOCK)
+    template_layers = args.template_layers if args.template_layers is not None else (start.get("template_layers", 2) if start else 2)
     if args.order_layers is None:
         args.order_layers = start.get("order_layers", 2 if args.width <= 128 else 3) if start else (2 if args.width <= 128 else 3)
-    model = DocParser(manifest["width"], manifest["text"], args.width, row_width, order_layers=args.order_layers).to(DEVICE)
+    order_link_dim = args.order_link_dim if args.order_link_dim is not None else (start.get("order_link_dim") if start else None)
+    tree_d = args.tree_width if args.tree_width is not None else (start.get("tree_d") if start else None)
+    tree_layers = args.tree_layers if args.tree_layers is not None else (start.get("tree_layers", 3) if start else 3)
+    tree_link_dim = args.tree_link_dim if args.tree_link_dim is not None else (start.get("tree_link_dim") if start else None)
+    model = DocParser(manifest["width"], text_dir, args.width, row_width, order_layers=args.order_layers,
+                      ffn_mult=ffn_mult, line_block=line_block, template_layers=template_layers,
+                      order_link_dim=order_link_dim, tree_d=tree_d, tree_layers=tree_layers,
+                      tree_link_dim=tree_link_dim).to(DEVICE)
     if start:
         own = model.state_dict()
         kept = {k: v for k, v in start["model"].items() if k in own and own[k].shape == v.shape and not (args.reset and k.split(".")[0] in trained)}
@@ -1850,8 +1917,12 @@ def main():
     if args.compile:
         # The layers' own CUDA graphs only where the whole step is not one (`--compile-step`, below).
         compiled(model, args.flex, args.cudagraphs and not args.compile_step)
+        if teacher is not None:
+            for module in teacher.modules():
+                if isinstance(module, Layer):
+                    module.compile(dynamic=True)
     train_mode(model, trained)
-    train, extra = build(model, train, heads, trained)
+    train, extra = build(model, train, heads, trained, teacher=teacher)
     dev, _ = build(model, dev, heads, trained, extra)
     # The packs never go away: the collector leaves them out of its passes over the steps' objects.
     gc.collect()
@@ -2101,7 +2172,10 @@ def main():
                      for k, v in kept_model.state_dict().items()}
             saving = [t for t in saving if t.is_alive()]
             saving.append(threading.Thread(target=torch.save, args=({"model": state, "width": args.width,
-                                           "order_layers": args.order_layers, "text_parts": model.text_parts, "row_width": row_width, "epoch": epoch + 1}, os.path.join(args.out, "docparser.pt"))))
+                                           "order_layers": args.order_layers, "ffn_mult": ffn_mult, "line_block": line_block,
+                                           "template_layers": template_layers, "order_link_dim": order_link_dim,
+                                           "tree_d": tree_d, "tree_layers": tree_layers, "tree_link_dim": tree_link_dim,
+                                           "text_parts": model.text_parts, "row_width": row_width, "epoch": epoch + 1}, os.path.join(args.out, "docparser.pt"))))
             for t in saving[:-1]:
                 t.join()
             saving[-1].start()
@@ -2112,9 +2186,9 @@ def main():
                 break
     for t in saving:
         t.join()
-    # The best checkpoint exported as the engine reads it (OUT/export: the stages' graphs, docparse.json, the text model).
+    # The best checkpoint exported as the single-file bundle the engine reads (`OUT/doc.safetensors`).
     if best >= 0:
-        export([os.path.join(args.out, "docparser.pt"), manifest["text"], os.path.join(args.out, "export")])
+        export([os.path.join(args.out, "docparser.pt"), text_dir, os.path.join(args.out, "export"), "--packs", args.packs])
     open(os.path.join(args.out, "fit.done"), "w").write("done\n")
 
 
@@ -2154,164 +2228,185 @@ def roles(argv):
     print(f"roles of {len(rows)} development documents -> {out}", flush=True)
 
 
-class DetectFull(nn.Module):
-    """Fused document-stream Detect + Templates + line head projections (`detect.onnx`): runs pre-template 2D spatial
-    local RoPE attention, stylesheet template pooling/attention, post-template 2D spatial local RoPE attention, and
-    outputs line states, roles, flags, pre-scaled link queries and keys, table columns, and speaker logits."""
-
-    def __init__(self, detect, templates):
-        super().__init__()
-        self.detect = detect
-        self.templates = templates
-
-    def forward(self, features, text, boxes, pages, anchors, t0, valid, templates, rows):
-        d = self.detect
-        u = d.embed(features, text, boxes, anchors, t0)
-        x = d.pre(u, valid, boxes, pages)
-        s = self.templates(x, templates, rows, line_valid=valid)
-        out = d.refine(d.post(s, valid, boxes, pages), boxes, pages, valid=valid)
-        sq = d.successor.q(out) * (d.successor.link_dim ** -0.5)
-        sk = d.successor.k(out)
-        pq = d.predecessor.q(out) * (d.predecessor.link_dim ** -0.5)
-        pk = d.predecessor.k(out)
-        return out, d.role(out), d.flags(out), sq, sk, pq, pk, d.table_col(out), d.speaker(out).squeeze(-1)
-
-
-class LinesSpatial(nn.Module):
-    """The line heads' spatial term over forward same-page pairs (`0 <= pair_j - pair_i <= LINE_WINDOW`):
-    `successor` scores `(pair_i, pair_j)` and `predecessor` scores `(pair_j, pair_i)` to match `page_links`."""
-
-    def __init__(self, detect):
-        super().__init__()
-        self.detect = detect
-
-    def forward(self, boxes, pair_i, pair_j):
-        ms = measures(boxes[pair_i], boxes[pair_j])
-        mp = measures(boxes[pair_j], boxes[pair_i])
-        return self.detect.successor.r(ms).squeeze(-1), self.detect.predecessor.r(mp).squeeze(-1)
+def write_safetensors(path, tensors, metadata=None):
+    """Write a dictionary of numpy arrays and optional string metadata to a standard safetensors file."""
+    header, body, offset = {}, [], 0
+    dtype_map = {np.dtype("float32"): "F32", np.dtype("int8"): "I8", np.dtype("uint8"): "U8",
+                 np.dtype("int32"): "I32", np.dtype("int64"): "I64", np.dtype("bool"): "BOOL"}
+    for name in sorted(tensors):
+        arr = np.ascontiguousarray(tensors[name])
+        dt = dtype_map.get(arr.dtype)
+        if dt is None:
+            raise ValueError(f"unsupported safetensors dtype for {name}: {arr.dtype}")
+        raw = arr.tobytes()
+        header[name] = {"dtype": dt, "shape": list(arr.shape), "data_offsets": [offset, offset + len(raw)]}
+        body.append(raw)
+        offset += len(raw)
+    if metadata:
+        header["__metadata__"] = {k: str(v) for k, v in metadata.items()}
+    head_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    pad = (-8 - len(head_bytes)) % 8
+    if pad:
+        head_bytes += b" " * pad
+    partial = path + ".partial"
+    with open(partial, "wb") as f:
+        f.write(len(head_bytes).to_bytes(8, "little"))
+        f.write(head_bytes)
+        for chunk in body:
+            f.write(chunk)
+    os.replace(partial, path)
 
 
-class TreeNodes(nn.Module):
-    """A tree's nodes through Construct as the engine reads them: each node's parent and sibling query and key and its
-    gap. The engine scores a node only against the nodes the decoding can choose (the tree's right-most path, the paper's
-    Algorithm 1), each pair's score its query-key product and its codes' biases (`tree_codes`, `pair_bias`, the tables in
-    `docparse.json`'s `trees`): the scores the fit reads, for the pairs the decoding reads."""
-
-    def __init__(self, construct):
-        super().__init__()
-        self.construct = construct
-
-    def forward(self, states, opener_states, heading_states, family, value, prefix, x0, size, roles):
-        c = self.construct
-        x = c.nodes(states, heading_states, family, value, prefix, x0, size, roles, opener_states=opener_states)
-        return c.parent.q(x), c.parent.k(x), c.sibling.q(x), c.sibling.k(x), c.gap(x)
-
-
-class OrderDocument(nn.Module):
-    """Order over a document's regions: the lines in regions and each one's region, opener and closer line states,
-    the regions' roles, and filtered candidate pair lists for `goes_on`, `note_of`, and reading `order` -> the regions'
-    states, their link parts, and Order's region role, document start, and document kind logits."""
-
-    def __init__(self, order):
-        super().__init__()
-        self.order = order
-
-    def forward(self, line_states, line_region, opener, closer, region_roles, region_valid, region_boxes, region_pages,
-                goes_i, goes_j, note_i, note_j, note_match, ord_i, ord_j):
-        regions = self.order(line_states, None, line_region, region_roles, region_valid, opener=opener, closer=closer)
-        goes_pairs = (goes_i, goes_j, region_pairs(region_boxes, region_pages, region_roles, goes_i, goes_j, torch.zeros_like(goes_i, dtype=torch.bool)))
-        note_pairs = (note_i, note_j, region_pairs(region_boxes, region_pages, region_roles, note_i, note_j, note_match))
-        ord_pairs = (ord_i, ord_j, region_pairs(region_boxes, region_pages, region_roles, ord_i, ord_j, torch.zeros_like(ord_i, dtype=torch.bool)))
-        return (regions, *self.order.goes_on.parts(regions, goes_pairs), *self.order.note_of.parts(regions, note_pairs),
-                *self.order.successor.parts(regions, ord_pairs), self.order.role_head(regions),
-                self.order.start_head(regions).squeeze(-1), self.order.doc_kind_head(regions))
+def select_export_vocab(raw_vocab, target_size, packs_dir=None):
+    """Select essential single-char fallbacks plus highest-frequency train_packs tokens (zero dev leakage)."""
+    v_raw = len(raw_vocab)
+    if target_size <= 0 or target_size >= v_raw:
+        return [i for i, (piece, _) in enumerate(raw_vocab) if len(piece.encode("utf-8")) <= 255]
+    must = {0, 1}
+    extra_chars = set("§¶†‡•–—‘’“”′″€£¥©®™°½¼¾")
+    for idx, (piece, _) in enumerate(raw_vocab):
+        if len(piece.encode("utf-8")) > 255:
+            continue
+        base = piece[1:] if piece.startswith("\u2581") else piece
+        if piece == "\u2581" or (len(base) == 1 and (ord(base) < 256 or base in extra_chars)):
+            must.add(idx)
+    if packs_dir:
+        manifest = json.load(open(os.path.join(packs_dir, "manifest.json"), encoding="utf-8"))
+        counts = np.zeros(v_raw, dtype=np.int64)
+        for entry in manifest["train_packs"]:
+            fn = entry["file"] if isinstance(entry, dict) else entry
+            p = mapped(os.path.join(packs_dir, fn))
+            if hasattr(p, "tokens") and p.tokens.numel() > 0:
+                counts += np.bincount(p.tokens.numpy().ravel(), minlength=v_raw)
+        candidates = [i for i in range(v_raw) if i not in must and len(raw_vocab[i][0].encode("utf-8")) <= 255]
+        candidates.sort(key=lambda i: (-int(counts[i]), i))
+    else:
+        candidates = [i for i in range(v_raw) if i not in must and len(raw_vocab[i][0].encode("utf-8")) <= 255]
+    need = max(0, target_size - len(must))
+    return sorted(must.union(candidates[:need]))
 
 
 def export(argv):
-    """python docparse.py export CHECKPOINT TEXT OUT_DIR: the fitted stages as ONNX graphs the engine runs (detect.onnx
-    a document at a time: pre-layer, stylesheet, post-layer, heads; spatial.onnx for near line pairs; order.onnx a
-    document; headings.onnx and bodies.onnx a tree's nodes) and docparse.json."""
-    for flag, window in (("--order-window", ORDER_WINDOW), ("--line-window", LINE_WINDOW)):
-        if flag in argv:
-            at = argv.index(flag)
-            window[0] = int(argv[at + 1])
-            argv = argv[:at] + argv[at + 2:]
-    checkpoint, text_model, out = argv
+    """python docparse.py export CHECKPOINT TEXT OUT_DIR [--vocab-size 16384] [--packs PACKS]:
+    export single-file INT8-weight + INT4-embedding bundle `OUT_DIR/doc.safetensors` for the pure-Rust engine."""
+    opts = list(argv)
+    vocab_size, packs_dir = 16384, None
+    def pop_opt(flag):
+        if flag in opts:
+            at = opts.index(flag)
+            val = opts[at + 1]
+            del opts[at:at + 2]
+            return val
+        return None
+    if (v := pop_opt("--order-window")) is not None:
+        ORDER_WINDOW[0] = int(v)
+    if (v := pop_opt("--line-window")) is not None:
+        LINE_WINDOW[0] = int(v)
+    if (v := pop_opt("--vocab-size")) is not None:
+        vocab_size = int(v)
+    packs_dir = pop_opt("--packs")
+    checkpoint, text_model, out = opts
     globals().update(EAGER)
     FLEX.clear()
     saved = torch.load(checkpoint, map_location="cpu", weights_only=False)
     model = model_of(saved, text_model).eval()
-    width, text_width, d = model.detect.look[0].in_features, model.detect.text[0].in_features, saved["width"]
+    width, d = model.detect.look[0].in_features, saved["width"]
     os.makedirs(out, exist_ok=True)
-    n, m, k = 12, 5, 9
-    with torch.no_grad():
-        l_pad, tmpl = 2 * LINE_BLOCK, 4
-        valid_lines = torch.arange(l_pad) < l_pad - 5
-        torch.onnx.export(DetectFull(model.detect, model.templates),
-                          (torch.randn(l_pad, width), torch.randn(l_pad, text_width), torch.rand(l_pad, 4),
-                           torch.randint(0, 3, (l_pad,)), torch.randint(0, ANCHORS, (l_pad,)), torch.rand(l_pad, T0),
-                           valid_lines, torch.randint(0, tmpl, (l_pad,)), torch.randn(tmpl, model.templates.row_width)),
-                          os.path.join(out, "detect.onnx"),
-                          input_names=["features", "text", "boxes", "pages", "anchors", "t0", "valid", "templates", "rows"],
-                          output_names=["states", "role", "flags", "succ_q", "succ_k", "pred_q", "pred_k", "table_col", "speaker"],
-                          dynamic_axes={name: {0: "lines"} for name in
-                                        ("features", "text", "boxes", "pages", "anchors", "t0", "valid", "templates",
-                                         "states", "role", "flags", "succ_q", "succ_k", "pred_q", "pred_k", "table_col", "speaker")}
-                                       | {"rows": {0: "templates"}},
-                          opset_version=18, dynamo=False)
-        pair_i, pair_j = torch.arange(n).repeat_interleave(3).clamp(max=n - 1), (torch.arange(3 * n) % n)
-        torch.onnx.export(LinesSpatial(model.detect), (torch.rand(n, 4), pair_i, pair_j),
-                          os.path.join(out, "spatial.onnx"), input_names=["boxes", "pair_i", "pair_j"], output_names=["successor", "predecessor"],
-                          dynamic_axes={"boxes": {0: "lines"}, "pair_i": {0: "pairs"}, "pair_j": {0: "pairs"}, "successor": {0: "pairs"}, "predecessor": {0: "pairs"}},
-                          opset_version=18, dynamo=False)
-        goes_pairs, note_pairs, ord_pairs = 7, 5, 6
-        m = 2 * BLOCK  # the engine pads the regions to whole blocks
-        boxes = torch.rand(m, 4)
-        boxes[:, 2:] = boxes[:, :2] + 0.1
-        valid = torch.arange(m) < m - 5
-        torch.onnx.export(OrderDocument(model.order),
-                          (torch.randn(k, d), torch.randint(0, m - 5, (k,)), torch.randn(m, d), torch.randn(m, d),
-                           torch.randint(0, 17, (m,)), valid, boxes, torch.randint(0, 3, (m,)),
-                           torch.randint(0, m, (goes_pairs,)), torch.randint(0, m, (goes_pairs,)),
-                           torch.randint(0, m, (note_pairs,)), torch.randint(0, m, (note_pairs,)), torch.zeros(note_pairs, dtype=torch.bool),
-                           torch.randint(0, m, (ord_pairs,)), torch.randint(0, m, (ord_pairs,))),
-                          os.path.join(out, "order.onnx"),
-                          input_names=["line_states", "line_region", "opener", "closer", "region_roles", "region_valid", "region_boxes", "region_pages",
-                                       "goes_i", "goes_j", "note_i", "note_j", "note_match", "ord_i", "ord_j"],
-                          output_names=["regions"] + [f"{head}_{part}" for head in ("goes_on", "note_of", "order") for part in ("q", "k", "r")]
-                                       + ["region_logits", "region_start", "region_doc_kind"],
-                          dynamic_axes={"line_states": {0: "lines"}, "line_region": {0: "lines"}, "opener": {0: "regions"}, "closer": {0: "regions"},
-                                        "region_roles": {0: "regions"}, "region_valid": {0: "regions"}, "region_boxes": {0: "regions"}, "region_pages": {0: "regions"},
-                                        "goes_i": {0: "goes_pairs"}, "goes_j": {0: "goes_pairs"},
-                                        "note_i": {0: "note_pairs"}, "note_j": {0: "note_pairs"}, "note_match": {0: "note_pairs"},
-                                        "ord_i": {0: "ord_pairs"}, "ord_j": {0: "ord_pairs"},
-                                        "regions": {0: "regions"}, "region_logits": {0: "regions"},
-                                        "region_start": {0: "regions"}, "region_doc_kind": {0: "regions"},
-                                        "goes_on_q": {0: "regions"}, "goes_on_k": {0: "regions"}, "goes_on_r": {0: "goes_pairs"},
-                                        "note_of_q": {0: "regions"}, "note_of_k": {0: "regions"}, "note_of_r": {0: "note_pairs"},
-                                        "order_q": {0: "regions"}, "order_k": {0: "regions"}, "order_r": {0: "ord_pairs"}},
-                          opset_version=18, dynamo=False)
-        for name, construct in (("headings", model.headings), ("bodies", model.bodies)):
-            torch.onnx.export(TreeNodes(construct), (torch.randn(m, d), torch.randn(m, d), torch.randn(m, d), torch.randint(0, 10, (m,)), torch.randint(-1, 5, (m,)),
-                                                     torch.randint(0, 3, (m,)), torch.rand(m), torch.randn(m), torch.randint(1, 17, (m,))),
-                              os.path.join(out, f"{name}.onnx"),
-                              input_names=["states", "opener_states", "heading_states", "family", "value", "prefix", "x0", "size", "roles"],
-                              output_names=["parent_q", "parent_k", "sibling_q", "sibling_k", "gap"],
-                              dynamic_axes={**{name: {0: "nodes"} for name in ("states", "opener_states", "heading_states", "family", "value", "prefix", "x0", "size", "roles")},
-                                            **{name: {0: "nodes"} for name in ("parent_q", "parent_k", "sibling_q", "sibling_k", "gap")}},
-                              opset_version=18, dynamo=False)
-    # Each tree's pair tables (`Construct.table`, rows from `OFFSETS`, a parent and a sibling bias each) and its left-edge
-    # and size scales (`pair_bias`), as the engine adds them to the pairs it scores.
+
+    tok = json.load(open(os.path.join(text_model, "tokenizer.json"), encoding="utf-8"))
+    raw_vocab = tok["model"]["vocab"]
+    keep_ids = select_export_vocab(raw_vocab, vocab_size, packs_dir=packs_dir)
+    kept_pieces = [raw_vocab[i][0] for i in keep_ids]
+    piece_bytes = [p.encode("utf-8") for p in kept_pieces]
+    tensors = {
+        "vocab.bytes": np.frombuffer(b"".join(piece_bytes), dtype=np.uint8).copy(),
+        "vocab.lens": np.array([len(b) for b in piece_bytes], dtype=np.uint8),
+        "vocab.scores": np.array([float(raw_vocab[i][1]) for i in keep_ids], dtype="<f4"),
+    }
+
+    emb = model.text.table[keep_ids].detach().cpu().numpy().astype(np.float32)
+    if emb.shape[1] % 2 != 0:
+        raise ValueError(f"text_dim must be even for 4-bit packing, got {emb.shape[1]}")
+    mn = emb.min(axis=1).astype("<f4")
+    mx = emb.max(axis=1).astype("<f4")
+    span = mx - mn
+    scale = np.where(span > 0.0, span / 15.0, 0.0).astype("<f4")
+    safe_s = np.where(scale > 0.0, scale, 1.0)[:, None]
+    q4 = np.clip(np.rint((emb - mn[:, None]) / safe_s), 0.0, 15.0).astype(np.uint8)
+    packed_q4 = ((q4[:, 0::2] & 0x0F) | ((q4[:, 1::2] & 0x0F) << 4)).astype(np.uint8)
+    tensors["text.q"] = packed_q4
+    tensors["text.min"] = mn
+    tensors["text.scale"] = scale
+
+    accounted = set()
+    for name, mod in model.named_modules():
+        if name == "text" or name.startswith("text."):
+            continue
+        if isinstance(mod, nn.Linear):
+            w = mod.weight.detach().cpu().numpy().astype(np.float32)
+            max_abs = np.max(np.abs(w), axis=1)
+            ws = np.where(max_abs > 0.0, max_abs / 127.0, 0.0).astype("<f4")
+            safe_ws = np.where(ws > 0.0, ws, 1.0)[:, None]
+            wq = np.clip(np.rint(w / safe_ws), -127.0, 127.0).astype(np.int8)
+            wq[ws == 0.0] = 0
+            tensors[f"{name}.w_q"] = wq
+            tensors[f"{name}.w_s"] = ws
+            accounted.add(f"{name}.weight")
+            if mod.bias is not None:
+                tensors[f"{name}.b"] = mod.bias.detach().cpu().numpy().astype("<f4")
+                accounted.add(f"{name}.bias")
+        elif isinstance(mod, nn.LayerNorm):
+            tensors[f"{name}.w"] = mod.weight.detach().cpu().numpy().astype("<f4")
+            tensors[f"{name}.b"] = mod.bias.detach().cpu().numpy().astype("<f4")
+            accounted.add(f"{name}.weight")
+            accounted.add(f"{name}.bias")
+        elif isinstance(mod, nn.Embedding):
+            if name.endswith((".levels", ".grammar_rel", ".geom_rel", ".pref_rel", ".dist_rel")):
+                continue
+            tensors[f"{name}.w"] = mod.weight.detach().cpu().numpy().astype("<f4")
+            accounted.add(f"{name}.weight")
+
+    tree_meta_suffixes = (".levels.weight", ".grammar_rel.weight", ".geom_rel.weight", ".pref_rel.weight",
+                          ".dist_rel.weight", ".same", ".cont_scale", ".far")
+    for pname, _ in model.named_parameters():
+        if pname not in accounted and not pname.endswith(tree_meta_suffixes):
+            raise RuntimeError(f"unexported parameter: {pname}")
+
     trees = {name: {"table": construct.table().tolist(), "scale": construct.cont_scale.tolist(), "offsets": list(OFFSETS)}
              for name, construct in (("headings", model.headings), ("bodies", model.bodies))}
-    json.dump({"width": int(width - CONTEXT), "text_dim": int(model.text.dim), "text_parts": int(model.text_parts), "d": int(d),
-               "row_width": int(model.templates.row_width), "classes": CLASSES, "regions": REGIONS, "table_cols": TABLE_COLS, "doc_kinds": list(DOC_KINDS),
-               "text": os.path.abspath(text_model), "trees": trees, "line_window": LINE_WINDOW[0], "order_window": ORDER_WINDOW[0],
-               "line_block": LINE_BLOCK, "link_dim": int(model.detect.successor.link_dim), "order_layers": len(model.order.encoder),
-               "order_far": {head: float(getattr(model.order, head).far) for head in ("goes_on", "note_of", "successor")},
-               "line_far": [float(model.detect.successor.far), float(model.detect.predecessor.far)], "epoch": saved.get("epoch")},
-              open(os.path.join(out, "docparse.json"), "w", encoding="utf-8"))
-    print(f"exported epoch {saved.get('epoch')} to {out}", flush=True)
+    config = {
+        "width": int(width - CONTEXT),
+        "text_dim": int(model.text.dim),
+        "text_parts": int(model.text_parts),
+        "d": int(d),
+        "row_width": int(model.templates.row_width),
+        "classes": CLASSES,
+        "regions": REGIONS,
+        "table_cols": TABLE_COLS,
+        "doc_kinds": list(DOC_KINDS),
+        "line_window": LINE_WINDOW[0],
+        "order_window": ORDER_WINDOW[0],
+        "line_block": int(model.detect.pre.block),
+        "order_block": BLOCK,
+        "link_dim": int(model.detect.successor.link_dim),
+        "order_layers": len(model.order.encoder),
+        "order_link_dim": int(model.order.goes_on.link_dim),
+        "template_layers": len(model.templates.encoder),
+        "tree_d": int(model.headings.layers[0].norm1.normalized_shape[0]),
+        "tree_layers": len(model.headings.layers),
+        "tree_link_dim": int(model.headings.parent.link_dim),
+        "ffn_mult": int(model.detect.pre.feed[0].out_features // d),
+        "normalize": bool(model.text.normalize),
+        "vocab_size": len(keep_ids),
+        "unknown": 1,
+        "order_far": {head: float(getattr(model.order, head).far.detach()) for head in ("goes_on", "note_of", "successor")},
+        "line_far": [float(model.detect.successor.far.detach()), float(model.detect.predecessor.far.detach())],
+        "trees": trees,
+        "epoch": saved.get("epoch"),
+    }
+    out_path = os.path.join(out, "doc.safetensors")
+    write_safetensors(out_path, tensors, metadata={"config": json.dumps(config, separators=(",", ":"))})
+    print(f"exported epoch {saved.get('epoch')} -> {out_path} ({os.path.getsize(out_path) / 1e6:.2f} MB, vocab={len(keep_ids)})", flush=True)
 
 
 if __name__ == "__main__":

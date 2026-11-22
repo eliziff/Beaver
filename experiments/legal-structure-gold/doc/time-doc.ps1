@@ -5,7 +5,7 @@ $env:LEGALPDF_INDRA_MODEL_PACK = "$runtime\indra"
 $env:LEGALPDF_ONNXRUNTIME = "$runtime\onnx\onnxruntime.dll"
 $env:LEGALPDF_ONNX_RUNTIME = $env:LEGALPDF_ONNXRUNTIME
 $env:STRUCTURE_GOLD_THREADS = '1'
-if (-not (Test-Path "$Model\docparse.json")) { $Model = Get-ChildItem D:\docfit -Directory | ForEach-Object { "$($_.FullName)\export" } | Where-Object { Test-Path "$_\docparse.json" } | Sort-Object { (Get-Item "$_\docparse.json").LastWriteTime } | Select-Object -Last 1 }
+if (-not (Test-Path "$Model\doc.safetensors")) { $Model = Get-ChildItem D:\docfit -Directory | ForEach-Object { "$($_.FullName)\export" } | Where-Object { Test-Path "$_\doc.safetensors" } | Sort-Object { (Get-Item "$_\doc.safetensors").LastWriteTime } | Select-Object -Last 1 }
 "model: $Model"
 $env:LEGALPDF_DOC = $Model
 $env:LEGALPDF_DOC_TIMES = '1'

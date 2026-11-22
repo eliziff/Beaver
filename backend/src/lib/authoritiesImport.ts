@@ -148,14 +148,14 @@ async function importAuthoritiesDocument(input: AuthoritiesDocumentImport) {
   const reference = { ...input.reference, sourceSha256, fileType: input.fileType, readBytes: () => input.bytes };
   const readPdf = async () => {
     const read = async (options: Parameters<typeof preparePdf>[0]) => (await preparePdf(options)).document;
-    const own = await read({ ...reference, bytes: input.bytes, ocrProvider: null, doc: false });
+    const own = await read({ ...reference, bytes: input.bytes, ocrProvider: null });
     // A scanned page whose own text layer reads well needs no recognition: only the pages the engine
     // still names as needing it are recognized, and with none the brief is read as it is.
     const summary = native.pdfDocumentSummary(own);
     const scanned = (summary.scannedPages ?? []).filter((index) => summary.pagesNeedingOcr.includes(index));
     if (!scanned.length) return own;
     try {
-      return await read({ ...reference, bytes: input.bytes, ocrProvider: "indra", doc: false,
+      return await read({ ...reference, bytes: input.bytes, ocrProvider: "indra",
         pages: scanned.map((index) => index + 1) });
     } catch { return own; }
   };
