@@ -40,8 +40,8 @@ exclude = ["legal-pdf-parser", "legal-structure", "common-law-cite", "Authoritie
 
 [patch.crates-io]
 hayro-jpeg2000 = { git = "https://github.com/LaurenzV/hayro.git", rev = "ff7e2e407f6b9c429b44dc29a851180727892b6c" }
-# The gold grader and citation engine share the maintained WASI-compatible diff utility.
-diff-match-patch-rs = { path = "common-law-cite/crates/legal-citations/vendor/diff-match-patch-rs" }
+# The DOCX comparison's diff utility, with the WASI fix the standalone build needs.
+diff-match-patch-rs = { path = "legal-pdf-parser/vendor/diff-match-patch-rs" }
 
 [profile.dev]
 debug = 0
