@@ -838,7 +838,7 @@ operations! { progress;
     /// host warming while it waits for its first document runs them one at a time and stops when the document arrives.
     now "citationWarmStep" (step: usize) -> usize { cite::warm_step(step) }
     now "citationKeyForText" (text: String) -> cite::api::KeyForTextResponse {
-        cite::api::key_for_text(&cite::api::TextRequest { text, ..Default::default() }).map_err(|error| error.to_string())?
+        cite::api::key_for_text(&cite::api::ExtractRequest { text, ..Default::default() }).map_err(|error| error.to_string())?
     }
     /// Whether a page's running head ("[2019] 4 R.C.S. / CANADA c. VAVILOV / 653") prints the volume and first page of
     /// one of the citations' reports.
