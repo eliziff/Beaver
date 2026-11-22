@@ -98,14 +98,16 @@ function configuredLegalPdfProfile(env: NodeJS.ProcessEnv = process.env): LegalP
     } };
   }
 
-  // DOC, the structure stage's tier 1, only where asked; the engine reads it only in the modes its census promoted.
+  // DOC, the structure stage's pure-Rust tier 1, selected when doc.safetensors is installed unless turned off; the engine reads it in the modes its census promoted.
   const structure = env.MIKE_PDF_STRUCTURE_PROVIDER?.trim();
   if (structure && structure !== "none" && structure !== "doc")
     throw new Error("MIKE_PDF_STRUCTURE_PROVIDER must be none or doc");
-  if (structure === "doc") profile.structure = { provider: "doc", settings: {
-    model_pack: configuredPath(env, root, "LEGALPDF_DOC_MODEL_PACK", "runtime/doc", "docparse.json"),
-    runtime: configuredPath(env, root, "LEGALPDF_ONNX_RUNTIME", `runtime/onnx/${onnxRuntimeLibraryName(platform)}`),
-  } };
+  const docPack = path.resolve(root, env.LEGALPDF_DOC_MODEL_PACK?.trim() || "runtime/doc");
+  if (structure === "doc" || (!structure && existsSync(path.join(docPack, "doc.safetensors")))) {
+    profile.structure = { provider: "doc", settings: {
+      model_pack: configuredPath(env, root, "LEGALPDF_DOC_MODEL_PACK", "runtime/doc", "doc.safetensors"),
+    } };
+  }
   return profile;
 }
 

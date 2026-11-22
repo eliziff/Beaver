@@ -39,7 +39,7 @@ export async function attachedSourceDocuments(draft: AuthoritiesDraft, files: Re
     if (pdf.origin === "reconstructed") continue;
     attached.set(authority.id, { document: await openDocument({ documentId: `standalone-authority:${digest}`,
       versionId: digest, sourceSha256: digest, fileType: "pdf", readBytes: () => bytes },
-      { signal, doc: false, instrument: instrumentReading(authority) }),
+      { signal, instrument: instrumentReading(authority) }),
     source: { provider: "attached", id: digest, kind: authority.kind === "legislation" ? "legislation" : "case",
       citation: authority.citation, title: authority.displayName ?? authority.name, url: pdf.sourceUrl } });
   }
