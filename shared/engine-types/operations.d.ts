@@ -389,7 +389,6 @@ export interface EngineOperations {
   /**
    * Each source court's code with its CanLII route ("fc": "fct").
    */
-  canliiRoutes(): { [key in string]: string };
   /**
    * The CanLII page an alias's target ("onca/2019onca1") names, in French where `french`; with `pdf`, its PDF; null
    * where the target names no decision.

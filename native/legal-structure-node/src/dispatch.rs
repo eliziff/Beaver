@@ -872,8 +872,6 @@ operations! { progress;
         cite::api::url(&cite::api::UrlRequest { citation: Some(citation), anchor: anchor.unwrap_or(false), ..Default::default() })
             .map_err(|error| error.to_string())?.urls.into_iter().next().and_then(|url| url.url)
     }
-    /// Each source court's code with its CanLII route ("fc": "fct").
-    now "canliiRoutes" () -> std::collections::HashMap<String, String> { cite::url::source_canlii_routes().clone() }
     /// The CanLII page an alias's target ("onca/2019onca1") names, in French where `french`; with `pdf`, its PDF; null
     /// where the target names no decision.
     now "canliiAliasTarget" (target: String, french: Option<bool>, pdf: Option<bool>) -> Option<String> {
