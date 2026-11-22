@@ -828,7 +828,7 @@ operations! { progress;
     /// offsets in `offsetUnit` (bytes by default).
     now "citationExtract" (text: String, options: Defaulted<cite::Options>, offset_unit: Option<cite::OffsetUnit>)
         -> cite::api::ExtractResponse {
-        cite::api::extract(&cite::api::ExtractRequest { text, markup_text: None, options: options.0,
+        cite::api::extract(&cite::api::ExtractRequest { text, options: options.0,
             offset_unit: offset_unit.unwrap_or_default() }).map_err(|error| error.to_string())?
     }
     /// What the host knows of how far works run, for every later extraction: a works pack (shared/work-extents-data.mjs).
@@ -906,8 +906,8 @@ operations! { progress;
         if fallback.unwrap_or(false) { cite::short_forms::fallback_hint(&text) } else { cite::short_forms::supra_hint(&text, aggressive) }
     }
     /// A note's clauses where it is only ibid and supra references; null otherwise.
-    now "pureReferenceClauses" (text: String) -> Option<Vec<cite::source::PureReferenceClause>> {
-        cite::source::pure_reference_clauses(&text)
+    now "pureReferenceClauses" (text: String) -> Option<Vec<cite::source::SourcePart>> {
+        cite::source::pure_reference_parts(&text)
     }
     /// A note split into its citation parts, offsets in `offsetUnit` (bytes by default).
     now "splitSources" (text: String, recall_first: bool, offset_unit: Option<cite::OffsetUnit>) -> cite::source::SourceSplit {
