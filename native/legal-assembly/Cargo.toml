@@ -6,7 +6,7 @@ license = "MIT"
 description = "The PDFs Beaver writes on the parser's page writer: books of authorities, court records, a source set from its text"
 
 [features]
-binding-types = ["dep:ts-rs", "engine-bytes/binding-types"]
+binding-types = ["dep:ts-rs", "engine-bytes/binding-types", "legalpdf/binding-types"]
 
 [dependencies]
 engine-bytes = { path = "../engine-bytes" }
@@ -23,4 +23,4 @@ ts-rs = { version = "12", optional = true, features = ["serde-json-impl"] }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 legalpdf = { package = "legal-pdf-parser", path = "../../legal-pdf-parser", features = ["full", "binding-types"] }
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-legalpdf = { package = "legal-pdf-parser", path = "../../legal-pdf-parser", features = ["pdf", "binding-types"] }
+legalpdf = { package = "legal-pdf-parser", path = "../../legal-pdf-parser", features = ["pdf"] }
