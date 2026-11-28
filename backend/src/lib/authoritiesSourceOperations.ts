@@ -30,14 +30,15 @@ import type { AuthoritiesOperationInput, AuthoritiesRuntimeFile, AuthoritiesRunt
 
 const verifiedDrafts = new WeakMap<object, AuthoritiesDraft>();
 export function draft(value: unknown) {
-  if (value && typeof value === "object") {
-    const cached = verifiedDrafts.get(value);
+  const parsed = typeof value === "string" ? json(value, "draft") : value;
+  if (parsed && typeof parsed === "object") {
+    const cached = verifiedDrafts.get(parsed);
     if (cached) return cached;
   }
-  const decoded = decodeAuthoritiesDraft({ ...(value as object),
-    ledger: (value as { ledger?: unknown })?.ledger ?? null }) ??
+  const decoded = decodeAuthoritiesDraft({ ...(parsed as object),
+    ledger: (parsed as { ledger?: unknown })?.ledger ?? null }) ??
     reject(400, "Authorities draft is invalid");
-  if (value && typeof value === "object") verifiedDrafts.set(value, decoded);
+  if (parsed && typeof parsed === "object") verifiedDrafts.set(parsed, decoded);
   verifiedDrafts.set(decoded, decoded);
   return decoded;
 }
@@ -70,12 +71,12 @@ export function givenSource(state: AuthoritiesDraft, role: string, bytes: Buffer
     return reject(409, "The PDF no longer matches this authority source");
   return { authority, source };
 }
-/** The attached authority PDF `input.role` names, its bytes checked against it, and the reference it is read under. */
-function authoritySource(input: AuthoritiesOperationInput) {
-  const state = draft(json(input?.draft, "draft"));
-  const bytes = sourceBytes(requiredSource(input)), { authority, source } = givenSource(state, String(input?.role), bytes);
-  return { bytes, instrument: instrumentReading(authority), reference: { documentId: `standalone-authority:${source.sourceSha256}`,
-    versionId: source.sourceSha256, sourceSha256: source.sourceSha256 } };
+/** The attached authority PDF `role` names, its bytes checked against it, and the reference it is read under. */
+export function attachedInput(input: AuthoritiesOperationInput, roleKey: "role" | "bindingRole" = "role") {
+  const state = draft(input?.draft), role = String(input?.[roleKey]), bytes = sourceBytes(requiredSource(input));
+  const { authority, source } = givenSource(state, role, bytes);
+  return { state, role, bytes, authority, source, instrument: instrumentReading(authority),
+    reference: { documentId: `standalone-authority:${source.sourceSha256}`, versionId: source.sourceSha256, sourceSha256: source.sourceSha256 } };
 }
 export function requiredSource(input: AuthoritiesOperationInput): AuthoritiesRuntimeFile { return input.files?.[0] ?? reject(400, "file is required"); }
 export async function standaloneSource(input: AuthoritiesOperationInput): Promise<Parameters<typeof importStandaloneAuthoritiesFile>[0]> {
@@ -94,7 +95,7 @@ export type OperationContext = { signal: AbortSignal; progress?: (message: strin
   /** Gathering's steps as it makes them, for a host that applies each as it comes. */
   sourceProgress?: (value: unknown) => void };
 export async function standalonePdfInput(input: AuthoritiesOperationInput) {
-  const current = draft(json(input?.draft, "draft"));
+  const current = draft(input?.draft);
   const { filename, fileType, bytes, modified } = await standaloneSource(input);
   if (!filename.trim() || filename.length > 500 || /[\u0000-\u001f\u007f]/u.test(filename) ||
       fileType !== "pdf" || bytes.subarray(0, 5).toString("ascii") !== "%PDF-") reject(400, "Add a valid PDF");
@@ -116,7 +117,7 @@ export function createAuthoritiesSourceOperations({ services = authoritySourceSe
   return inRuns({
     capabilities: async () => value({ wordToPdf: wordToPdfAvailable() }),
     "quote-check": async (input: AuthoritiesOperationInput, context: OperationContext): Promise<AuthoritiesRuntimeResult> => {
-      const state = draft(json(input.draft, "draft")), files = input.files ?? [];
+      const state = draft(input.draft), files = input.files ?? [];
       const roles = json(input.roles ?? "[]", "roles");
       if (!Array.isArray(roles) || roles.length !== files.length) reject(400, "Each attached PDF needs its source role");
       const asked = json(input.excludedProviders ?? "[]", "excludedProviders");
@@ -161,9 +162,8 @@ export function createAuthoritiesSourceOperations({ services = authoritySourceSe
       return fileResult({ writes: written.writes, written: written.written }, [{ role: "docx",
         filename: state.import.kind === "document" ? state.import.filename : file.filename, mimeType: DOCX, bytes: written.bytes }]);
     },
-    // Where each quotation stands in the PDF as the engine reads it without recognition: its page and rectangles.
     "source-quotes": async (input: AuthoritiesOperationInput, context: OperationContext): Promise<AuthoritiesRuntimeResult> => {
-      const { bytes, reference, instrument } = authoritySource(input);
+      const { bytes, reference, instrument } = attachedInput(input);
       const quotes = json(input?.quotes, "quotes");
       if (!Array.isArray(quotes) || !quotes.length || quotes.length > 50 ||
           quotes.some(quote => typeof quote !== "string" || !quote || quote.length > 4_000)) reject(400, "Invalid quotations");
@@ -171,65 +171,49 @@ export function createAuthoritiesSourceOperations({ services = authoritySourceSe
       return value(await pdfQuotePages(document, quotes as string[]));
     },
     "source-text": async (input: AuthoritiesOperationInput, context: OperationContext): Promise<AuthoritiesRuntimeResult> => {
-      const progress = context.progress;
-    const { bytes, reference, instrument } = authoritySource(input);
-    const pages = input?.pages === undefined ? undefined : json(input.pages, "pages");
-    if (pages !== undefined && (!Array.isArray(pages) || !pages.length || pages.length > 1_000 ||
-        pages.some(page => !Number.isSafeInteger(page) || page < 1))) reject(400, "Invalid PDF pages");
-    if (input?.prepareOnly === "true") {
-      // One recognition pass, followed page by page as "recognized/total".
-      const prepared = await preparePdf({ ...reference, bytes, ...AUTHORITY_PDF, instrument,
-        ocrProvider: "indra", pages, signal: context.signal, ...(progress ? { progress: (value) => {
-          if (value.phase === "recognizing") progress(`${value.recognized}/${value.total}`);
-        } } : {}) });
-      const text = await pdfTextLayer(() => bytes, reference,
-        {pdfProfile:prepared,signal:context.signal});
-      return value({pages:text});
-    }
-    // Reading a text layer never starts recognition: it restores the source-bound preparation.
-    const profile = input?.pdfProfile === undefined ? undefined
-      : decodePdfProfileSelection(json(input.pdfProfile, "pdfProfile"));
-    if (input?.pdfProfile !== undefined && !profile) return reject(400, "Invalid PDF profile");
-    if (pages && pages.length > 16) return reject(400, "Request between 1 and 16 PDF text pages");
-    const text = profile ? await pdfTextLayer(() => bytes, reference,
-      { pdfProfile: profile, signal: context.signal, pages }) : [];
-    return value({ pages: text });
+      const progress = context.progress, { bytes, reference, instrument } = attachedInput(input);
+      const pages = input?.pages === undefined ? undefined : json(input.pages, "pages");
+      if (pages !== undefined && (!Array.isArray(pages) || !pages.length || pages.length > 1_000 ||
+          pages.some(page => !Number.isSafeInteger(page) || page < 1))) reject(400, "Invalid PDF pages");
+      if (input?.prepareOnly === "true") {
+        // One recognition pass, followed page by page as "recognized/total".
+        const prepared = await preparePdf({ ...reference, bytes, ...AUTHORITY_PDF, instrument,
+          ocrProvider: "indra", pages, signal: context.signal, ...(progress ? { progress: (value) => {
+            if (value.phase === "recognizing") progress(`${value.recognized}/${value.total}`);
+          } } : {}) });
+        return value({ pages: await pdfTextLayer(() => bytes, reference, { pdfProfile: prepared, signal: context.signal }) });
+      }
+      // Reading a text layer never starts recognition: it restores the source-bound preparation.
+      const profile = input?.pdfProfile === undefined ? undefined
+        : decodePdfProfileSelection(json(input.pdfProfile, "pdfProfile"));
+      if (input?.pdfProfile !== undefined && !profile) return reject(400, "Invalid PDF profile");
+      if (pages && pages.length > 16) return reject(400, "Request between 1 and 16 PDF text pages");
+      return value({ pages: profile ? await pdfTextLayer(() => bytes, reference, { pdfProfile: profile, signal: context.signal, pages }) : [] });
     },
-    "create": async (input: AuthoritiesOperationInput, _context: OperationContext): Promise<AuthoritiesRuntimeResult> => {
-    return value(applyAuthoritiesInitialSettings(
-      createAuthoritiesDraft({ kind: "manual" }), initialSettings(input?.settings),
-    ));
-    },
-    "import": async (input: AuthoritiesOperationInput, _context: OperationContext): Promise<AuthoritiesRuntimeResult> => {
-    const settings = initialSettings(input?.settings);
-    const imported = await importStandaloneAuthoritiesFile({
-      ...await standaloneSource(input), sourceMode: settings?.sourceMode, supraLinking: settings?.supraLinking,
-    });
-    return value(applyAuthoritiesInitialSettings(imported, settings));
+    "create": async (input: AuthoritiesOperationInput): Promise<AuthoritiesRuntimeResult> =>
+      value(applyAuthoritiesInitialSettings(createAuthoritiesDraft({ kind: "manual" }), initialSettings(input?.settings))),
+    "import": async (input: AuthoritiesOperationInput): Promise<AuthoritiesRuntimeResult> => {
+      const settings = initialSettings(input?.settings);
+      return value(applyAuthoritiesInitialSettings(await importStandaloneAuthoritiesFile({
+        ...await standaloneSource(input), sourceMode: settings?.sourceMode, supraLinking: settings?.supraLinking,
+      }), settings));
     },
     "refresh": async (input: AuthoritiesOperationInput, context: OperationContext): Promise<AuthoritiesRuntimeResult> => {
-    const source = await standaloneSource(input);
-    const current = draft(json(input?.draft, "draft"));
-    const imported = current.import.kind === "document" ? current.import
-      : reject(400, "Only an imported document can be refreshed");
-    if (input?.replace !== "true" && imported.fileType !== source.fileType)
-      reject(400, "The refreshed source type must match the imported document");
-    const fresh = await importStandaloneAuthoritiesFile({
-      ...source, sourceMode: current.settings.sourceMode, supraLinking: current.settings.supraLinking,
-    });
-    const currentInput = current.bindings[imported.bindingRole], freshInput = fresh.bindings.source;
-    const currentSource = currentInput?.kind === "local-file" ? currentInput
-      : reject(400, "The imported source binding is invalid");
-    const freshSource = freshInput?.kind === "local-file" ? freshInput
-      : reject(400, "The imported source binding is invalid");
-    fresh.bindings.source = { ...freshSource, handleId: currentSource.handleId };
-    return value(await refreshedAuthoritiesDraft(current, fresh, context.signal));
+      const source = await standaloneSource(input), current = draft(input?.draft);
+      const imported = current.import.kind === "document" ? current.import : reject(400, "Only an imported document can be refreshed");
+      if (input?.replace !== "true" && imported.fileType !== source.fileType)
+        reject(400, "The refreshed source type must match the imported document");
+      const fresh = await importStandaloneAuthoritiesFile({
+        ...source, sourceMode: current.settings.sourceMode, supraLinking: current.settings.supraLinking,
+      });
+      const currentInput = current.bindings[imported.bindingRole], freshInput = fresh.bindings.source;
+      if (currentInput?.kind !== "local-file" || freshInput?.kind !== "local-file")
+        return reject(400, "The imported source binding is invalid");
+      fresh.bindings.source = { ...freshInput, handleId: currentInput.handleId };
+      return value(await refreshedAuthoritiesDraft(current, fresh, context.signal));
     },
-    "action": async (input: AuthoritiesOperationInput, _context: OperationContext): Promise<AuthoritiesRuntimeResult> => {
-    const current = draft(input?.draft);
-    const action = decodeAuthoritiesUserAction(input?.action);
-    return value(applyAuthoritiesUserAction(current, action));
-    },
+    "action": async (input: AuthoritiesOperationInput): Promise<AuthoritiesRuntimeResult> =>
+      value(applyAuthoritiesUserAction(draft(input?.draft), decodeAuthoritiesUserAction(input?.action))),
     // The authorities looked up, and no PDF fetched or made: a quotation is checked against its provider's text, or a PDF
     // the user attaches. Finding sources is no step the user takes, so the draft stays at its step.
     "sources": async (input: AuthoritiesOperationInput, context: OperationContext): Promise<AuthoritiesRuntimeResult> => {
@@ -257,7 +241,7 @@ export function createAuthoritiesSourceOperations({ services = authoritySourceSe
     "discrepancies": async (input: AuthoritiesOperationInput, context: OperationContext): Promise<AuthoritiesRuntimeResult> =>
       value((await reviewDiscrepancies(draft(input?.draft), context.signal)).map(({ citedPassage: _, ...finding }) => finding)),
     "discrepancies/actions": async (input: AuthoritiesOperationInput, context: OperationContext): Promise<AuthoritiesRuntimeResult> => {
-      const current = draft(json(input?.draft, "draft"));
+      const current = draft(input?.draft);
       const action = decodeAuthoritiesDiscrepancyAction(json(input?.request, "request"));
       const prepared = await prepareAuthoritiesCorrection(current, action, async (imported) => {
         const source = await standaloneSource(input), binding = current.bindings[imported.bindingRole];
@@ -272,11 +256,10 @@ export function createAuthoritiesSourceOperations({ services = authoritySourceSe
       const filename = prepared.source.filename.replace(/(?: corrected)?\.docx$/iu, " corrected.docx");
       const fresh = await importStandaloneAuthoritiesFile({ filename, fileType: "docx", bytes,
         modified: 0, sourceMode: current.settings.sourceMode, supraLinking: current.settings.supraLinking });
-      const state = correctedAuthoritiesDraft(decided, fresh, current.stage);
-      return fileResult({ draft: state }, [{ role: "source", filename: "source.docx",
-        mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", bytes }]);
+      return fileResult({ draft: correctedAuthoritiesDraft(decided, fresh, current.stage) }, [{ role: "source", filename: "source.docx",
+        mimeType: DOCX, bytes }]);
     },
-    "pdf": async (input: AuthoritiesOperationInput, _context: OperationContext): Promise<AuthoritiesRuntimeResult> => {
+    "pdf": async (input: AuthoritiesOperationInput): Promise<AuthoritiesRuntimeResult> => {
       const { current, filename, bytes, keep } = await standalonePdfInput(input);
       if (input?.authority_id === undefined) return reject(400, "Choose the authority this PDF is for.");
       const authorityId = typeof input.authority_id === "string" ? input.authority_id
@@ -286,10 +269,10 @@ export function createAuthoritiesSourceOperations({ services = authoritySourceSe
       return value(await attachAuthorityFile(current, { authorityId, language, autoFetched: input.auto_fetched === "true",
         filename, bytes, keep }));
     },
-    "pdf-authority": async (input: AuthoritiesOperationInput, _context: OperationContext): Promise<AuthoritiesRuntimeResult> => {
-    const current = draft(json(input?.draft, "draft")), file = requiredSource(input);
-    return value({ authorityId: await folderPdfAuthority(current, { filename: file.filename, bytes: sourceBytes(file) },
-      (authority) => authorityReferenceText(current, authority)) });
+    "pdf-authority": async (input: AuthoritiesOperationInput): Promise<AuthoritiesRuntimeResult> => {
+      const current = draft(input?.draft), file = requiredSource(input);
+      return value({ authorityId: await folderPdfAuthority(current, { filename: file.filename, bytes: sourceBytes(file) },
+        (authority) => authorityReferenceText(current, authority)) });
     },
   });
 }

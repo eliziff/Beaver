@@ -4,7 +4,9 @@ import { reject } from "./applicationError";
 import { attachAuthoritiesBookPdf, applyAuthoritiesUserAction, type AuthoritiesUserAction } from "./authoritiesActions";
 import { authoritiesBookFront, authorityPassageTargets, buildAuthorities, prepareAuthorityAnnotations,
   type AuthoritiesBuildInput, type StatuteText } from "./authoritiesBuild";
+import { authorityStatuteText, bookSourceServices, type BookSourceServices } from "./authoritiesBookSources";
 import type { KeptPdf, SourcePdfReference } from "./authoritiesCore";
+import { docxToPdf, wordToPdfAvailable } from "./convert";
 import { attachedAuthoritySources, type AuthoritiesDraft } from "./authoritiesDomain";
 import { authoritiesSourceText, createAuthoritiesPreparation } from "./authoritiesPreparation";
 import { AUTHORITY_PDF, instrumentReading, validateAuthoritiesPdf } from "./authorityPdfText";
@@ -62,7 +64,7 @@ export async function buildAuthoritiesDraft(state: AuthoritiesDraft, options: {
   title: string; workProduct: { id: string; revision: number }; files: readonly AuthoritiesBuildFile[];
   /** Roles the build names without reading them. */
   unread?: Record<string, ResolvedWorkProductInput>;
-  statuteText: StatuteText; finalPdfSource?: AuthoritiesBuildInput["finalPdfSource"];
+  sources?: BookSourceServices; statuteText?: StatuteText; finalPdfSource?: AuthoritiesBuildInput["finalPdfSource"];
   builder?: typeof buildAuthorities;
   signal: AbortSignal; progress?: (message: string) => void;
 }) {
@@ -104,8 +106,10 @@ export async function buildAuthoritiesDraft(state: AuthoritiesDraft, options: {
       ...text, ...(plain && { reading: plain }), ...(file.resolved ? { resolved: file.resolved } : {}) };
   });
   const built = await (options.builder ?? buildAuthorities)({ draft: state, title: options.title,
-    workProduct: options.workProduct, sources, signal, progress, statuteText: options.statuteText,
-    ...(options.finalPdfSource ? { finalPdfSource: options.finalPdfSource } : {}),
+    workProduct: options.workProduct, sources, signal, progress,
+    statuteText: options.statuteText ?? ((authority, abort) => authorityStatuteText(state, authority, options.sources ?? bookSourceServices, abort)),
+    ...(options.finalPdfSource ? { finalPdfSource: options.finalPdfSource }
+      : wordToPdfAvailable() ? { finalPdfSource: async (bytes: Uint8Array) => docxToPdf(Buffer.from(bytes)) } : {}),
   }).catch((error) => {
     if (signal.aborted) throw error;
     return reject(409, error instanceof Error ? error.message : "Authorities could not be built");

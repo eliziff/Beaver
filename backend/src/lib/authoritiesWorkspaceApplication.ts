@@ -2,19 +2,16 @@ import type { Progress } from "./followedRoute";
 import { mapBounded } from "./mapBounded";
 import { authorityCitationForms } from "./authoritiesLedger";
 import { structureNative } from "./structureNative";
-import { docxToPdf, wordToPdfAvailable } from "./convert";
 import type { AuthoritiesBookSlot } from "mike/shared/authorities-sources.mjs";
 import { readFile } from "node:fs/promises";
 import { ApplicationError, type ApplicationScope } from "./applicationError";
 import { applyAuthoritiesInitialSettings, applyAuthoritiesUserAction,
   folderPdfAuthority, authoritiesReview as review, updateAuthoritiesDraft as update,
   type AuthoritiesInitialSettings, type AuthoritiesUserAction } from "./authoritiesActions";
-import { authorityPassageTargets, buildAuthorities,
-  type AuthoritiesBuildResult, type BuildSourceText } from "./authoritiesBuild";
+import { authorityPassageTargets, type AuthoritiesBuildResult, type BuildSourceText } from "./authoritiesBuild";
 import { applyGatheredActions, attachAuthorityFile, correctedAuthoritiesDraft, refreshedAuthoritiesDraft,
   type KeptPdf } from "./authoritiesCore";
-import { authorityStatuteText, bookSourceServices, gatherAuthoritySources, resolveAuthoritiesSources }
-  from "./authoritiesBookSources";
+import { bookSourceServices, gatherAuthoritySources, resolveAuthoritiesSources } from "./authoritiesBookSources";
 import { attachBookFile, authorityAnnotations, buildAuthoritiesDraft, type AuthoritiesBuildFile } from "./authoritiesBookCore";
 import { attachedAuthoritySources, decodeAuthoritiesDraft,
   type AuthoritiesAction, type AuthoritiesDraft,
@@ -82,19 +79,21 @@ export function createAuthoritiesWorkspaceApplication(
   workProducts: WorkProductApplication,
   files: WorkflowFiles,
 ) {
-  // The book stands a PDF typeset from a provider's text in for an original there is none of.
+  const resolvedInput = (documentId: string, versionId: string, filename: string, sha256: string): ResolvedWorkProductInput =>
+    ({ kind: "document", documentId, versionId, filename, sha256 });
+  const save = (scope: ApplicationScope, product: AuthoritiesProduct, state: AuthoritiesDraft) =>
+    workProducts.save(scope, product.id, { revision: product.revision, state });
   const importer = createAuthoritiesImporter(documents), sources = { ...bookSourceServices,
     render: (source: Parameters<ReturnType<typeof structureNative>["renderSourcePdf"]>[0]) => structureNative().renderSourcePdf(source) };
   async function open(scope: ApplicationScope, id: string) {
     const found = await workProducts.get(scope, id);
-    if (found.kind !== "authorities") throw new ApplicationError(404,
-      "Authorities draft not found");
+    if (found.kind !== "authorities") throw new ApplicationError(404, "Authorities draft not found");
     return { product: found, draft: draftState(found.state) };
   }
 
-  async function withRollback<T>(scope: ApplicationScope, rollback: DocumentRollback[], save: () => Promise<T>,
+  async function withRollback<T>(scope: ApplicationScope, rollback: DocumentRollback[], persist: () => Promise<T>,
     message = "Authorities changes could not be saved or rolled back") {
-    try { return await save(); }
+    try { return await persist(); }
     catch (error) { return rollbackDocuments(documents, scope, rollback, error, message); }
   }
 
@@ -112,17 +111,15 @@ export function createAuthoritiesWorkspaceApplication(
   /** Gathering's steps applied to the draft as it is now, which keeps its step. */
   async function applyGathered(scope: ApplicationScope, id: string, actions: AuthoritiesAction[]) {
     const { product, draft } = await open(scope, id);
-    return workProducts.save(scope, id, { revision: product.revision, state: applyGatheredActions(draft, actions) });
+    return save(scope, product, applyGatheredActions(draft, actions));
   }
 
-  async function saveRefresh(scope: ApplicationScope, product: AuthoritiesProduct,
-    draft: AuthoritiesDraft, source: AuthoritiesImportSource) {
-    return workProducts.save(scope, product.id, { revision: product.revision,
-      state: await refreshedAuthoritiesDraft(draft, await reimport(scope, draft, source)) });
-  }
-  /** A brief read again as the draft reads its sources. */
   const reimport = (scope: ApplicationScope, draft: AuthoritiesDraft, source: AuthoritiesImportSource) =>
     importer.draft(scope, source, { sourceMode: draft.settings.sourceMode, supraLinking: draft.settings.supraLinking });
+  async function saveRefresh(scope: ApplicationScope, product: AuthoritiesProduct,
+    draft: AuthoritiesDraft, source: AuthoritiesImportSource) {
+    return save(scope, product, await refreshedAuthoritiesDraft(draft, await reimport(scope, draft, source)));
+  }
 
   async function currentLibraryVersion(scope: ApplicationScope, binding: LibraryBinding,
     expected: "pdf" | "docx", allowMissing = false) {
@@ -203,8 +200,7 @@ export function createAuthoritiesWorkspaceApplication(
           source.sourceSha256 !== snapshot.sha256 || typeof resolvedFilename !== "string") {
         throw new ApplicationError(409, "The imported document changed. Refresh before building.");
       }
-      const resolved = { kind: "document" as const, documentId: source.documentId, versionId: source.versionId,
-        filename: resolvedFilename, sha256: source.sourceSha256 };
+      const resolved = resolvedInput(source.documentId, source.versionId, resolvedFilename, source.sourceSha256);
       if (plan.byteRoles.has(bindingRole)) {
         const file = await documents.read(scope, binding.documentId, source.versionId, false);
         if (!file) throw new ApplicationError(409, "The imported document changed. Refresh before building.");
@@ -222,8 +218,7 @@ export function createAuthoritiesWorkspaceApplication(
       // Every PDF goes in: one Library has not prepared (or prepared only in part) is read by the build itself.
       files.push({ role: source.bindingRole, filename: source.filename, bytes: file.bytes,
         sourceSha256: source.sourceSha256, reference: { documentId: binding.documentId, versionId: file.version.id },
-        pdfProfile: file.pdfProfile, resolved: { kind: "document", documentId: binding.documentId,
-          versionId: file.version.id, filename: file.filename, sha256: file.version.source_sha256 } });
+        pdfProfile: file.pdfProfile, resolved: resolvedInput(binding.documentId, file.version.id, file.filename, file.version.source_sha256) });
     };
     // Every attached source is verified against the version it is bound to, even where the build needs no bytes.
     await mapBounded(plan.authoritySources, ({ source }) => readPdf(source, "Attached PDF",
@@ -240,8 +235,8 @@ export function createAuthoritiesWorkspaceApplication(
     const { product, draft } = await open(scope, id);
     const bytes = "bytes" in input.file ? input.file.bytes : await readFile(input.file.path);
     const created: DocumentRollback[] = [];
-    return withRollback(scope, created, async () => workProducts.save(scope, id, { revision: product.revision,
-      state: await attach(draft, bytes, () => keepInLibrary(scope, input.file, product.projectId, created)) }),
+    return withRollback(scope, created, async () => save(scope, product,
+      await attach(draft, bytes, () => keepInLibrary(scope, input.file, product.projectId, created))),
     "Attaching the PDF could not be completed");
   }
   return Object.freeze({
@@ -280,9 +275,7 @@ export function createAuthoritiesWorkspaceApplication(
         }
         return { ...source, binding, snapshot };
       }, reviewAuthoritiesDiscrepancies, signal);
-      if (prepared.kind === "ignored") {
-        return workProducts.save(scope, id, { revision: product.revision, state: prepared.draft });
-      }
+      if (prepared.kind === "ignored") return save(scope, product, prepared.draft);
       const { bytes, draft: decided, source } = prepared, { binding, snapshot } = source;
       const version = await documents.addVersion(scope, binding.documentId, {
         filename: source.filename, fileType: "docx", bytes,
@@ -297,8 +290,7 @@ export function createAuthoritiesWorkspaceApplication(
         signal?.throwIfAborted();
         const fresh = await reimport(scope, draft, { kind: "document", documentId: binding.documentId,
           version: { versionId: version.id, sha256: version.source_sha256 } });
-        return workProducts.save(scope, id, { revision: product.revision,
-          state: correctedAuthoritiesDraft(decided, fresh, draft.stage) });
+        return save(scope, product, correctedAuthoritiesDraft(decided, fresh, draft.stage));
       }, "The accepted Authorities correction could not be saved");
     },
     async saveFile(scope: ApplicationScope, file: DocumentFile, projectId?: string | null) {
@@ -324,19 +316,17 @@ export function createAuthoritiesWorkspaceApplication(
       const { product, draft } = await open(scope, id);
       const incoming = review(await importer.draft(scope, { kind: "receipts", seeds }));
       const current = review(draft);
-      const changed = update(draft, { type: "refresh", review: {
+      return save(scope, product, update(draft, { type: "refresh", review: {
         ...current,
         authorities: { ...current.authorities, ...incoming.authorities },
         authorityOrder: [...current.authorityOrder, ...incoming.authorityOrder.filter(
           (authorityId) => !current.authorities[authorityId],
         )],
-      } });
-      return workProducts.save(scope, id, { revision: product.revision, state: changed });
+      } }));
     },
     async act(scope: ApplicationScope, id: string, action: AuthoritiesUserAction) {
       const { product, draft } = await open(scope, id);
-      return workProducts.save(scope, id, { revision: product.revision,
-        state: applyAuthoritiesUserAction(draft, action, sources) });
+      return save(scope, product, applyAuthoritiesUserAction(draft, action, sources));
     },
     /** With `step`, each of gathering's steps goes to the page as it is made, which saves it (`applyGathered`), and
      *  nothing is saved here; its PDFs are kept in Library as they arrive. */
@@ -345,14 +335,14 @@ export function createAuthoritiesWorkspaceApplication(
       step?: (value: { actions: AuthoritiesAction[]; found?: boolean }) => void) {
       const { product, draft } = await open(scope, id);
       const followed = onlyAuthorityId ? draft : await followLatestBindings(scope, draft, signal);
-      if (followed !== draft) await workProducts.save(scope, id, { revision: product.revision, state: followed });
+      if (followed !== draft) await save(scope, product, followed);
       // Without `step`, each step is saved here, in order.
       let saving = Promise.resolve();
-      const save = step ?? (({ actions }) => {
+      const persistStep = step ?? (({ actions }) => {
         if (actions.length) saving = saving.then(async () => { await applyGathered(scope, id, actions); });
       });
       await gatherAuthoritySources(followed, { progress, signal,
-        report: (actions) => save({ actions }), found: () => save({ actions: [], found: true }),
+        report: (actions) => persistStep({ actions }), found: () => persistStep({ actions: [], found: true }),
         resolve: (draft, report) => resolveAuthoritiesSources(draft, sources, signal, onlyAuthorityId, progress,
           false, "resolve", report),
         keep: ({ filename, bytes }) => keepInLibrary(scope, { filename, fileType: "pdf", bytes }, product.projectId) });
@@ -377,8 +367,7 @@ export function createAuthoritiesWorkspaceApplication(
         return saveRefresh(scope, product, draft, { ...binding, version: "latest" });
       }
       const version = (await currentLibraryVersion(scope, binding, "pdf"))!;
-      return workProducts.save(scope, id, { revision: product.revision,
-        state: adoptCurrentPdf(draft, input.role, binding, version) });
+      return save(scope, product, adoptCurrentPdf(draft, input.role, binding, version));
     },
     /** The authority still without a PDF that a PDF from the watched folder is, if exactly one. */
     async pdfAuthority(scope: ApplicationScope, id: string, file: DocumentFile) {
@@ -414,11 +403,10 @@ export function createAuthoritiesWorkspaceApplication(
       const keep = async (): Promise<KeptPdf> => ({
         binding: { kind: "document", documentId: input.documentId, version: "latest" },
         reference: { documentId: input.documentId, versionId: input.versionId }, filename: version.filename });
-      return workProducts.save(scope, id, { revision: product.revision,
-        state: input.target.kind === "authority"
-          ? await attachAuthorityFile(draft, { authorityId: input.target.authorityId, language: input.target.language,
-            filename: version.filename, bytes: file.bytes, keep })
-          : await attachBookFile(draft, { ...input.target, filename: version.filename, bytes: file.bytes, keep }) });
+      return save(scope, product, input.target.kind === "authority"
+        ? await attachAuthorityFile(draft, { authorityId: input.target.authorityId, language: input.target.language,
+          filename: version.filename, bytes: file.bytes, keep })
+        : await attachBookFile(draft, { ...input.target, filename: version.filename, bytes: file.bytes, keep }));
     },
     async annotations(scope: ApplicationScope, id: string, input: {
       authorityId: string; bindingRole: string; sourceSha256: string;
@@ -485,10 +473,7 @@ export function createAuthoritiesWorkspaceApplication(
       try {
         const { files, unread } = await buildFiles(scope, draft, signal);
         ({ built } = await buildAuthoritiesDraft(draft, { title: product.title, workProduct: { id, revision },
-          files, unread, builder: buildAuthorities, signal: signal ?? new AbortController().signal, progress,
-          statuteText: (authority, abort) => authorityStatuteText(draft, authority, sources, abort),
-          ...(wordToPdfAvailable() ? { finalPdfSource: async (bytes: Uint8Array) => docxToPdf(Buffer.from(bytes)) } : {}),
-        }));
+          files, unread, sources, signal: signal ?? new AbortController().signal, progress }));
       } catch (error) {
         if (error instanceof ApplicationError) throw error;
         throw new ApplicationError(409,

@@ -33,7 +33,9 @@ export const pinpointEdit = (pins: Pin[]): PinpointEdit =>
 const edit = pinpointEdit;
 
 type Unit = AuthoritiesProduct['state']['units'][number];
-const SCROLLERS = '.beaver-pdf-scroll,.docx-view-scroll,.citation-fallback>div';
+const BRIEF_SCROLLER = '.docx-view-scroll,.beaver-pdf-scroll';
+const SCROLLERS = `${BRIEF_SCROLLER},.citation-fallback>div`;
+const scrollerOf = (root: ParentNode | null) => root?.querySelector<HTMLElement>(BRIEF_SCROLLER) ?? null;
 /** Each footnote's number as the document prints it. A note with the author's own mark (a "*") shows
  * that mark and takes no number. */
 export function noteLabels(units: Unit[]) {
@@ -327,7 +329,6 @@ function Review({ product, host, sourceVersion, occurrences, selected, authoriti
     const text = texts.current.get(location) ?? texts.current.set(location, unitText(location)).get(location)!;
     return { location, text };
   };
-  const locate = () => unitInfo();
   // The document's selection, read again by every command: a key pressed straight after selecting
   // arrives before the `selectionchange` that refreshes `selection`.
   const liveRange = () => window.getSelection()?.rangeCount ? window.getSelection()!.getRangeAt(0) : null;
@@ -371,7 +372,7 @@ function Review({ product, host, sourceVersion, occurrences, selected, authoriti
     const found = locations.current.some(location => location.unit.id === selected.unitId && location.root.isConnected);
     setLocated(found || product.state.import.kind === 'document' && product.state.import.fileType === 'pdf' &&
       !pages.every(page => decorated.current.get(page)?.isConnected));
-    const scroller = root.querySelector<HTMLElement>('.docx-view-scroll,.beaver-pdf-scroll');
+    const scroller = scrollerOf(root);
     if (!scrollPending.current || !scroller) return;
     // The part of the brief on screen: the page itself may be scrolled to show the finding card below it.
     const box = scroller.getBoundingClientRect(), top = Math.max(box.top, 0), bottom = Math.min(box.bottom, window.innerHeight);
@@ -413,9 +414,9 @@ function Review({ product, host, sourceVersion, occurrences, selected, authoriti
   const keptScroll = useRef<{ draft: string; top: number } | null>(null);
   useEffect(() => {
     let live = true;
-    const scroller = documentRef.current?.querySelector<HTMLElement>('.docx-view-scroll,.beaver-pdf-scroll');
+    const scroller = scrollerOf(documentRef.current);
     const same = shownFor.current === product.id && !!scroller;
-    keptScroll.current = same ? { draft: product.id, top: scroller!.scrollTop } : null;
+    keptScroll.current = same ? { draft: product.id, top: scroller.scrollTop } : null;
     if (!same) setSource(undefined);
     setError(''); setLocated(true);
     if (!same) setReady(0);
@@ -431,7 +432,7 @@ function Review({ product, host, sourceVersion, occurrences, selected, authoriti
   }, [host, sourceKey]); // eslint-disable-line react-hooks/exhaustive-deps
   /** Once the new version is drawn, the view goes back to where it was. */
   const restoreScroll = () => {
-    const kept = keptScroll.current, scroller = documentRef.current?.querySelector<HTMLElement>('.docx-view-scroll,.beaver-pdf-scroll');
+    const kept = keptScroll.current, scroller = scrollerOf(documentRef.current);
     if (!kept || !scroller || kept.draft !== live.current.product.id) return;
     keptScroll.current = null; scroller.scrollTop = kept.top;
   };
@@ -536,17 +537,13 @@ function Review({ product, host, sourceVersion, occurrences, selected, authoriti
     return () => removeEventListener('resize', refit);
   }, [!!(selected && unit), hidden]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // A control an edit removed or disabled while it had the focus hands the focus to the review, so
-  // its keys keep working.
+  // Keep focus alive if the last active control vanished or disabled, and mark only the selected outline row.
   const focused = useRef<HTMLElement | null>(null);
   useLayoutEffect(() => {
     const control = focused.current;
     if (control && [document.body, control].includes(document.activeElement as HTMLElement) &&
       (!control.isConnected || control.matches(':disabled')))
       reviewRef.current?.focus({ preventScroll: true });
-  });
-  // The selected row is marked here rather than by rendering every row again.
-  useLayoutEffect(() => {
     listRef.current?.querySelectorAll<HTMLElement>('[role=option]').forEach(option => {
       const chosen = option.dataset.id === selected?.id;
       if (chosen !== (option.getAttribute('aria-selected') === 'true')) {
@@ -555,7 +552,6 @@ function Review({ product, host, sourceVersion, occurrences, selected, authoriti
     });
   });
   const findings = useMemo(() => new Set(discrepancies.map(item => item.occurrenceId)), [discrepancies]);
-  const outline = <Outline product={product} occurrences={occurrences} findings={findings} busy={busy} onRestore={restore} />;
   // An edit shows at once: the drag or nudge it previewed gives way to the citation as edited.
   const submit = (action: AuthoritiesAction, then?: (next: AuthoritiesProduct) => void) => {
     preview.current = {};
@@ -586,18 +582,15 @@ function Review({ product, host, sourceVersion, occurrences, selected, authoriti
   };
   const intent = intentOf(selection);
   const pins = selected ? placedPins(selected) : [];
-  /** A selection that can be a pinpoint of the active citation: in its unit, clear of its authority
-   * and of its other pinpoints, inside its range or not. */
-  const pinTarget = (span = selection) => selected && span && span.unitId === selected.unitId && span.end > span.start &&
-    !(span.start < selected.authoritySpan.end && selected.authoritySpan.start < span.end) &&
-    !pins.some(pin => pin.start < span.end && span.start < pin.end) && pins.length < PINPOINTS ? span : null;
-  /** Why the selection cannot be added as a pinpoint, or how to add one. */
-  const pinHint = (span = selection) => !selected ? 'Choose a citation to add its pinpoints'
-    : !span ? 'Select the pinpoint in the text, then add it (P)'
+  /** Why `span` cannot be added as a pinpoint of the active citation, or null when valid. */
+  const pinIssue = (span = selection) => !selected ? 'Choose a citation to add its pinpoints'
+    : !span || span.end <= span.start ? 'Select the pinpoint in the text, then add it (P)'
     : span.unitId !== selected.unitId ? 'Select the pinpoint in this citation’s paragraph or footnote'
     : span.start < selected.authoritySpan.end && selected.authoritySpan.start < span.end ? 'Select the pinpoint without the authority'
     : pins.some(pin => pin.start < span.end && span.start < pin.end) ? 'This text is already a pinpoint'
-    : 'Add the selected text as a pinpoint (P)';
+    : pins.length >= PINPOINTS ? 'A citation takes up to three pinpoints' : null;
+  const pinTarget = (span = selection) => !pinIssue(span) ? span! : null;
+  const pinHint = (span = selection) => pinIssue(span) ?? 'Add the selected text as a pinpoint (P)';
   /** Show the selection immediately; the save reads its kind from the surrounding words. */
   const addPinpoint = (span = selection) => {
     const target = pinTarget(span);
@@ -614,9 +607,14 @@ function Review({ product, host, sourceVersion, occurrences, selected, authoriti
       if (added) choose(added, false);
     });
   };
+  const commitRange = (target: AuthorityOccurrence, text: UnitText, from: number, to: number, draw = repaint) => {
+    const start = text.from(from), end = text.to(to);
+    if (start !== target.start || end !== target.end) submit({ type: 'set-citation-range', occurrenceId: target.id, start, end });
+    else { preview.current = {}; draw('active'); }
+  };
   /** Moves one edge of the active citation a word; the range commits once the keys rest. */
   const nudgeEdge = (side: 'start' | 'end', direction: 1 | -1) => {
-    const found = locate();
+    const found = unitInfo();
     if (!found || !selected) return;
     const { text } = found, id = selected.id;
     const now = nudge.current?.id === id ? nudge.current : { from: text.index(selected.start), to: text.index(selected.end) };
@@ -625,12 +623,7 @@ function Review({ product, host, sourceVersion, occurrences, selected, authoriti
     if (edge == null) return;
     const from = side === 'start' ? edge : now.from, to = side === 'end' ? edge : now.to;
     clearTimeout(nudge.current?.timer);
-    const commit = () => {
-      nudge.current = undefined;
-      const start = text.from(from), end = text.to(to);
-      if (start !== selected.start || end !== selected.end) submit({ type: 'set-citation-range', occurrenceId: id, start, end });
-      else { preview.current = {}; repaint('active'); }
-    };
+    const commit = () => { nudge.current = undefined; commitRange(selected, text, from, to); };
     nudge.current = { id, from, to, commit, timer: setTimeout(commit, 600) };
     preview.current = { range: text.range(from, to) }; repaint('active');
   };
@@ -647,7 +640,7 @@ function Review({ product, host, sourceVersion, occurrences, selected, authoriti
    * release commits once and Escape cancels. */
   const grab = (event: ReactPointerEvent) => {
     const grip = (event.target as HTMLElement).closest<HTMLElement>('.citation-grip')?.dataset.grip;
-    const found = grip && selected && locate(), root = documentRef.current;
+    const found = grip && selected && unitInfo(), root = documentRef.current;
     // The overlay holds the pointer while dragging: its few shapes take the drag cursor, not the whole text.
     const holder = (event.target as HTMLElement).closest<HTMLElement>('.citation-overlay');
     if (!grip) return false;
@@ -672,10 +665,7 @@ function Review({ product, host, sourceVersion, occurrences, selected, authoriti
       root.removeEventListener('pointercancel', cancel); removeEventListener('keydown', escape, true);
       if (holder.hasPointerCapture(pointer)) holder.releasePointerCapture(pointer);
       holder.style.cursor = '';
-      const start = text.from(from), end = text.to(to);
-      if (commit && (start !== selected.start || end !== selected.end))
-        submit({ type: 'set-citation-range', occurrenceId: selected.id, start, end });
-      else { preview.current = {}; paint('active'); }
+      if (commit) commitRange(selected, text, from, to, paint); else { preview.current = {}; paint('active'); }
     };
     const up = () => finish(true), cancel = () => finish(false);
     const escape = (key: KeyboardEvent) => {
@@ -766,7 +756,7 @@ function Review({ product, host, sourceVersion, occurrences, selected, authoriti
       </div>}
       {/* With none found, the brief still shows, so citations can be added from it by hand. */}
       {!navigation.length && <p className="citation-none">No citations were found. Select one in the brief and choose Add citation.</p>}
-      {outline}
+      <Outline product={product} occurrences={occurrences} findings={findings} busy={busy} onRestore={restore} />
     </div>
     <div ref={documentRef} className="citation-document"
       onPointerMove={hover} onPointerDown={event => {

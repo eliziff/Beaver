@@ -343,29 +343,27 @@ export function clearAutomaticSources(draft: AuthoritiesDraft) {
 const resolvedAuthority = (authority: AuthorityIdentity) => !!authority.sourceIdentity ||
   attachedAuthoritySources(authority.source).length > 0;
 
-function groupOccurrences(items: AuthorityOccurrence[]) {
-  const groups = new Map<string, AuthorityOccurrence[]>();
+function groupBy<T>(items: Iterable<T>, keyOf: (item: T) => string | null) {
+  const groups = new Map<string, T[]>();
   for (const item of items) {
-    const key = occurrenceCarryKey(item);
+    const key = keyOf(item);
+    if (key === null) continue;
     const group = groups.get(key);
     if (group) group.push(item); else groups.set(key, [item]);
   }
   return groups;
 }
 
+const groupOccurrences = (items: AuthorityOccurrence[]) => groupBy(items, occurrenceCarryKey);
+
 function groupUnits(draft: AuthoritiesDraft) {
-  const groups = new Map<string, AuthoritiesReviewUnit[]>();
-  for (const unit of draft.units) {
+  return groupBy(draft.units, (unit) => {
     const occurrences = unit.occurrenceIds.map((id) => draft.occurrences[id]);
     const hashes = new Set(occurrences.map((item) => item?.sourceTextSha256));
     const ordinals = new Set(occurrences.map((item) => item?.localOrdinal));
-    if (!occurrences.length || occurrences.some((item) => !item) || hashes.size !== 1 ||
-        ordinals.size !== occurrences.length) continue;
-    const key = `${unit.id}\0${unit.ordinal}\0${[...hashes][0]}`;
-    const group = groups.get(key);
-    if (group) group.push(unit); else groups.set(key, [unit]);
-  }
-  return groups;
+    return !occurrences.length || occurrences.some((item) => !item) || hashes.size !== 1 ||
+      ordinals.size !== occurrences.length ? null : `${unit.id}\0${unit.ordinal}\0${[...hashes][0]}`;
+  });
 }
 
 export function refresh(draft: AuthoritiesDraft, review: AuthoritiesFreshReview) {
