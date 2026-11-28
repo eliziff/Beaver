@@ -34,8 +34,8 @@ all-jurisdictions = ["legal-citations/default", "legal-citations-data/default"]
 doc = ["legalpdf?/doc"]
 # The local stores and the providers they mirror (A2AJ by default; journals, CourtListener, citator graph by feature).
 stores = ["dep:legal-structure-stores"]
-journals = ["legal-structure-markup/journal", "legal-structure-stores?/journals"]
-courtlistener = ["legal-structure-markup/courtlistener", "legal-structure-markup/opinion", "legal-structure-stores?/courtlistener"]
+journals = ["legal-structure-markup/journal", "legal-structure-stores?/journals", "legal-structure-features/journals"]
+courtlistener = ["legal-structure-markup/courtlistener", "legal-structure-markup/opinion", "legal-structure-stores?/courtlistener", "legal-structure-features/courtlistener"]
 citator-graph = ["legal-structure-stores?/citator-graph"]
 markup-all = ["legal-structure-markup/default"]
 # The ALR Quote Verifier's workbook of a checked draft, which reads the journal store.
