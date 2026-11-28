@@ -2,7 +2,7 @@ import { CitationReview, noteLabels, pinpointEdit, placedPins } from "./Citation
 import { QuotationReview, type Finding } from "./QuotationFinding";
 import { StepProgress } from "./StepSection";
 import { ChevronRight, FilePlus2, Plus, Settings2 } from "lucide-react";
-import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState,
+import { startTransition, useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState,
   type ReactNode } from "react";
 import { toValue, useMachine } from "@/app/lib/useMachine";
 import { WorkspaceHeader } from "@/app/components/shared/WorkspaceHeader";
@@ -698,12 +698,12 @@ function workspaceStepMeta({ app, draft, tab, reached, stage, reviewing, preview
   };
 }
 
-function workspaceDerivedCitations({ draft, preview, draftId, authorityPlan, review, currentReview, selectedId, appReviewOff }: {
+function workspaceDerivedCitations({ draft, preview, draftId, authorityPlan, review, currentReview, appReviewOff }: {
   draft?: AuthoritiesProduct; preview?: AuthoritiesProduct; draftId?: string;
   authorityPlan: ReturnType<typeof authorityProcedure>;
   review?: { id: string; key: string; items: AuthoritiesDiscrepancy[]; error: string };
   currentReview?: { id: string; key: string; items: AuthoritiesDiscrepancy[]; error: string };
-  selectedId: string; appReviewOff: boolean;
+  appReviewOff: boolean;
 }) {
   const shown = preview ?? draft;
   const occurrences = orderedOccurrences(shown);
@@ -711,13 +711,12 @@ function workspaceDerivedCitations({ draft, preview, draftId, authorityPlan, rev
   const quoteFindings = review && review.id === draftId ? review.items : [];
   const findings = allFindings(shown, appReviewOff ? [] : quoteFindings);
   const openFindings = allFindings(shown, discrepancies);
-  const selected = occurrences.find(({ id }) => id === selectedId) ?? occurrences[0];
   const authorities = shown ? authorityPlan.map(({ id }) => shown.state.authorities[id]) : [];
   const authorityTabs = new Map(authorityPlan.map(({ id, tab }) => [id, tab]));
   const authorityGroups = new Map(authorityPlan.map(({ id, group }) => [id, group]));
   const units = shown?.state.units ?? [], labels = noteLabels(units);
   const notes = new Map(units.flatMap((unit) => unit.footnoteId === null ? [] : [[String(unit.footnoteId), labels.get(unit.id)]]));
-  return { shown, occurrences, discrepancies, findings, openFindings, selected, authorities, authorityTabs, authorityGroups, notes };
+  return { shown, occurrences, discrepancies, findings, openFindings, authorities, authorityTabs, authorityGroups, notes };
 }
 
 function workspaceStepContext({ app, draft, viewedStep, review, reviewKey, globalTab }: {
@@ -831,11 +830,11 @@ function useWorkspaceActions({ host, draftRef, modeDrafts, dialog, inspectionReq
   }
   const viewStep = (value: Step) => {
     const running = latestWork.current, movingTo = running.kind === "working" || running.kind === "searching" ? running.movingTo : undefined;
-    setMessage(""); setViewedStep({ key: movingTo ? `${draftRef.current?.id}:${movingTo}` : stepKey, value });
+    setMessage(""); startTransition(() => setViewedStep({ key: movingTo ? `${draftRef.current?.id}:${movingTo}` : stepKey, value }));
   };
   const advance = (next: Step) => {
     if (STEPS.findIndex(({ value }) => value === next) <= STEPS.findIndex(({ value }) => value === reached)) viewStep(next);
-    else { setMessage(""); setViewedStep({ key: stepKey, value: next }); act({ type: "set-stage", stage: next }, undefined, () => setViewedStep(undefined)); }
+    else { setMessage(""); startTransition(() => setViewedStep({ key: stepKey, value: next })); act({ type: "set-stage", stage: next }, undefined, () => setViewedStep(undefined)); }
   };
   const openFinding = (id: string) => {
     if (!findingId) findingTrigger.current = document.activeElement as HTMLElement;
@@ -1125,10 +1124,11 @@ export function AuthoritiesWorkspace({ host, headerActions, onDraftChange, initi
     relinked, setSourceIssueState, adoptSourceWrite, relinkAdopted: gather.relinkAdopted, setFailure,
   });
 
-  const { shown, occurrences, findings, openFindings, selected, authorities, authorityTabs, authorityGroups, notes } =
+  const { shown, occurrences, findings, openFindings, authorities, authorityTabs, authorityGroups, notes } =
     useMemo(() => workspaceDerivedCitations({
-      draft, preview, draftId, authorityPlan, review, currentReview, selectedId, appReviewOff: reviewOff,
-    }), [draft, preview, draftId, authorityPlan, review, currentReview, selectedId, reviewOff]);
+      draft, preview, draftId, authorityPlan, review, currentReview, appReviewOff: reviewOff,
+    }), [draft, preview, draftId, authorityPlan, review, currentReview, reviewOff]);
+  const selected = occurrences.find(({ id }) => id === selectedId) ?? occurrences[0];
   const selectedRef = useRef<string | undefined>(selected?.id);
   selectedRef.current = selected?.id;
 
