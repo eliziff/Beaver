@@ -5,9 +5,9 @@ import { decodePDFRawStream, PDFArray, PDFDict, PDFDocument, PDFHexString, PDFNa
 import { describe, expect, it } from "vitest";
 import { getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
 
-import { authoritiesTextRoles, authorityFilingTargets, authorityPassageRequests, authorityPassageTargets,
+import { authoritiesTextRoles, authorityPassageRequests, authorityPassageTargets,
   buildAuthorities } from "./authoritiesBuild";
-import { attachedAuthoritySources, createAuthoritiesDraft as createDraft, reduceAuthoritiesDraft, type AuthoritiesDraft,
+import { createAuthoritiesDraft as createDraft, reduceAuthoritiesDraft, type AuthoritiesDraft,
   type AuthorityIdentity } from "./authoritiesDomain";
 import { sha256 } from "./hash";
 import { authorityPdfReading } from "./authorityPdfText";
@@ -61,14 +61,6 @@ const judgmentPdf = async (numbers: number[], words = (n: number) => `${PROSE} $
 const UP_TO_14 = Array.from({ length: 14 }, (_, index) => index + 1);
 /** A source PDF as a build reads it. */
 const read = async (bytes: Uint8Array) => ({ bytes, reading: (await authorityPdfReading({ bytes: Buffer.from(bytes) }))! });
-
-async function withDecimalPageLabels(bytes: Uint8Array, start: number) {
-  const pdf = await PDFDocument.load(bytes);
-  pdf.catalog.set(PDFName.of("PageLabels"), pdf.context.register(pdf.context.obj({
-    Nums: [0, pdf.context.obj({ S: "D", St: start })],
-  })));
-  return Buffer.from(await pdf.save());
-}
 
 /** What a page draws: its content, with each form it shows (a header or a page number) and each
  *  field's appearance (a cover's values) where they stand. */
@@ -890,7 +882,7 @@ describe("Authorities output builder", () => {
   it("makes Federal books continuously numbered, externally linked, and complete", async () => {
     const casePdf = await sourcePdf("Grant", [[400, 500]]);
     const legislationPdf = await sourcePdf("Act", [[500, 600]]);
-    let state = reduceAuthoritiesDraft(draft(casePdf, legislationPdf),
+    const state = reduceAuthoritiesDraft(draft(casePdf, legislationPdf),
       { type: "set-profile", profileId: "federal-court-appeal" });
     if (state.authorities.grant.source.kind !== "attached") throw new Error("missing fixture source");
     state.authorities.grant.source.sources[0].sourceUrl = "https://decisions.scc-csc.ca/scc-csc/scc-csc/en/item/7799/index.do";
@@ -952,7 +944,7 @@ describe("Authorities output builder", () => {
     const decision = await sourcePdf("Decision", [[400, 500]]);
     const english = await sourcePdf("English enactment", [[400, 500]]);
     const french = await sourcePdf("French enactment", [[400, 500]]);
-    let state = reduceAuthoritiesDraft(draft(decision, english),
+    const state = reduceAuthoritiesDraft(draft(decision, english),
       { type: "set-profile", profileId: "federal-court" });
     state.settings.bookRole = "applicant";
     const enactment = state.authorities.fca;

@@ -44,7 +44,7 @@ export const sourceLanguageLabel = (language: AuthoritySourceLanguage) =>
   language === "en" ? "English" : language === "fr" ? "French" : "English and French";
 export const requiresPdf = (state: AuthoritiesProduct["state"], item: AuthorityIdentity) =>
   authorityPdfRequired(state, item, courtRequirements(state));
-export function missingSource(state: AuthoritiesProduct["state"], item: AuthorityIdentity, prepared = false) {
+function missingSource(state: AuthoritiesProduct["state"], item: AuthorityIdentity, prepared = false) {
   const owed = requiresPdf(state, item);
   return !!authoritySourceRequirement(state, item, { completeBookSources: owed,
     bilingualEnactments: owed && !!courtRequirements(state)?.bilingualEnactments }, prepared);
