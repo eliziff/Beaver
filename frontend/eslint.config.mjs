@@ -37,6 +37,32 @@ export default tseslint.config(
         },
     },
     {
+        files: ["src/app/authorities/**/*.{ts,tsx}"],
+        ignores: ["src/app/authorities/**/*.test.{ts,tsx}"],
+        languageOptions: {
+            parserOptions: {
+                projectService: true,
+                tsconfigRootDir: import.meta.dirname,
+            },
+        },
+        rules: {
+            "no-restricted-imports": [
+                "error",
+                {
+                    patterns: [
+                        {
+                            group: ["**/backend/**"],
+                            message: "Frontend Authorities modules must not import backend internals.",
+                        },
+                    ],
+                },
+            ],
+            "react-hooks/exhaustive-deps": "error",
+            "complexity": ["warn", 25],
+            "@typescript-eslint/no-floating-promises": "error",
+        },
+    },
+    {
         files: ["*.config.{js,mjs,mts,ts}", "scripts/**/*.{js,mjs,ts}"],
         languageOptions: { globals: globals.node },
     },

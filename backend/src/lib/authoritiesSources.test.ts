@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { attachAuthoritySource, authoritiesInputPlan, hasBilingualAuthoritySource,
+import { attachAuthoritySource, authoritiesInputPlan,
   type AttachedAuthoritySource, type AuthoritySourceDecision } from "mike/shared/authorities-sources.mjs";
 
 const source = (role: string, language: AttachedAuthoritySource["language"] = "en") => ({

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { authorityProcedure, tabLabel } from "mike/shared/authorities-order.mjs";
+import { authorityProcedure } from "mike/shared/authorities-order.mjs";
 import { createAuthoritiesDraft, decodeAuthoritiesDraft, reduceAuthoritiesDraft,
   type AuthorityIdentity } from "./authoritiesDomain";
 import { decodeAuthoritiesUserAction } from "./authoritiesActionContract";

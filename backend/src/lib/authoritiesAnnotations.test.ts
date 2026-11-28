@@ -1,7 +1,6 @@
 import { structureNative } from './structureNative';
 import { describe, expect, it } from 'vitest';
 import { PDFArray, PDFDict, PDFDocument, PDFHexString, PDFName, PDFNumber, StandardFonts, degrees } from 'pdf-lib';
-import * as pdf from 'pdf-lib';
 import { ANNOTATION_SCHEMA, annotationSetForSource, decodeAnnotationSet, emptyAnnotationSet,
   type PdfAnnotation, type PdfAnnotationSet } from 'mike/shared/pdf-annotations.mjs';
 import { buildAuthorities } from './authoritiesBuild';

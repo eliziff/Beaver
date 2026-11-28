@@ -87,7 +87,7 @@ export function applyAuthoritiesInitialSettings(
   return changed;
 }
 
-export type AttachOptions = { origin?: "manual" | "original" | "reconstructed"; sourceUrl?: string | null; pageCount?: number;
+type AttachOptions = { origin?: "manual" | "original" | "reconstructed"; sourceUrl?: string | null; pageCount?: number;
   pageLabels?: Array<string | null>; pagesNeedingOcr?: number[] };
 export function attachAuthorityPdf(draft: AuthoritiesDraft, authority: AuthorityIdentity,
   binding: WorkProductInput, filename: string, sourceSha256: string, language: AuthoritySourceLanguage, options: AttachOptions = {}) {

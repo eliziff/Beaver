@@ -63,7 +63,7 @@ export const sourceBytes = (file: AuthoritiesRuntimeFile) => Buffer.from(file.by
 export const value = (data: unknown): AuthoritiesRuntimeResult => ({ data });
 export const fileResult = (data: unknown, files: Array<{ role: string; mimeType: string; bytes: Uint8Array; filename?: string }>): AuthoritiesRuntimeResult => ({ data, files });
 /** The authority source a request's PDF is, checked once here, where the page hands the bytes over. */
-export function givenSource(state: AuthoritiesDraft, role: string, bytes: Buffer) {
+function givenSource(state: AuthoritiesDraft, role: string, bytes: Buffer) {
   const authority = Object.values(state.authorities).find(item =>
     attachedAuthoritySources(item.source).some(source => source.bindingRole === role));
   const source = authority && attachedAuthoritySources(authority.source).find(item => item.bindingRole === role);
@@ -78,8 +78,8 @@ export function attachedInput(input: AuthoritiesOperationInput, roleKey: "role" 
   return { state, role, bytes, authority, source, instrument: instrumentReading(authority),
     reference: { documentId: `standalone-authority:${source.sourceSha256}`, versionId: source.sourceSha256, sourceSha256: source.sourceSha256 } };
 }
-export function requiredSource(input: AuthoritiesOperationInput): AuthoritiesRuntimeFile { return input.files?.[0] ?? reject(400, "file is required"); }
-export async function standaloneSource(input: AuthoritiesOperationInput): Promise<Parameters<typeof importStandaloneAuthoritiesFile>[0]> {
+function requiredSource(input: AuthoritiesOperationInput): AuthoritiesRuntimeFile { return input.files?.[0] ?? reject(400, "file is required"); }
+async function standaloneSource(input: AuthoritiesOperationInput): Promise<Parameters<typeof importStandaloneAuthoritiesFile>[0]> {
   const file = requiredSource(input), filename = file.filename, extension = filename.split(".").at(-1)?.toLowerCase();
   const fileType = extension === "pdf" || extension === "docx" ? extension : reject(400, "Add a PDF or Word document");
   const modified = Number(input.modified ?? file.modified);

@@ -458,7 +458,7 @@ export type OwnPdfs = {
   read?: (role: string) => Promise<Blob>;
   relink?: (role: string) => void;
 };
-export type KeptPdf = { filename: string; role: string; issue?: "denied" | "unavailable" };
+type KeptPdf = { filename: string; role: string; issue?: "denied" | "unavailable" };
 const NAME: Record<FrontSlot, string> = { cover: "cover", index: "index" };
 
 /** A step's first choice: the page made here, or a PDF of the user's own in its place. The own PDF's

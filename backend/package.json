@@ -10,6 +10,7 @@
     "dev": "npm exec --offline --no --node-options=--import=../scripts/background-work.mjs -- tsx watch --tsconfig tsconfig.dev.json src/index.ts",
     "build": "npm run build:shared --prefix .. && node --import ../scripts/background-work.mjs scripts/build.mjs",
     "check": "npm exec --offline --no --node-options=--import=../scripts/background-work.mjs -- tsc -p tsconfig.check.json",
+    "lint": "eslint",
     "start": "node dist/supervisor.js",
     "start:authorities": "node dist/authoritiesStandalone.js",
     "start:mcp": "node --env-file-if-exists=.env dist/mcpServer.js",
