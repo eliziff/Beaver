@@ -367,7 +367,7 @@ pub(crate) struct Compared {
 }
 
 /// A Word document the assistant's text ops were written into, with each op's report.
-#[cfg(feature = "docx")]
+#[cfg(all(feature = "docx", feature = "beaver"))]
 #[derive(Serialize)]
 #[cfg_attr(feature = "binding-types", derive(ts_rs::TS))]
 pub(crate) struct TextOpsWritten {
@@ -582,7 +582,7 @@ operations! { progress;
     /// Writes into a Word document's units as the reading read them (`units`, each with its reviewed text): each
     /// write's span replaced as a tracked change by `author`, highlighted, or linked; a write the document no longer
     /// holds, or that crosses a tab, a break or a field, is left out and said to be.
-    #[cfg(feature = "docx")]
+    #[cfg(all(feature = "docx", feature = "beaver"))]
     off "docxWriteSpans" (bytes: Bytes, units: Vec<legal_pdf_language::DocxUnit>, writes: Vec<legal_pdf_language::DocxSpanWrite>, author: String) -> DocxWritten {
         docx_written(legal_pdf_language::write_docx_spans(&bytes, &units, &writes, &author).map_err(|error| error.to_string())?)
     }
@@ -618,7 +618,7 @@ operations! { progress;
     }
     /// Deterministic text ops (case, find and replace, spacing, quotes, dashes, ellipses, spelling flags) run on their
     /// scopes of the accepted text, each change written as its own edit by `author`; with each op's report.
-    #[cfg(feature = "docx")]
+    #[cfg(all(feature = "docx", feature = "beaver"))]
     off "docxTextOps" (bytes: Bytes, ops: Vec<legal_pdf_language::TextOpRequest>, author: String, mode: legal_pdf_language::EditMode) -> TextOpsWritten {
         let mut applied = legal_pdf_language::apply_text_ops(&bytes, &ops, &author, mode).map_err(|error| error.to_string())?;
         TextOpsWritten { bytes: Buffer(std::mem::take(&mut applied.edits.bytes)), applied }
@@ -1028,6 +1028,7 @@ operations! { progress;
     now "searchQuery" (query: String, columns: Option<Vec<String>>) -> legal_structure_features::search_query::SearchQuery {
         legal_structure_features::search_query::compile(&query, columns.as_deref())
     }
+    #[cfg(feature = "beaver")]
     now "renderCitedBlocks" (blocks: Vec<legal_structure_features::CitedBlock>) -> String {
         legal_structure_features::render_cited_blocks(&blocks)
     }
@@ -1050,15 +1051,18 @@ operations! { progress;
     }
     /// The one sequence diff (difflib's matching blocks, no junk): each run of `left` and `right` as equal, replaced,
     /// deleted or inserted, by index into each.
+    #[cfg(feature = "beaver")]
     now "sequenceOpcodes" (left: Vec<String>, right: Vec<String>) -> Vec<(&str, usize, usize, usize, usize)> {
         legal_structure_features::sequence_opcodes(&left, &right)
     }
     /// The fewest changed characters that turn `text` into `target`, as [start, length, replacement] edits in UTF-16
     /// (the ALR macro's plan; past its 200-character cutoff, the sequence diff's characters).
+    #[cfg(feature = "beaver")]
     now "characterPlan" (text: String, target: String) -> Vec<(usize, usize, String)> {
         legal_structure_features::character_plan(&text, &target)
     }
     /// `text` (at `base`) as [start, end, edited] runs marking what a character plan changes.
+    #[cfg(feature = "beaver")]
     now "highlightRuns" (text: String, plan: Vec<(usize, usize, String)>, base: Option<usize>) -> Vec<(usize, usize, bool)> {
         legal_structure_features::highlight_runs(&text, &plan, base.unwrap_or(0))
     }
