@@ -269,12 +269,16 @@ const parsedAuthority = (match: CitationOccurrence, key: string): AuthorityIdent
   source: { kind: "unresolved" }, scanOnly: true,
 });
 
+function trimBounds(text: string, start: number, end: number) {
+  while (start < end && /\s/u.test(text[start])) start += 1;
+  while (end > start && /\s/u.test(text[end - 1])) end -= 1;
+  return { start, end };
+}
+
 function manualOccurrence(draft: AuthoritiesDraft, unit: AuthoritiesDraft["units"][number],
-  start: number, end: number, donors: AuthorityOccurrence[], sources: CitationServices) {
-  while (start < end && /\s/u.test(unit.text[start])) start += 1;
-  while (end > start && /\s/u.test(unit.text[end - 1])) end -= 1;
-  if (start >= end) throw new ApplicationError(400,
-    "The edit must leave citation text on both sides");
+  rawStart: number, rawEnd: number, donors: AuthorityOccurrence[], sources: CitationServices) {
+  const { start, end } = trimBounds(unit.text, rawStart, rawEnd);
+  if (start >= end) throw new ApplicationError(400, "The edit must leave citation text on both sides");
   const text = unit.text.slice(start, end);
   const matches = sources.occurrences(text, start), match = matches.length === 1 ? matches[0] : null;
   const key = match ? lookupKey(sources, match.spans.coreSpan.text) : "";
@@ -344,15 +348,21 @@ function referenceTargets(draft: AuthoritiesDraft, references: AuthorityOccurren
   }));
 }
 
-function trimmedRange(unit: AuthoritiesDraft["units"][number], start: number, end: number) {
-  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) ||
-      start < 0 || end <= start || end > unit.text.length) {
+function trimmedRange(unit: AuthoritiesDraft["units"][number], rawStart: number, rawEnd: number) {
+  if (!Number.isSafeInteger(rawStart) || !Number.isSafeInteger(rawEnd) ||
+      rawStart < 0 || rawEnd <= rawStart || rawEnd > unit.text.length) {
     throw new ApplicationError(400, "Select text inside this citation unit");
   }
-  while (start < end && /\s/u.test(unit.text[start])) start += 1;
-  while (end > start && /\s/u.test(unit.text[end - 1])) end -= 1;
+  const { start, end } = trimBounds(unit.text, rawStart, rawEnd);
   if (start === end) throw new ApplicationError(400, "Select citation text");
   return { start, end, text: unit.text.slice(start, end) };
+}
+
+function copyPinpoints(target: AuthorityOccurrence, source: Pick<AuthorityOccurrence, "pinpoints" | "pinpointSpan" | "pinpointPhrase" | "pinpointManual">) {
+  Object.assign(target, { pinpoints: structuredClone(source.pinpoints), pinpointSpan: source.pinpointSpan ?? null },
+    source.pinpointManual && { pinpointManual: source.pinpointManual });
+  if (source.pinpointPhrase) target.pinpointPhrase = source.pinpointPhrase;
+  else delete target.pinpointPhrase;
 }
 
 function selectedRange(draft: AuthoritiesDraft, occurrenceId: string, start: number, end: number) {
@@ -473,10 +483,10 @@ function correctOccurrenceSpan(draft: AuthoritiesDraft,
   occurrence.evidenceIds = evidenceIds;
   occurrence.authoritySpan = { start: selected.start, end: selected.end, text: selected.text };
   // The pinpoints stay the citation's wherever they lie; the range is the authority alone.
-  occurrence.pinpointSpan = previousPinpoint?.span ?? null;
-  occurrence.pinpoints = previousPinpoint?.values ?? [];
-  if (previousPinpoint?.phrase) occurrence.pinpointPhrase = previousPinpoint.phrase;
-  else delete occurrence.pinpointPhrase;
+  copyPinpoints(occurrence, {
+    pinpointSpan: previousPinpoint?.span ?? null, pinpoints: previousPinpoint?.values ?? [],
+    pinpointPhrase: previousPinpoint?.phrase, pinpointManual: occurrence.pinpointManual,
+  });
   Object.assign(occurrence, basis, { text: selected.unit.text.slice(basis.start, basis.end) });
   editor.apply({ type: "replace-occurrences", occurrenceIds: [occurrence.id, ...absorbedIds], replacements: [occurrence] });
   removeUnusedDetections(editor, donors, occurrence.authorityId);
@@ -539,12 +549,11 @@ function setCitationRange(draft: AuthoritiesDraft,
   const donors = selected.unit.occurrenceIds.map(id => draft.occurrences[id])
     .filter(item => item.id === action.occurrenceId || intersects(selected.start, selected.end, item));
   const replacement = manualOccurrence(draft, selected.unit, selected.start, selected.end, donors, sources);
-  const { pinpointSpan, pinpointPhrase, pinpoints, pinpointManual } = selected.occurrence, next = replacement.occurrence;
+  const { pinpoints, pinpointSpan } = selected.occurrence, next = replacement.occurrence;
   next.id = selected.occurrence.id;
-  if ((pinpointManual || !next.pinpoints.length) && ![pinpointSpan, ...pinpoints.filter(placed)]
+  if ((selected.occurrence.pinpointManual || !next.pinpoints.length) && ![pinpointSpan, ...pinpoints.filter(placed)]
     .some((span) => span && intersects(span.start, span.end, next.authoritySpan))) {
-    Object.assign(next, { pinpoints: structuredClone(pinpoints), pinpointSpan }, pinpointManual && { pinpointManual });
-    if (pinpointPhrase) next.pinpointPhrase = pinpointPhrase; else delete next.pinpointPhrase;
+    copyPinpoints(next, selected.occurrence);
   }
   const replacements = [replacement];
   for (const donor of donors) {

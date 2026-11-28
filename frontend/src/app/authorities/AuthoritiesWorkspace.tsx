@@ -18,7 +18,7 @@ import { openPdfAhead } from "@/app/components/shared/views/PdfCanvas";
 import { scannedPdfs, useSourceOcr } from "./sourceOcr";
 import type { AuthoritiesBookSlot, AuthoritiesFile, AuthoritiesHost, AuthoritiesSourceIssue } from "./host";
 import type { AuthoritiesAction, AuthoritiesBuildReceipt, AuthoritiesBuildSettings, AuthoritiesProduct,
-  AuthoritiesDiscrepancy, AuthoritiesDiscrepancyRequest, AuthorityIdentity } from "./types";
+  AuthoritiesDiscrepancy, AuthoritiesDiscrepancyRequest, AuthorityIdentity, AuthorityOccurrence } from "./types";
 import { authorityProcedure } from "../../../../shared/authorities-order.mjs";
 import { canonicalJson } from "../../../../shared/canonical-json.mjs";
 import { AuthoritiesHighlights } from "./AuthoritiesHighlightEditor";
@@ -69,8 +69,70 @@ function undoStep(before: AuthoritiesProduct, after: AuthoritiesProduct, action:
     { type: "set-pinpoints", occurrenceId, pinpoints: pinpointEdit(placedPins(was)), manual: !!was.pinpointManual }]);
 }
 
-type Opening = { kind: "settled" } | { kind: "reading"; blank: boolean };
-const SETTLED: Opening = { kind: "settled" };
+function previewEdit(product: AuthoritiesProduct, action: AuthoritiesAction): AuthoritiesProduct | null {
+  const state = product.state, occurrences = { ...state.occurrences };
+  if (action.type === "set-settings" && action.settings.sourceMode === undefined)
+    return { ...product, state: { ...state, settings: { ...state.settings, ...action.settings } } };
+  if (action.type === "set-document-output") return { ...product, state: { ...state, insertIntoDocument: action.enabled } };
+  if (action.type === "set-output-mode") return { ...product, state: { ...state, outputMode: action.outputMode } };
+  if (action.type === "set-authority-excerpt") {
+    const authority = state.authorities[action.authorityId];
+    return authority ? { ...product, state: { ...state, authorities: { ...state.authorities,
+      [authority.id]: { ...authority, excerpt: action.excerpt } } } } : null;
+  }
+  const item = "occurrenceId" in action ? occurrences[action.occurrenceId] : undefined;
+  const unitId = action.type === "add-occurrence" ? action.unitId : action.type === "restore-occurrence"
+    ? state.dismissedOccurrences?.[action.occurrenceId]?.occurrence.unitId : item?.unitId;
+  const unit = state.units.find(({ id }) => id === unitId);
+  if (!unit || action.type !== "add-occurrence" && action.type !== "restore-occurrence" && !item) return null;
+  let ids = [...unit.occurrenceIds], dismissed = state.dismissedOccurrences;
+  const cite = (rawStart: number, rawEnd: number, base?: AuthorityOccurrence): AuthorityOccurrence => {
+    let start = rawStart, end = rawEnd;
+    while (start < end && /\s/u.test(unit.text[start])) start += 1;
+    while (end > start && /\s/u.test(unit.text[end - 1])) end -= 1;
+    const span = { start, end, text: unit.text.slice(start, end) };
+    return { kind: "other", citation: span.text, authorityId: null, reference: null, evidenceIds: [], reviewed: true,
+      sourceTextSha256: ids.map((id) => occurrences[id]?.sourceTextSha256).find(Boolean) ?? "", pinpointSpan: null,
+      pinpoints: [], ...base, id: base?.id ?? `${unit.id}:manual:${start}:${end}`, unitId: unit.id, ...span,
+      localOrdinal: start, authoritySpan: span, coreSpan: span };
+  };
+  const put = (...items: AuthorityOccurrence[]) => items.forEach((next) => { occurrences[next.id] = next; ids.push(next.id); });
+  const drop = (...gone: string[]) => { gone.forEach((id) => delete occurrences[id]); ids = ids.filter((id) => !gone.includes(id)); };
+  if (action.type === "add-occurrence") put(cite(action.start, action.end));
+  else if (action.type === "set-citation-range") {
+    const next = cite(action.start, action.end, item);
+    for (const id of ids) {
+      const other = occurrences[id];
+      if (id === item!.id || !other || !overlap(other, next)) continue;
+      drop(id);
+      for (const [start, end] of [[other.start, next.start], [next.end, other.end]])
+        if (start < end && unit.text.slice(start, end).trim()) put(cite(start, end, { ...other, id: `${other.id}:${start}` }));
+    }
+    occurrences[next.id] = next;
+  } else if (action.type === "remove-occurrence") {
+    drop(item!.id); dismissed = { ...dismissed, [item!.id]: { occurrence: item!, authority: null } };
+  } else if (action.type === "restore-occurrence") {
+    const saved = dismissed?.[action.occurrenceId];
+    if (!saved) return null;
+    put(saved.occurrence); dismissed = { ...dismissed }; delete dismissed[action.occurrenceId];
+  } else if (action.type === "set-pinpoints") {
+    const known = action.pinpoints.map(({ start, end, kind }) => {
+      const pin = item!.pinpoints.find((other) => other.start === start && other.end === end);
+      return pin ? { ...pin, kind: kind ?? pin.kind } : { kind: kind ?? "", text: unit.text.slice(start, end), start, end };
+    }).sort((a, b) => a.start! - b.start!);
+    const span = known.length ? { start: known[0].start!, end: known.at(-1)!.end! } : null;
+    const { pinpointManual: _m, ...base } = item!;
+    occurrences[item!.id] = { ...base, pinpoints: known, ...(action.manual !== false && { pinpointManual: true as const }),
+      pinpointSpan: span && { ...span, text: unit.text.slice(span.start, span.end) } };
+  } else if (action.type === "set-reference") {
+    occurrences[item!.id] = { ...item!, kind: "reference", reference: action.reference,
+      authorityId: action.reference?.targetAuthorityId ?? null };
+  } else return null;
+  const units = state.units.map((u) => u.id === unit.id
+    ? { ...u, occurrenceIds: ids.sort((a, b) => occurrences[a].start - occurrences[b].start) } : u);
+  return { ...product, state: { ...state, units, occurrences, dismissedOccurrences: dismissed } };
+}
+
 const NO_WORK: GatherWork = { kind: "idle" };
 const working = (label: string): GatherWork => ({ kind: "working", label });
 type DiscrepancyHandler = (finding: Finding, action: AuthoritiesDiscrepancyRequest, done: () => void) => void;
@@ -110,9 +172,8 @@ export function AuthoritiesWorkspace({ host, headerActions, onDraftChange, initi
   onInitialConsumed?: () => void;
 }) {
   const requested = initialDraftId ?? "";
-  const [opening, setOpening, latestOpening] = useMachine(toValue<Opening>,
-    (): Opening => requested ? { kind: "reading", blank: true } : SETTLED);
-  const loading = opening.kind === "reading" && opening.blank;
+  const [loading, setLoading] = useState(!!requested);
+  const openingRequest = useRef(0);
   const [tab, setTab] = useState<WorkspaceTab>("automatic");
   const tabRef = useRef(tab);
   tabRef.current = tab;
@@ -166,12 +227,18 @@ export function AuthoritiesWorkspace({ host, headerActions, onDraftChange, initi
   const reviewRequest = useRef<AbortController | null>(null);
   const inspectionRequest = useRef(0), relinked = useRef(new Set<string>());
   const history = useRef<{ done: UndoStep[]; undone: UndoStep[] }>({ done: [], undone: [] });
+  const saving = useRef<AuthoritiesAction[]>([]);
+  const [preview, setPreview] = useState<AuthoritiesProduct>();
   const modeDrafts = useRef<{ automatic?: string; manual?: string }>({});
+
+  const applyPending = (base: AuthoritiesProduct) => saving.current.reduce(
+    (product, item) => previewEdit(product, item) ?? product, base);
 
   const adopt = useCallback((next?: AuthoritiesProduct, navigate = false, preserveTab = false) => {
     const current = draftRef.current;
     if (!navigate && (!next || current?.id !== next.id || next.revision < current.revision)) return false;
     if (navigate) {
+      saving.current = [];
       history.current = { done: [], undone: [] };
       reviewRequest.current?.abort(); reviewRequest.current = null; setReview(undefined);
       setFindingId(""); setViewedStep(undefined);
@@ -182,8 +249,11 @@ export function AuthoritiesWorkspace({ host, headerActions, onDraftChange, initi
       setSelectedId(orderedOccurrences(next)[0]?.id ?? "");
       setFailure(undefined); setMessage("");
       setBuildLinks(undefined);
+    } else if (current && next && current.id === next.id && current.state.stage !== next.state.stage) {
+      setViewedStep((prev) => prev?.key === `${next.id}:${next.state.stage}` ? prev : undefined);
     }
     draftRef.current = next; setDraft(next);
+    setPreview(next && saving.current.length ? applyPending(next) : undefined);
     if (next) {
       const mode = draftMode(next);
       modeDrafts.current[mode] = next.id;
@@ -204,31 +274,31 @@ export function AuthoritiesWorkspace({ host, headerActions, onDraftChange, initi
   }
 
   const load = useCallback(async (id: string, preserveTab = false, remembered = false) => {
-    const request: Opening = { kind: "reading", blank: !draftRef.current };
-    setOpening(request);
+    const request = ++openingRequest.current;
+    if (!draftRef.current) setLoading(true);
     try {
       const next = await host.drafts.get<AuthoritiesProduct["state"]>(id);
       if (next.kind !== "authorities") throw new Error("This is not an Authorities draft.");
-      if (request !== latestOpening.current || draftRef.current?.id === next.id &&
-          draftRef.current.revision > next.revision) return;
+      if (request !== openingRequest.current || draftRef.current?.id === next.id && draftRef.current.revision > next.revision) return;
       adopt(next, true, preserveTab);
     } catch (caught) {
-      if (request === latestOpening.current) {
+      if (request === openingRequest.current) {
         setFailure({ text: errorText(caught) });
         if (remembered && localStorage.getItem(lastDraftKey(projectId, host.mode)) === id)
           localStorage.removeItem(lastDraftKey(projectId, host.mode));
       }
-    } finally { if (request === latestOpening.current) setOpening(SETTLED); }
-  }, [host, adopt, projectId, setOpening, latestOpening]);
+    } finally { if (request === openingRequest.current) setLoading(false); }
+  }, [host, adopt, projectId]);
 
   const newDraft = useCallback((forget = true) => {
-    setOpening(SETTLED);
+    openingRequest.current += 1;
+    setLoading(false);
     if (forget) {
       if (draftRef.current) delete modeDrafts.current[draftMode(draftRef.current)];
       localStorage.removeItem(lastDraftKey(projectId, host.mode));
     }
     adopt(undefined, true);
-  }, [adopt, projectId, host.mode, setOpening]);
+  }, [adopt, projectId, host.mode]);
 
   useEffect(() => {
     let active = true;
@@ -265,8 +335,8 @@ export function AuthoritiesWorkspace({ host, headerActions, onDraftChange, initi
   }, [requested, projectId, adopt, load]);
 
   useEffect(() => {
-    onDraftChange?.(draft, !!draft && !busy);
-  }, [draft, busy, onDraftChange]);
+    onDraftChange?.(draft, !!draft && !busy && !preview);
+  }, [draft, busy, preview, onDraftChange]);
   useEffect(() => localStorage.setItem(PREFERENCES, JSON.stringify(preferences)), [preferences]);
   useEffect(() => () => {
     const running = latestWork.current;
@@ -278,11 +348,11 @@ export function AuthoritiesWorkspace({ host, headerActions, onDraftChange, initi
   const sourceKey = useMemo(() => sourceIssueKey(draft), [draft]);
   const [idle, setIdle] = useState<AuthoritiesProduct>();
   useEffect(() => {
-    if (!draft || idle === draft) return;
+    if (!draft || preview || idle === draft) return;
     if (idle?.id !== draft.id) { setIdle(draft); return; }
     const timer = setTimeout(() => setIdle(draft), 1500);
     return () => clearTimeout(timer);
-  }, [draft, idle]);
+  }, [draft, preview, idle]);
   const settled = idle && idle.id === draftId ? idle : undefined;
   const citationKey = useMemo(() => settled ? canonicalJson([
     settled.state.authorityOrder.map(id => {
@@ -394,18 +464,19 @@ export function AuthoritiesWorkspace({ host, headerActions, onDraftChange, initi
         (caught) => setFailure({ text: errorText(caught) }));
   }, [draftId, refreshToken, host, adopt]);
 
-  const occurrences = useMemo(() => orderedOccurrences(draft), [draft]);
+  const shown = preview ?? draft;
+  const occurrences = useMemo(() => orderedOccurrences(shown), [shown]);
   const currentReview = review && draft && review.id === draft.id && review.key === reviewKey ? review : undefined;
   const discrepancies = useMemo(() => currentReview?.items ?? [], [currentReview]);
   const quoteFindings = useMemo(() => review && review.id === draftId ? review.items : [], [review, draftId]);
-  const findings = useMemo(() => allFindings(draft, app?.review === false ? [] : quoteFindings), [draft, quoteFindings, app?.review]);
-  const openFindings = useMemo(() => allFindings(draft, discrepancies), [draft, discrepancies]);
+  const findings = useMemo(() => allFindings(shown, app?.review === false ? [] : quoteFindings), [shown, quoteFindings, app?.review]);
+  const openFindings = useMemo(() => allFindings(shown, discrepancies), [shown, discrepancies]);
   const selected = occurrences.find(({ id }) => id === selectedId) ?? occurrences[0];
   const selectedRef = useRef(selected?.id);
   selectedRef.current = selected?.id;
   useEffect(() => { if (!selected) onFocusChange?.(); }, [selected, onFocusChange]);
-  const authorities = useMemo(() => draft ? authorityPlan.map(({ id }) => draft.state.authorities[id]) : [],
-    [draft, authorityPlan]);
+  const authorities = useMemo(() => shown ? authorityPlan.map(({ id }) => shown.state.authorities[id]) : [],
+    [shown, authorityPlan]);
   const authorityTabs = useMemo(() => new Map(authorityPlan.map(({ id, tab }) => [id, tab])), [authorityPlan]);
   const authorityGroups = useMemo(() => new Map(authorityPlan.map(({ id, group }) => [id, group])), [authorityPlan]);
   const importedRole = draft?.state.import.kind === "document" ? draft.state.import.bindingRole : undefined;
@@ -463,19 +534,31 @@ export function AuthoritiesWorkspace({ host, headerActions, onDraftChange, initi
   function change(action: AuthoritiesAction, done?: Parameters<ActionHandler>[1], failed?: () => void, replayed = false) {
     const targetId = draftRef.current?.id;
     if (!targetId) return;
-    const blocking = action.type !== "rename-authority";
+    const viewNow = applyPending(draftRef.current!), view = previewEdit(viewNow, action);
+    const blocking = !view && action.type !== "rename-authority";
     if (blocking) setHeld((current) => ({ ...current, changes: current.changes + 1 }));
-    const before = draftRef.current!, from = selectedRef.current;
-    void host.act(targetId, action).then(async (next) => {
+    const from = selectedRef.current;
+    if (view) {
+      saving.current = [...saving.current, action];
       if (!replayed) {
+        const step = undoStep(viewNow, view, action);
+        if (step) { step.from = from; history.current = { done: [...history.current.done, step], undone: [] }; }
+      }
+      setPreview(view); carryOn(action, viewNow, view); void done?.(view);
+    }
+    const before = draftRef.current!;
+    void host.act(targetId, action).then(async (next) => {
+      if (view) {
+        saving.current = saving.current.filter((item) => item !== action);
+      } else if (!replayed) {
         const step = undoStep(before, next, action);
         if (step) { step.from = from; history.current = { done: [...history.current.done, step], undone: [] }; }
       }
       if (!adopt(next)) return;
       setFailure(undefined);
-      carryOn(action, before, next);
-      await done?.(next);
+      if (!view) { carryOn(action, before, next); await done?.(next); }
     }, (caught) => {
+      if (view) { saving.current = saving.current.filter((item) => item !== action); adopt(draftRef.current); }
       setFailure({ text: errorText(caught) }); failed?.();
     }).finally(() => { if (blocking) setHeld((held) => ({ ...held, changes: held.changes - 1 })); });
   }
@@ -486,13 +569,11 @@ export function AuthoritiesWorkspace({ host, headerActions, onDraftChange, initi
     history.current = back
       ? { done: done.slice(0, -1), undone: [...undone, step] }
       : { done: [...done, step], undone: undone.slice(0, -1) };
-    const order = orderedOccurrences(draftRef.current).map(({ id }) => id);
-    const actions = back ? step.undo : step.redo;
-    actions.forEach((action, index) => change(action, index === actions.length - 1 ? (next) => {
-      const now = new Set(orderedOccurrences(next).map(({ id }) => id)), at = order.indexOf(step.target);
-      setSelectedId([step.target, step.from, ...order.slice(at + 1), ...order.slice(0, Math.max(0, at)).reverse()]
-        .find((id) => id && now.has(id)) ?? "");
-    } : undefined, undefined, true));
+    const order = orderedOccurrences(applyPending(draftRef.current)).map(({ id }) => id);
+    for (const action of back ? step.undo : step.redo) change(action, undefined, undefined, true);
+    const now = new Set(orderedOccurrences(applyPending(draftRef.current)).map(({ id }) => id)), at = order.indexOf(step.target);
+    setSelectedId([step.target, step.from, ...order.slice(at + 1), ...order.slice(0, Math.max(0, at)).reverse()]
+      .find((id) => id && now.has(id)) ?? "");
     return true;
   };
 
@@ -625,7 +706,7 @@ export function AuthoritiesWorkspace({ host, headerActions, onDraftChange, initi
     void host.readSourceText?.(current, role).then((recognizedText) => shownPreview({ recognizedText }), () => {});
   }
 
-  const copies = useSourceCopies(host, draft, draft, stage === "sources" || stage === "highlights");
+  const copies = useSourceCopies(host, draft, shown, stage === "sources" || stage === "highlights");
 
   const steps = STEPS.filter(({ value }) => (value !== "citations" || draft?.state.import.kind !== "manual") &&
     (!app || value in app.steps))
@@ -653,26 +734,10 @@ export function AuthoritiesWorkspace({ host, headerActions, onDraftChange, initi
     onLibrary: attachLibraryAvailable ? (slot) => setDialog({ kind: "library", target: { kind: "book", slot } }) : undefined,
     onSelected: (slot, selected) => gather.attachBookFiles(slot, [selected]),
   };
-  const buildPanel = draft && stage === "build" && (app ? app.build({
-    draft, busy, onDownload: download,
-    onBuilt: (next) => adopt(next), onError: (text) => setFailure({ text }),
-  }) : <BuildPanel host={host} draft={draft} busy={busy} building={building}
-    tabs={authorityPlan.filter(({ tab }) => tab !== "Not reproduced").length}
-    missing={missingPdfs.length} finding={gather.finding} onReview={() => setDialog({ kind: "missing", before: "review" })}
-    progress={building ? message : ""} convertsWord={convertsWord}
-    jurisdictionOrder={jurisdictionOrder}
-    linkWarnings={buildLinks?.draftId === draft.id && buildLinks.revision === draft.revision ? buildLinks.warnings : undefined}
-    onAction={act} sourceIssues={sourceIssues}
-    onRelink={gather.relinkSource}
-    files={bookFiles} sourceLabel={sourceLabel} onBuild={() => build()} onCancel={() => { if (work.kind === "building") work.request.abort(); }}
-    onDownload={download} />);
-  const highlightPanel = draft && stage === "highlights" && <AuthoritiesHighlights key={draft.id} product={draft}
-    tabs={authorityTabs} busy={busy} host={host} ocr={ocr} onAction={act} onSaved={adopt} />;
-
   const notes = useMemo(() => {
-    const units = draft?.state.units ?? [], labels = noteLabels(units);
+    const units = shown?.state.units ?? [], labels = noteLabels(units);
     return new Map(units.flatMap((unit) => unit.footnoteId === null ? [] : [[String(unit.footnoteId), labels.get(unit.id)]]));
-  }, [draft]);
+  }, [shown]);
   const [revealed, setRevealed] = useState(0);
   const openFinding = (id: string) => {
     if (!findingId) findingTrigger.current = document.activeElement as HTMLElement;
@@ -680,23 +745,6 @@ export function AuthoritiesWorkspace({ host, headerActions, onDraftChange, initi
     const occurrence = [...openFindings, ...findings].find((finding) => finding.id === id)?.occurrenceId;
     if (occurrence && occurrences.some((item) => item.id === occurrence)) setSelectedId(occurrence);
   };
-  const quotationReview = draft && findingId &&
-    <QuotationReview items={currentReview ? openFindings : undefined} checked={currentReview?.key}
-      note={(id) => notes.get(String(id)) ?? String(id)} currentId={findingId}
-      sourceName={(id) => {
-        const authority = draft?.state.authorities[id];
-        return authority ? [authority.name, authority.citation].filter(Boolean).join(", ") : "";
-      }}
-      busy={busy || !currentReview} error={error || currentReview?.error} onSelect={openFinding}
-      onOpenSource={host.readSource ? (finding: AuthoritiesDiscrepancy) => {
-        const source = draftRef.current?.state.authorities[finding.authorityId]?.source;
-        const role = source?.kind === "attached" ? source.sources[0]?.bindingRole : undefined;
-        if (role) openSource(role, (finding.found ?? finding.cited).text);
-      } : undefined}
-      onResolve={host.resolveDiscrepancy ? resolveDiscrepancy : undefined}
-      onUndo={host.resolveDiscrepancy ? (finding, done) => resolveDiscrepancy(finding, "reopen", done) : undefined}
-      onDone={() => setFindingId("")} />;
-
   const sourced = !!draft && draft.state.import.kind === "document", recognition = host.recognitionAvailable !== false;
   const sourceSettings = draft && !app?.sourceSettings && (sourced || recognition) && <SourceChoices settings={draft.state.settings}
     sources={sourced} recognition={recognition}
@@ -709,32 +757,29 @@ export function AuthoritiesWorkspace({ host, headerActions, onDraftChange, initi
   }, [draft?.id, draft?.state.settings.sourceMode, draft?.state.settings.scannedPdfPolicy, busy, app?.sourceSettings]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const reviewable = !!draft && tab !== "drafts" && draft.state.import.kind === "document";
-  const reviewing = reviewable && stage === "citations";
-  const citationsVisible = reviewing && !findingId;
+  const reviewing = reviewable && stage === "citations", citationsVisible = reviewing && !findingId;
   const [reviewed, setReviewed] = useState("");
   useEffect(() => { if (reviewing && draft && reviewed !== draft.id) setReviewed(draft.id); }, [reviewing, draft, reviewed]);
 
-  const stepNext = app?.embedded ? app.embedded.onNext : reviewing ? () => reached === "citations" ? gather.findSources() : viewStep("sources")
+  const stepNext = app?.embedded ? app.embedded.onNext : reviewing ? () => reached === "citations" || !!preview ? gather.findSources() : viewStep("sources")
     : stage === "sources" ? () => advance(app ? "build" : "highlights")
       : stage === "highlights" ? () => advance("build") : undefined;
   const stepping = !!draft && tab !== "drafts";
-  const sections = <TabList value={tab} onValueChange={changeTab} options={TABS}
-    ariaLabel="Authorities sections" variant="dock" panelId="authorities-panel"
-    className="min-h-0 border-0 bg-transparent px-0 py-0 sm:px-0 max-[22rem]:[&_.tab-list]:justify-between max-[22rem]:[&_.tab-list]:gap-0 max-[22rem]:[&_[role=tab]]:px-1" />;
-  const statusLine = <Status busy={busy} inline={!!draft && tab !== "drafts"}
+  const statusLine = <Status busy={busy} inline={stepping}
     busyText={busyText} status={status} error={!!(error || (!message && reviewError))} />;
   const stepActions = <>{statusLine}
     {importedRole && host.relinkSource && (relinkable(importedIssue) || briefMoved) && <Button type="button"
       variant="outline" className="h-9 border-gray-400" disabled={busy}
       onClick={() => gather.relinkSource(importedRole)}><FilePlus2 />
       {briefMoved ? "Reconnect" : "Allow file access"}</Button>}
-    <StepProgress label={work.kind === "searching" && work.note || stepOperation}
-      error={stepError} className="min-w-0" />
+    <StepProgress label={work.kind === "searching" && work.note || stepOperation} error={stepError} className="min-w-0" />
     <Button className={cn("h-9", !stepNext && "invisible")} aria-hidden={!stepNext || undefined}
       tabIndex={stepNext ? undefined : -1} disabled={busy || !stepNext}
       onClick={stepNext}>Next<ChevronRight /></Button></>;
-  const headerControls = app?.close ? headerActions : <>{sections}<Button type="button" variant="outline"
-    className="h-9 border-gray-400" disabled={!draft || busy || locked} title={draft ? undefined : "No draft is open"}
+  const headerControls = app?.close ? headerActions : <><TabList value={tab} onValueChange={changeTab} options={TABS}
+    ariaLabel="Authorities sections" variant="dock" panelId="authorities-panel"
+    className="min-h-0 border-0 bg-transparent px-0 py-0 sm:px-0 max-[22rem]:[&_.tab-list]:justify-between max-[22rem]:[&_.tab-list]:gap-0 max-[22rem]:[&_[role=tab]]:px-1" /><Button
+    type="button" variant="outline" className="h-9 border-gray-400" disabled={!draft || busy || locked} title={draft ? undefined : "No draft is open"}
     onClick={() => newDraft()}><Plus /> New</Button>{headerActions}{host.outputFolder && <Button type="button"
       variant="outline" aria-label="Settings" className="h-9 w-9 shrink-0 border-gray-400 px-0 sm:w-auto sm:px-4"
       disabled={busy || locked} onClick={() => setDialog({ kind: "settings" })}>
@@ -789,7 +834,7 @@ export function AuthoritiesWorkspace({ host, headerActions, onDraftChange, initi
                     {...app?.embedded ? { "aria-label": app.steps[stage] ?? stage }
                       : { "aria-labelledby": `authorities-step-tab-${steps.findIndex(({ value }) => value === stage)}` }}>
                     {!reviewing && <div className="mx-auto max-w-[56rem] [&>*:first-child]:mt-2">
-                      {stage === "sources" && <><Sources key={draft.id} draft={draft} occurrences={occurrences} finding={gather.finding || !!app?.embedded?.finding}
+                      {stage === "sources" && <><Sources key={draft.id} draft={shown!} occurrences={occurrences} finding={gather.finding || !!app?.embedded?.finding}
                         citedIn={app?.citedIn} ocr={ocr} settings={sourceSettings}
                         authorities={authorities} tabs={app ? NO_TABS : authorityTabs} groups={authorityGroups} busy={busy}
                         sourceIssues={sourceIssues} copies={copies} sourceLabel={sourceLabel} watchedFolder={gather.watchedFolder}
@@ -806,18 +851,40 @@ export function AuthoritiesWorkspace({ host, headerActions, onDraftChange, initi
                         } : {})} />
                         {host.recognitionAvailable === false && scannedSources.length > 0 &&
                           <p className="mt-3 text-sm text-gray-700">Text recognition isn’t available here, so scanned pages stay as images.</p>}</>}
-                      {highlightPanel}
-                      {buildPanel}
+                      {draft && stage === "highlights" && <AuthoritiesHighlights key={draft.id} product={draft}
+                        tabs={authorityTabs} busy={busy} host={host} ocr={ocr} onAction={act} onSaved={adopt} />}
+                      {draft && stage === "build" && (app ? app.build({
+                        draft: shown!, busy, onDownload: download, onBuilt: (next) => adopt(next), onError: (text) => setFailure({ text }),
+                      }) : <BuildPanel host={host} draft={shown!} busy={busy} building={building}
+                        tabs={authorityPlan.filter(({ tab }) => tab !== "Not reproduced").length}
+                        missing={missingPdfs.length} finding={gather.finding} onReview={() => setDialog({ kind: "missing", before: "review" })}
+                        progress={building ? message : ""} convertsWord={convertsWord} jurisdictionOrder={jurisdictionOrder}
+                        linkWarnings={buildLinks?.draftId === draft.id && buildLinks.revision === draft.revision ? buildLinks.warnings : undefined}
+                        onAction={act} sourceIssues={sourceIssues} onRelink={gather.relinkSource}
+                        files={bookFiles} sourceLabel={sourceLabel} onBuild={() => build()} onCancel={() => { if (work.kind === "building") work.request.abort(); }}
+                        onDownload={download} />)}
                     </div>}
                     {reviewable && (reviewed === draft.id || reviewing) && <div inert={!citationsVisible} aria-hidden={!citationsVisible || undefined}
                       className={citationsVisible ? undefined : "h-0 overflow-clip"}><section ref={citationsPanel} tabIndex={-1} aria-label="Citations"
                       className={cn("@container overflow-hidden rounded-xl border border-gray-300 bg-white shadow-sm", !citationsVisible && "[content-visibility:hidden]")}>
-                      <CitationReview product={draft} host={host} sourceVersion={sourceAccessVersion} occurrences={occurrences}
+                      <CitationReview product={shown!} host={host} sourceVersion={sourceAccessVersion} occurrences={occurrences}
                         selected={selected} authorities={authorities} discrepancies={findings} check={currentReview || reviewError ? "done" : reviewKey || !app && !gather.gathered ? "running" : gather.gathering.phase === "failed" ? "failed" : "unavailable"} hidden={!citationsVisible}
                         busy={busy} onSelect={setSelectedId} onAction={act} onHistory={travel}
                         reveal={revealed} review={app?.review !== false} onFocusChange={onFocusChange} onReview={openFinding} />
                     </section></div>}
-                    {reviewing && quotationReview && <div ref={revealFinding}>{quotationReview}</div>}
+                    {reviewing && draft && findingId && <div ref={revealFinding}>
+                      <QuotationReview items={currentReview ? openFindings : undefined} checked={currentReview?.key}
+                        note={(id) => notes.get(String(id)) ?? String(id)} currentId={findingId}
+                        sourceName={(id) => { const a = draft.state.authorities[id]; return a ? [a.name, a.citation].filter(Boolean).join(", ") : ""; }}
+                        busy={busy || !currentReview} error={error || currentReview?.error} onSelect={openFinding}
+                        onOpenSource={host.readSource ? (finding: AuthoritiesDiscrepancy) => {
+                          const src = draftRef.current?.state.authorities[finding.authorityId]?.source;
+                          const role = src?.kind === "attached" ? src.sources[0]?.bindingRole : undefined;
+                          if (role) openSource(role, (finding.found ?? finding.cited).text);
+                        } : undefined}
+                        onResolve={host.resolveDiscrepancy ? resolveDiscrepancy : undefined}
+                        onUndo={host.resolveDiscrepancy ? (finding, done) => resolveDiscrepancy(finding, "reopen", done) : undefined}
+                        onDone={() => setFindingId("")} /></div>}
                   </div>
                 </>}
         </div>

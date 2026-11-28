@@ -156,11 +156,9 @@ export function decodeAuthoritiesUserAction(value: unknown): AuthoritiesUserActi
   if (type === "set-authority-span" || type === "set-citation-range" || type === "set-pinpoint-span")
     return { type, occurrenceId: text(item.occurrenceId), start: integer(item.start), end: integer(item.end, 1) };
   switch (type) {
-    case "add-authority": {
-      if (item.authority !== undefined) return bad();
-      return { type, kind: choice(item.kind, authorityKinds), citation: text(item.citation, 2_000),
+    case "add-authority":
+      return item.authority !== undefined ? bad() : { type, kind: choice(item.kind, authorityKinds), citation: text(item.citation, 2_000),
         ...(item.name !== undefined && { name: nullableText(item.name, 2_000) }) };
-    }
     case "set-stage": return { type, stage: choice(item.stage, AUTHORITIES_ACTION_CHOICES.stage) };
     case "move-authority": return { type, authorityId: text(item.authorityId), toIndex: integer(item.toIndex) };
     case "exclude-authority": return { type, authorityId: text(item.authorityId), excluded: bool(item.excluded) };
@@ -174,9 +172,9 @@ export function decodeAuthoritiesUserAction(value: unknown): AuthoritiesUserActi
       }) };
     }
     case "set-highlight-exclusion": {
-      const locator = object(item.locator);
+      const loc = object(item.locator);
       return { type, authorityId: text(item.authorityId),
-        locator: { kind: choice(locator.kind, AUTHORITIES_ACTION_CHOICES.locator), label: text(locator.label, 500) },
+        locator: { kind: choice(loc.kind, AUTHORITIES_ACTION_CHOICES.locator), label: text(loc.label, 500) },
         excluded: bool(item.excluded) };
     }
     case "edit-authority": return { type, authorityId: text(item.authorityId),
@@ -184,18 +182,13 @@ export function decodeAuthoritiesUserAction(value: unknown): AuthoritiesUserActi
     case "rename-authority": return { type, authorityId: text(item.authorityId), displayName: nullableText(item.displayName, 2_000) };
     case "set-authority-tab-label": return { type, authorityId: text(item.authorityId), label: item.label === null ? null : plain(item.label, 100) };
     case "set-authority-link": return { type, authorityId: text(item.authorityId), url: nullableText(item.url, 8192) };
-    case "begin-canlii-handoff":
-      if (item.pageUrl !== undefined) return bad();
-      return { type, authorityId: text(item.authorityId) };
+    case "begin-canlii-handoff": return item.pageUrl !== undefined ? bad() : { type, authorityId: text(item.authorityId) };
     case "split-occurrence": return { type, occurrenceId: text(item.occurrenceId), cursor: integer(item.cursor, 1) };
     case "set-pinpoints": {
       if (!Array.isArray(item.pinpoints) || item.pinpoints.length > 50) return bad();
-      return { type, occurrenceId: text(item.occurrenceId),
-        ...(item.manual !== undefined && { manual: bool(item.manual) }),
-        pinpoints: item.pinpoints.map((value) => {
-          const pinpoint = object(value);
-          return { start: integer(pinpoint.start), end: integer(pinpoint.end, 1),
-            ...(pinpoint.kind !== undefined && { kind: choice(pinpoint.kind, AUTHORITIES_ACTION_CHOICES.pinpoint) }) };
+      return { type, occurrenceId: text(item.occurrenceId), ...(item.manual !== undefined && { manual: bool(item.manual) }),
+        pinpoints: item.pinpoints.map((v) => { const p = object(v);
+          return { start: integer(p.start), end: integer(p.end, 1), ...(p.kind !== undefined && { kind: choice(p.kind, AUTHORITIES_ACTION_CHOICES.pinpoint) }) };
         }) };
     }
     case "add-occurrence": return { type, unitId: text(item.unitId), start: integer(item.start), end: integer(item.end, 1) };
@@ -203,10 +196,8 @@ export function decodeAuthoritiesUserAction(value: unknown): AuthoritiesUserActi
     case "set-reviewed": return { type, occurrenceId: text(item.occurrenceId), reviewed: bool(item.reviewed) };
     case "set-occurrence-links": {
       if (!Array.isArray(item.links) || !item.links.length || item.links.length > 5_000) return bad();
-      return { type, links: item.links.map((value) => {
-        const link = object(value);
-        return { occurrenceId: text(link.occurrenceId), url: nullableText(link.url, 8192) };
-      }) };
+      return { type, links: item.links.map((v) => { const link = object(v);
+        return { occurrenceId: text(link.occurrenceId), url: nullableText(link.url, 8192) }; }) };
     }
     case "set-reference": return { type, occurrenceId: text(item.occurrenceId), reference: reference(item.reference) };
     case "clear-book-part": return { type, slot: choice(item.slot, AUTHORITIES_ACTION_CHOICES.slot) };
