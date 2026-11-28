@@ -23,7 +23,7 @@ export function useSourceCopies(host: AuthoritiesHost, product: AuthoritiesProdu
   }, [host, product, active]);
   return useMemo(() => {
     const rows = new Map<string, SourceCopy>(), state = shown?.state;
-    if (!product || !state || state.import.kind !== "document" || state.outputMode === "table" && !state.settings.finalPdf)
+    if (!active || !product || !state || state.import.kind !== "document" || state.outputMode === "table" && !state.settings.finalPdf)
       return rows;
     for (const id of state.authorityOrder) {
       const authority = state.authorities[id];
@@ -44,5 +44,5 @@ export function useSourceCopies(host: AuthoritiesHost, product: AuthoritiesProdu
         cited: !whole && (authority.kind === "legislation" || authorityPassagesCited(state, authority)) });
     }
     return rows;
-  }, [product, shown, counted]);
+  }, [product, shown, counted, active]);
 }

@@ -761,18 +761,22 @@ function Review({ product, host, sourceVersion, occurrences, selected, authoriti
 
   // Keep focus alive if the last active control vanished or disabled, and mark only the selected outline row.
   const focused = useRef<HTMLElement | null>(null);
+  const activeOptionId = selected?.id;
   useLayoutEffect(() => {
+    if (hidden) return;
     const control = focused.current;
     if (control && [document.body, control].includes(document.activeElement as HTMLElement) &&
       (!control.isConnected || control.matches(':disabled')))
       reviewRef.current?.focus({ preventScroll: true });
-    listRef.current?.querySelectorAll<HTMLElement>('[role=option]').forEach(option => {
-      const chosen = option.dataset.id === selected?.id;
-      if (chosen !== (option.getAttribute('aria-selected') === 'true')) {
-        option.setAttribute('aria-selected', String(chosen)); option.tabIndex = chosen ? 0 : -1;
-      }
-    });
   });
+  useLayoutEffect(() => {
+    const list = listRef.current;
+    if (hidden || !list) return;
+    const prev = list.querySelector<HTMLElement>('[role=option][aria-selected="true"]');
+    if (prev && prev.dataset.id !== activeOptionId) { prev.setAttribute('aria-selected', 'false'); prev.tabIndex = -1; }
+    const next = activeOptionId ? list.querySelector<HTMLElement>(`[role=option][data-id="${CSS.escape(activeOptionId)}"]`) : null;
+    if (next && next.getAttribute('aria-selected') !== 'true') { next.setAttribute('aria-selected', 'true'); next.tabIndex = 0; }
+  }, [activeOptionId, occurrences, hidden]);
   const findings = useMemo(() => new Set(discrepancies.map(item => item.occurrenceId)), [discrepancies]);
   // An edit shows at once: the drag or nudge it previewed gives way to the citation as edited.
   const submit = (action: AuthoritiesAction, then?: (next: AuthoritiesProduct) => void) => {

@@ -90,10 +90,22 @@ export function freeDatabaseCase(authority) {
   return ["http:", "https:"].includes(url.protocol) && (authority.sourceIdentity?.provider === "a2aj" ||
     ["canlii.ca", "canlii.org"].some((domain) => host === domain || host.endsWith(`.${domain}`))) ? value : null;
 }
+const pinpointedCache = new WeakMap();
+function pinpointedAuthorities(draft) {
+  const occurrences = draft.occurrences;
+  if (!occurrences) return null;
+  let set = pinpointedCache.get(occurrences);
+  if (!set) {
+    set = new Set();
+    for (const { authorityId, pinpoints } of Object.values(occurrences)) if (pinpoints.length) set.add(authorityId);
+    pinpointedCache.set(occurrences, set);
+  }
+  return set;
+}
 /** Whether the brief cites a passage of an authority (a pinpoint, or a locator of the authority's own) or one is
  *  marked in it: what an excerpt is made around. */
 export const authorityPassagesCited = (draft, authority) => !!authority.locators?.length ||
-  Object.values(draft.occurrences ?? {}).some(({ authorityId, pinpoints }) => authorityId === authority.id && pinpoints.length) ||
+  !!pinpointedAuthorities(draft)?.has(authority.id) ||
   Object.values(authority.annotations ?? {}).some((set) => set?.marks?.length);
 /** Whether a case or another source goes in the book as an excerpt: as chosen for it, else as the book's
  *  `caseCopy` (a case) or `otherCopy` (another source) says, or as the court's extract. One the brief cites no

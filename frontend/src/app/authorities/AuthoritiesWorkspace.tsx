@@ -834,7 +834,10 @@ function useWorkspaceActions({ host, draftRef, modeDrafts, dialog, inspectionReq
   };
   const advance = (next: Step) => {
     if (STEPS.findIndex(({ value }) => value === next) <= STEPS.findIndex(({ value }) => value === reached)) viewStep(next);
-    else { setMessage(""); startTransition(() => setViewedStep({ key: stepKey, value: next })); act({ type: "set-stage", stage: next }, undefined, () => setViewedStep(undefined)); }
+    else startTransition(() => {
+      setMessage(""); setViewedStep({ key: stepKey, value: next });
+      act({ type: "set-stage", stage: next }, undefined, () => setViewedStep(undefined));
+    });
   };
   const openFinding = (id: string) => {
     if (!findingId) findingTrigger.current = document.activeElement as HTMLElement;
@@ -1152,7 +1155,7 @@ export function AuthoritiesWorkspace({ host, headerActions, onDraftChange, initi
       openFindings, findings, occurrences, attachLibraryAvailable,
     });
 
-  const copies = useSourceCopies(host, draft, shown, stage === "sources" || stage === "highlights");
+  const copies = useSourceCopies(host, draft, shown, stage === "sources");
   const { steps, stepNext, citationsVisible, stepping } = workspaceStepMeta({
     app, draft, tab, reached, stage, reviewing, preview, findingId, gather, viewStep, advance,
   });
