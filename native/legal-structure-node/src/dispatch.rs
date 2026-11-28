@@ -685,7 +685,7 @@ operations! { progress;
     }
     /// A court record's PDFs (assembly/court.rs): its parts joined, an affidavit with its exhibits, or a record's
     /// volumes; each `bytes` long in the reply's bytes.
-    #[cfg(feature = "legalpdf")]
+    #[cfg(all(feature = "legalpdf", feature = "court-records"))]
     off "renderCourtRecord" (record: crate::assembly::court::CourtRecord) -> Vec<crate::assembly::court::CourtPdf> {
         crate::assembly::court::render_court_record(&record)?
     }
