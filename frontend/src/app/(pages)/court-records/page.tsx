@@ -40,6 +40,8 @@ export default function CourtRecordsPage() {
         onDraftChange={onDraftChange}
         refreshToken={assistant.refreshToken}
         jurisdictionOrder={profile?.jurisdictionPreference.jurisdictions}
+        onOpenAuthorities={(id, project) => navigate(`/table-of-authorities?draft=${encodeURIComponent(id)}${project
+          ? `&project=${encodeURIComponent(project)}` : ""}`)}
         headerActions={assistant.product ? <WorkProductAssistantButton available
           expanded={assistant.expanded} onClick={() => assistant.setExpanded((open) => !open)} />
           : undefined}

@@ -4,8 +4,6 @@ export type AuthorityTabStyle ="numeric" | "alpha" | "lower-alpha" | "roman" | "
 export type AuthorityTabFormat = {
   tabStart?: number;
   tabPrefix?: string;
-  /** Exact labels by slot; a blank entry uses the generated label. */
-  tabLabels?: string[];
 };
 
 /** Within each group: alphabetical, as the brief first cites them, or as the user arranged them. */
@@ -22,6 +20,7 @@ export type BookDraftState = {
     citation: string;
     displayName?: string | null;
     name?: string | null;
+    tabLabel?: string;
     excluded: boolean;
     source: AuthoritySourceDecision;
     historyOf?: string;

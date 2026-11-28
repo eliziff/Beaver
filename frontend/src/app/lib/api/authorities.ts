@@ -14,57 +14,49 @@ export const createAuthorities = (input: {
 export const uploadAuthoritiesDocument = (file: File, projectId?: string) =>
   multipartRequest<Document>("/authorities/documents", file,
     projectId ? { fields: { projectId } } : undefined);
-export const actOnAuthorities = (id: string, revision: number, action: AuthoritiesAction) =>
-  post<AuthoritiesProduct>(`/authorities/${segment(id)}/actions`, { revision, action });
-export const refreshAuthorities = (id: string, revision: number) =>
-  post<AuthoritiesProduct>(`/authorities/${segment(id)}/refresh`, { revision });
+export const actOnAuthorities = (id: string, action: AuthoritiesAction) =>
+  post<AuthoritiesProduct>(`/authorities/${segment(id)}/actions`, { action });
+export const refreshAuthorities = (id: string) => post<AuthoritiesProduct>(`/authorities/${segment(id)}/refresh`, {});
 /** Whether Beaver turns a Word brief into PDF itself; without it the user supplies the brief PDF. */
 export const authoritiesWordToPdf = () =>
   apiRequest<{ wordToPdf: boolean }>("/authorities/capabilities").then(({ wordToPdf }) => wordToPdf);
-export const prepareAuthoritiesSources = async (id: string, revision: number, signal?: AbortSignal,
-  authorityId?: string, progress?: (message: string) => void) =>
-  (await followedRequest(`/authorities/${segment(id)}/sources`,
-    { ...mutationInit("POST", { revision, authorityId }), signal }, progress)).json() as Promise<AuthoritiesProduct>;
-export const refreshAuthoritiesInput = (id: string, role: string, revision: number) =>
-  post<AuthoritiesProduct>(
-    `/authorities/${segment(id)}/inputs/${segment(role)}/refresh`, { revision });
+/** Gathering's steps, each as it is made, for the caller to save (`applyGatheredAuthorities`). */
+export const gatherAuthoritiesSources = async (id: string, signal: AbortSignal | undefined, authorityId: string | undefined,
+  progress: ((message: string) => void) | undefined, onStep: (step: { actions: unknown[]; found?: boolean }) => void) => {
+  await followedRequest(`/authorities/${segment(id)}/sources`,
+    { ...mutationInit("POST", { authorityId }), signal }, progress, onStep as (value: unknown) => void);
+};
+export const applyGatheredAuthorities = (id: string, actions: unknown[]) =>
+  post<AuthoritiesProduct>(`/authorities/${segment(id)}/gathered`, { actions });
+export const refreshAuthoritiesInput = (id: string, role: string) =>
+  post<AuthoritiesProduct>(`/authorities/${segment(id)}/inputs/${segment(role)}/refresh`, {});
 export const reviewAuthorities = (id: string, signal?: AbortSignal) =>
   apiRequest<AuthoritiesDiscrepancy[]>(
     `/authorities/${segment(id)}/discrepancies`, { ...mutationInit("POST", {}), signal });
 export const resolveAuthoritiesDiscrepancy = (id: string, input: {
-  id: string; action: AuthoritiesDiscrepancyRequest; revision: number;
+  id: string; action: AuthoritiesDiscrepancyRequest;
 }) => post<AuthoritiesProduct>(`/authorities/${segment(id)}/discrepancies/actions`, input);
 export const attachAuthorityPdf = (
-  id: string, authorityId: string, revision: number, file: File,
+  id: string, authorityId: string, file: File,
   language: AuthoritySourceLanguage, autoFetched = false,
 ) => multipartRequest<AuthoritiesProduct>(
   `/authorities/${segment(id)}/attachments/${segment(authorityId)}`, file,
-  { fields: { revision: String(revision), language, ...(autoFetched ? { auto_fetched: "true" } : {}) } },
+  { fields: { language, ...(autoFetched ? { auto_fetched: "true" } : {}) } },
 );
-export const readAuthoritiesPinpoints = (text: string, start: number, end: number) =>
-  post<Array<{ kind: string; start: number; end: number }>>("/authorities/pinpoints", { text, start, end });
 export const authoritiesPdfAuthority = (id: string, file: File) =>
   multipartRequest<{ authorityId: string | null }>(`/authorities/${segment(id)}/pdf-authority`, file);
-export const attachAuthoritiesLibraryPdf = (id: string, revision: number,
-  documentId: string, versionId: string, target:
+export const attachAuthoritiesLibraryPdf = (id: string, documentId: string, versionId: string, target:
     { kind: "authority"; authorityId: string; language: AuthoritySourceLanguage } |
-    { kind: "book"; slot: AuthoritiesBookSlot; supplementId?: string }) =>
-  post<AuthoritiesProduct>(`/authorities/${segment(id)}/library-pdfs`, {
-    revision, documentId, versionId, target,
-  });
-export const attachAuthoritiesBookPdf = (id: string, revision: number,
-  slot: AuthoritiesBookSlot, file: File, supplementId?: string) =>
-  multipartRequest<AuthoritiesProduct>(
-    `/authorities/${segment(id)}/book-parts/${slot}`, file,
-    { fields: { revision: String(revision), ...(supplementId ? { supplement_id: supplementId } : {}) } },
-  );
+    { kind: "book"; slot: AuthoritiesBookSlot }) =>
+  post<AuthoritiesProduct>(`/authorities/${segment(id)}/library-pdfs`, { documentId, versionId, target });
+export const attachAuthoritiesBookPdf = (id: string, slot: AuthoritiesBookSlot, file: File) =>
+  multipartRequest<AuthoritiesProduct>(`/authorities/${segment(id)}/book-parts/${slot}`, file);
 export const authoritiesSourceOcr = (id: string, roles: string[], cancel = false, pages?: number[]) =>
   post<Array<{ role: string; documentId?: string; done?: boolean }>>(
     `/authorities/${segment(id)}/source-ocr`, { roles, cancel, pages });
-export const buildAuthorities = async (id: string, revision: number, signal?: AbortSignal,
-  progress?: (message: string) => void) =>
+export const buildAuthorities = async (id: string, signal?: AbortSignal, progress?: (message: string) => void) =>
   (await followedRequest(`/authorities/${segment(id)}/build`,
-    { ...mutationInit("POST", { revision }), signal }, progress)).json() as
+    { ...mutationInit("POST", {}), signal }, progress)).json() as
     Promise<{ product: AuthoritiesProduct; receipt: AuthoritiesBuildReceipt }>;
 
 export const prepareAuthoritiesAnnotations = (id: string, authorityId: string, bindingRole: string,

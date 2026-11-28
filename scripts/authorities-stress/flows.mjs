@@ -36,9 +36,24 @@ export async function chooseCard(app, scope, name) {
   await app.interact(`choose "${name}"`, () => option.locator("xpath=ancestor::label[1]").click({ position: { x: 6, y: 6 } }));
 }
 
-/** Add file, the import's steps (the court, the sources, the marking), then finish: to the first citation
- *  marked in the document. */
-export async function importBrief(app, file, { court, sourceMode, marking, scanned, shot = null, first = false, budget } = {}) {
+/** Where the sources come from and how scans are read, chosen at Sources under Source settings; a new source
+ *  handling is confirmed. */
+export async function chooseSources(app, { sourceMode, scanned } = {}) {
+  if (!sourceMode && !scanned) return;
+  const settings = app.button("Source settings");
+  if (await settings.getAttribute("aria-expanded") !== "true") await settings.click();
+  if (sourceMode) {
+    await chooseCard(app, app.page.getByRole("group", { name: "Source handling" }), SOURCE_MODES[sourceMode]);
+    const change = app.page.getByRole("dialog", { name: "Change source handling" });
+    if (await change.count()) { await app.button("Change", change).click(); await change.waitFor({ state: "detached" }); }
+  }
+  if (scanned) await chooseCard(app, app.page.getByRole("group", { name: "Scanned PDFs" }), SCANNED[scanned]);
+  await settings.click(); await app.idle();
+}
+
+/** Add file, the import's steps (the court, the marking), then finish: to the first citation marked in the
+ *  document. */
+export async function importBrief(app, file, { court, marking, shot = null, first = false, budget } = {}) {
   const chosen = await app.now();
   await app.pick(() => app.button("Add file").click(), [file]);
   const setup = app.page.getByRole("dialog", { name: "Import" });
@@ -48,11 +63,6 @@ export async function importBrief(app, file, { court, sourceMode, marking, scann
     else await chooseCourt(app, setup.getByRole("button", { name: /^Court:/u }), court);
   }
   const step = (name) => setup.getByRole("list", { name: "Steps", exact: true }).getByRole("button", { name, exact: true }).click();
-  if (sourceMode || scanned) {
-    await step("Sources");
-    if (sourceMode) await chooseCard(app, setup, SOURCE_MODES[sourceMode]);
-    if (scanned) await chooseCard(app, setup.getByRole("group", { name: "Scanned PDFs" }), SCANNED[scanned]);
-  }
   if (marking) { await step("Marking"); await chooseCard(app, setup, MARKINGS[marking]); }
   if (shot) await app.shots(shot);
   await step("Marking");
@@ -211,10 +221,11 @@ export async function setOption(app, label, value) {
     if (await settings.getAttribute("aria-expanded") !== "true") await settings.click();
     await chooseCard(app, app.page.getByRole("group", { name: "Scanned PDFs" }), SCANNED[value]);
   } else if (label === "Tabs") {
-    await app.button("Tab labels").click();
-    const dialog = app.page.getByRole("dialog", { name: "Tab labels" });
+    await step(app, "Build book");
+    await app.button("Change the index").click();
+    const dialog = app.page.getByRole("dialog", { name: "Book" });
     await dialog.getByLabel("Numbering").selectOption(value);
-    await app.button("Done", dialog).click();
+    await app.button("Save", dialog).click();
   } else throw new Error(`No setting ${label}`);
   await app.idle();
   await step(app, "Build book");

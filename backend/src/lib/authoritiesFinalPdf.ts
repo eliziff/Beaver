@@ -2,7 +2,7 @@ import { attachedAuthoritySources, authoritiesBriefPdf } from "mike/shared/autho
 import type { AuthoritiesBuildReceipt, AuthoritiesDraft, AuthorityOccurrence } from "mike/shared/authorities-contract.d.ts";
 import type { AuthoritiesBuildArtifact, AuthoritiesBuildInput } from "./authoritiesBuild";
 import { authorityProcedure, tabReference } from "mike/shared/authorities-order.mjs";
-import { hasPrintedParagraphLocator } from "./authoritiesAnnotations";
+import { hasPrintedParagraphLocator } from "./authoritiesCore";
 import { structureNative } from "./structureNative";
 import type { FinalLink } from "mike/shared/engine-types/FinalLink";
 import type { PassageGeometry } from "mike/shared/engine-types/PassageGeometry";

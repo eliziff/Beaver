@@ -6,23 +6,18 @@ import { AUTHORITIES_BOOK_SLOTS } from "mike/shared/authorities-sources.mjs";
 import { reject } from "./applicationError";
 import { excerptPageCounts } from "./authoritiesBuild";
 import { structureNative } from "./structureNative";
-import { authorityStatuteText, bookSourceServices, gatherAuthoritySources, resolveAuthoritiesSources,
-  type PreparedAuthoritySource } from "./authoritiesBookSources";
+import { authorityStatuteText, bookSourceServices, gatherAuthoritySources, resolveAuthoritiesSources } from "./authoritiesBookSources";
 import { authoritiesSourceText, createAuthoritiesPreparation } from "./authoritiesPreparation";
 import { attachBookFile, authoritiesBookFrontPdf, authorityAnnotations, buildAuthoritiesDraft } from "./authoritiesBookCore";
 import { sha256 } from "./hash";
-import { sourcePageLabels, type SourcePages } from "./authoritiesPageLabels";
 import { decodeAuthoritiesUserAction } from "./authoritiesActionContract";
 import { createAuthoritiesSourceOperations, draft, fileResult, givenSource, inRuns, json, keptByPage, requiredSource,
-  sourceBytes, standaloneSource, value, type OperationContext, type OperationsOptions } from "./authoritiesSourceOperations";
+  sourceBytes, standalonePdfInput, value, type OperationContext, type OperationsOptions } from "./authoritiesSourceOperations";
 import { text } from "./authoritiesActionContract";
-import type { AuthoritiesDraft } from "./authoritiesDomain";
+
 import type { AuthoritiesOperationInput, AuthoritiesRuntimeResult } from "mike/shared/runtime/authoritiesRuntime.mjs";
 
 const MAX_BUILD_INPUT_BYTES = 512 * 1024 * 1024;
-
-/** A draft and the PDFs its sources' step fetched or typeset for the book, for the page to keep. */
-const draftResult = (data: AuthoritiesDraft, attachments: PreparedAuthoritySource[]): AuthoritiesRuntimeResult => ({ data, attachments });
 
 export function assertAuthoritiesBuildUploadSize(
   files: ReadonlyArray<{ size: number }>,
@@ -36,36 +31,18 @@ export function createAuthoritiesOperations(options: OperationsOptions = {}) {
   const shared = createAuthoritiesSourceOperations(options);
   return { ...shared, ...inRuns({
     // Every app's lookups, and then each authority's PDF fetched or, where there is no original, typeset from its
-    // provider's text for the book, kept by the page and attached with its page count and printed page numbers.
+    // provider's text for the book: each step goes to the page as it is made (`sourceProgress`), which keeps the PDF
+    // and saves the step.
     "sources": async (input: AuthoritiesOperationInput, context: OperationContext): Promise<AuthoritiesRuntimeResult> => {
-      const progress = context.progress;
-    const current = draft(input?.draft);
-    const onlyAuthorityId = input?.authorityId === undefined
-      ? undefined : text(input.authorityId, 200);
-    // A page that applies each step as it comes is given them as they are made (`sourceProgress`): its rows fill as the
-    // sources arrive, and what has arrived is saved.
-    const sourceProgress = context.sourceProgress;
-    const gathered = await gatherAuthoritySources(current, { progress, signal: context.signal,
-      report: sourceProgress && ((actions, attachment) => sourceProgress({ actions, attachment })),
-      found: sourceProgress && (() => sourceProgress({ actions: [], found: true })),
-      // Each PDF's pages read by the runtime that will keep it, which reads that PDF for everything after.
-      readPages: context.elsewhere && (async (attachment, reading) => (await context.elsewhere!("source-labels", {
-        reading, sourceSha256: attachment.sourceSha256,
-        files: [{ filename: attachment.filename, modified: 0, bytes: Uint8Array.from(attachment.bytes) }] })).data as SourcePages),
-      resolve: (state, report) => resolveAuthoritiesSources(state, { ...services, render: (source) => structureNative().renderSourcePdf(source) }, context.signal,
-        onlyAuthorityId, progress, input?.keptOnly === true, citedCases, report),
-      keep: async (attachments) => attachments.map(({ filename, bytes, sourceSha256 }) =>
-        keptByPage(filename, bytes, sourceSha256, `stored:${sourceSha256}`)) });
-    return draftResult(gathered.draft, gathered.attachments);
-    },
-    // A fetched PDF's pages, read where it will be read from now on (gathering's `readPages`).
-    "source-labels": async (input: AuthoritiesOperationInput): Promise<AuthoritiesRuntimeResult> => {
-      const bytes = sourceBytes(requiredSource(input)), sourceSha256 = sha256(bytes);
-      const { instrument, forms } = (input?.reading ?? {}) as { instrument?: unknown; forms?: unknown };
-      if (input?.sourceSha256 !== sourceSha256) reject(400, "The PDF does not match its hash.");
-      if (typeof instrument !== "boolean" || !Array.isArray(forms) || forms.some((form) => typeof form !== "string"))
-        return reject(400, "The PDF's reading is invalid.");
-      return value(await sourcePageLabels({ instrument, forms }, { sourceSha256 }, bytes));
+      const { progress, signal } = context, sourceProgress = context.sourceProgress ?? reject(400, "sources streams its steps");
+      const onlyAuthorityId = input?.authorityId === undefined ? undefined : text(input.authorityId, 200);
+      await gatherAuthoritySources(draft(input?.draft), { progress, signal,
+        report: (actions, attachment) => sourceProgress({ actions, attachment }),
+        found: () => sourceProgress({ actions: [], found: true }),
+        resolve: (state, report) => resolveAuthoritiesSources(state, { ...services, render: (source) => structureNative().renderSourcePdf(source) },
+          signal, onlyAuthorityId, progress, input?.keptOnly === true, citedCases, report),
+        keep: async ({ filename, bytes, sourceSha256 }) => keptByPage(filename, bytes, sourceSha256, `stored:${sourceSha256}`) });
+      return value({});
     },
     "source-read": async (input: AuthoritiesOperationInput, context: OperationContext): Promise<AuthoritiesRuntimeResult> => {
       const progress = context.progress;
@@ -108,22 +85,13 @@ export function createAuthoritiesOperations(options: OperationsOptions = {}) {
       { sourceSha256: item.sourceSha256, signal: context.signal } as Parameters<typeof read>[1]).catch(() => null), authority.id);
     return value({ authorityId: authority.id, pages: counts[authority.id] ?? null });
     },
-    // A book part (cover, index, brief, supplement) is the book's; an authority's PDF is attached as every app attaches it.
+    // A book part (cover, index, brief) is the book's; an authority's PDF is attached as every app attaches it.
     "pdf": async (input: AuthoritiesOperationInput, context: OperationContext): Promise<AuthoritiesRuntimeResult> => {
-    if (input?.authority_id !== undefined) return shared.pdf(input, context);
-    const current = draft(json(input?.draft, "draft"));
-    const { filename, fileType, bytes, modified } = await standaloneSource(input);
-    if (!filename.trim() || filename.length > 500 || /[\u0000-\u001f\u007f]/u.test(filename) ||
-        fileType !== "pdf" || bytes.subarray(0, 5).toString("ascii") !== "%PDF-") reject(400, "Add a valid PDF");
-    const keep = async () => ({ binding: { kind: "local-file" as const, handleId: "standalone",
-      lastSeen: { name: filename, size: bytes.length, modified, sha256: sha256(bytes) } } });
-    const slot = AUTHORITIES_BOOK_SLOTS.find(value => value === input?.slot)
-      ?? reject(400, "Book-part slot is invalid");
-    const supplementId = input?.supplement_id;
-    if (supplementId !== undefined && (typeof supplementId !== "string" || !supplementId.trim() ||
-        supplementId.length > 500)) reject(400, "Book-part ID is invalid");
-    return value(await attachBookFile(current, { slot, supplementId: supplementId as string | undefined,
-      filename, bytes, keep }));
+      if (input?.authority_id !== undefined) return shared.pdf(input, context);
+      const { current, filename, bytes, keep } = await standalonePdfInput(input);
+      const slot = AUTHORITIES_BOOK_SLOTS.find(value => value === input?.slot)
+        ?? reject(400, "Book-part slot is invalid");
+      return value(await attachBookFile(current, { slot, filename, bytes, keep }));
     },
     "build": async (input: AuthoritiesOperationInput, context: OperationContext): Promise<AuthoritiesRuntimeResult> => {
       const progress = context.progress;

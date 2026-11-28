@@ -8,7 +8,7 @@ import { buildLegalSourcePinpoint } from "./legalSourceLinks";
 import type { LegalSourceReference } from "./legalSources";
 import { structureNative } from "./structureNative";
 
-export type LinkPropagationTarget = { occurrenceId: string; footnote: number | null;
+type LinkPropagationTarget = { occurrenceId: string; footnote: number | null;
   form: "full" | "short" | "supra" | "ibid"; url: string };
 
 const ANCHOR = /#(par|sec)([^:#]*)$/u;

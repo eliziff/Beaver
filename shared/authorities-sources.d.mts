@@ -18,18 +18,18 @@ export type AuthoritySourceDecision =
   | { kind: "unresolved" }
   | { kind: "resolved" }
   | { kind: "attached"; sources: AttachedAuthoritySource[] }
-  | { kind: "pending-canlii"; authorityKey: string; pageUrl: string; pdfUrl: string };
+  | { kind: "pending-canlii"; authorityKey: string; pageUrl: string };
 
 export type AuthoritiesBoundPdf = {
   bindingRole: string;
   filename: string;
   sourceSha256: string;
 };
-export type AuthoritiesBookSupplement = AuthoritiesBoundPdf & { id: string };
+
 export type AuthoritiesBookParts = {
   cover: AuthoritiesBoundPdf | null;
   index: AuthoritiesBoundPdf | null;
-  supplements: AuthoritiesBookSupplement[];
+
   /** A PDF of the Word brief, for a final PDF where no Word converter runs. */
   brief?: AuthoritiesBoundPdf | null;
 };
@@ -104,7 +104,7 @@ export function courtExtract(draft: ExcerptDraft, authority: ExcerptAuthority): 
 export function excerptContext(settings: { contextParagraphs?: number; contextPages?: number; excerptFirstPage?: boolean }):
   { paragraphs: number; pages: number; firstPage: boolean };
 export function authoritiesBookPdfs(draft: Pick<SourceDraft, "bookParts">): AuthoritiesBoundPdf[];
-export const AUTHORITIES_BOOK_SLOTS: readonly ["cover", "index", "supplemental", "brief"];
+export const AUTHORITIES_BOOK_SLOTS: readonly ["cover", "index", "brief"];
 export type AuthoritiesBookSlot = typeof AUTHORITIES_BOOK_SLOTS[number];
 export function authoritiesBriefPdf(draft: Pick<SourceDraft, "bookParts"> & {
   import: { kind: "manual" } | { kind: "document"; fileType?: "pdf" | "docx" };

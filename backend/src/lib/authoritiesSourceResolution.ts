@@ -2,10 +2,10 @@
  *  handed to CanLII. The book of authorities' fetching and typesetting of PDFs is authoritiesBookSources.ts's. */
 import { ApplicationError } from "./applicationError";
 import { authorityCitationServices, caseNameMismatch, editAuthoritiesDraft } from "./authoritiesActions";
-import { authorityCitationForms, authoritySourceRequirement, canliiCasePage, citationForms,
+import { authoritySourceRequirement,
   type AuthoritiesDraft, type AuthorityCitedCase, type AuthorityIdentity, type AuthoritySourceIdentity,
   type AuthoritiesAction, type AuthoritySourceLookupFailure } from "./authoritiesDomain";
-import { buildCanliiPdfUrl } from "mike/shared/runtime/canliiPageUrls.mjs";
+import { authorityCitationForms, canliiCasePage, citationForms } from "./authoritiesLedger";
 import { canonicalJsonSha256 } from "./hash";
 import { A2AJUnavailable, a2ajLegalSourceProvider, stableA2AJSourceId } from "./legalSources/a2aj";
 import { courtlistenerLegalSourceProvider } from "./legalSources/courtlistener";
@@ -37,7 +37,7 @@ const PROVIDER_NAMES: Record<typeof foreignProviders[number]["id"], string> = { 
   courtlistener: "CourtListener", "justice-laws": "Justice Laws", "govuk-et": "GOV.UK", govinfo: "GovInfo" };
 
 /** A provider that could not answer, as the authority's lookup failure: its own, never the run's. */
-export class ProviderLookupFailure extends Error {
+class ProviderLookupFailure extends Error {
   constructor(readonly failure: AuthoritySourceLookupFailure) { super(failure.detail ?? failure.reason); }
 }
 const providerFailure = (provider: string, error: unknown): AuthoritySourceLookupFailure => {
@@ -243,7 +243,7 @@ export async function lookUpAuthorities(initial: AuthoritiesDraft, sources: Sour
     }
     return failure ? { failure } : { source: null };
   }
-  const resolvedSources = new Map<string, ResolvedSource>();
+  const resolvedSources = new Map<string, ResolvedSource>(), resolutions: Resolved[] = [];
   let reported = 0;
   for (let index = 0; index < candidates.length; index += 1) {
     signal?.throwIfAborted();
@@ -255,6 +255,7 @@ export async function lookUpAuthorities(initial: AuthoritiesDraft, sources: Sour
       if (made.length) { report(made); reported = Date.now(); }
     }
     const { id, authority } = candidates[index], resolved = await answers[index].promise;
+    resolutions.push(resolved);
     // An earlier resolution can merge this authority into another with the same source.
     if (!draft.authorities[id]) continue;
     if ("mismatch" in resolved) throw new ApplicationError(409,
@@ -286,7 +287,6 @@ export async function lookUpAuthorities(initial: AuthoritiesDraft, sources: Sour
       sourceSha256: resolved.revision, version: source.date, externalUrl: source.url, canliiUrl: source.canliiUrl });
   }
   await asked;
-  const resolutions = await Promise.all(answers.map((answer) => answer.promise));
   // Authorities A2AJ does not hold: US reporter and UK neutral citations, and Quebec
   // legislation, resolve through their own providers into the same source pipeline.
   const formsNow = citationForms(draft);
@@ -373,8 +373,7 @@ export function canliiHandoffs({ editor, draft, retrying, resolvedSources }: Awa
     if (authority?.kind !== "case" || authority.sourceVerificationUrl || attached.has(id) ||
         authority.source.kind === "attached" || (textOnly && authority.sourceIdentity)) continue;
     const source = resolvedSources.get(authority.sourceIdentity?.stableSourceId ?? "");
-    const external = authority.sourceIdentity?.externalUrl ?? authority.sourceUrl;
-    const pageUrl = external && buildCanliiPdfUrl(external) ? external : source?.canliiUrl ?? canliiCasePage(authority, source?.language);
+    const pageUrl = source?.canliiUrl ?? canliiCasePage(authority, source?.language);
     if (pageUrl) editor.apply({ type: "begin-canlii-handoff", authorityId: id, pageUrl });
   }
 }

@@ -11,13 +11,12 @@ import {
   type AuthoritiesDraft,
   type AuthorityIdentity,
   type AuthorityOccurrence,
-  authorityCitationForms,
-  authoritySeedFromReceipts,
   createAuthoritiesDraft,
   decodeAuthoritiesDraft,
   reduceAuthoritiesDraft,
   validateAuthoritiesDraft,
 } from "./authoritiesDomain";
+import { authorityCitationForms, authoritySeedFromReceipts } from "./authoritiesLedger";
 
 const snapshot = { documentId: "brief", versionId: "v1", sha256: "b".repeat(64) };
 const sourceImport = {
@@ -254,7 +253,7 @@ describe("authorities draft domain", () => {
 
   
 
-  it("binds front matter and append-only supplemental PDFs", () => {
+  it("binds front matter PDFs", () => {
     const input = (name: string, digest: string) => ({ kind: "local-file" as const,
       handleId: `${name}-handle`, lastSeen: { name: `${name}.pdf`, size: 10,
         modified: 1, sha256: digest } });
@@ -265,12 +264,8 @@ describe("authorities draft domain", () => {
       pdf: pdf("cover", "1".repeat(64)), binding: input("cover", "1".repeat(64)) });
     draft = reduceAuthoritiesDraft(draft, { type: "set-book-part", slot: "index",
       pdf: pdf("index", "2".repeat(64)), binding: input("index", "2".repeat(64)) });
-    for (const [id, digest] of [["one", "3".repeat(64)], ["two", "4".repeat(64)]]) {
-      draft = reduceAuthoritiesDraft(draft, { type: "set-book-supplement",
-        supplement: { id, ...pdf(id, digest) }, binding: input(id, digest) });
-    }
     expect(draft.bookParts).toMatchObject({ cover: { bindingRole: "book:cover" },
-      index: { bindingRole: "book:index" }, supplements: [{ id: "one" }, { id: "two" }] });
+      index: { bindingRole: "book:index" } });
     expect(validateAuthoritiesDraft(draft)).toEqual([]);
     expect(decodeAuthoritiesDraft(draft)).toEqual(draft);
 
@@ -279,8 +274,7 @@ describe("authorities draft domain", () => {
       .toThrow("Binding is assigned more than once");
 
     draft = reduceAuthoritiesDraft(draft, { type: "clear-book-part", slot: "index" });
-    draft = reduceAuthoritiesDraft(draft, { type: "remove-book-supplement", id: "one" });
-    expect(Object.keys(draft.bindings).sort()).toEqual(["book:cover", "book:two"]);
+    expect(Object.keys(draft.bindings).sort()).toEqual(["book:cover"]);
   });
 
   it("keeps append order and clears an attached source without deleting its authority", () => {
@@ -497,7 +491,7 @@ describe("authorities draft domain", () => {
     expect(draft.authorities.b).toMatchObject({ displayName: "Better name",
       citation: "2024 SCC 1", name: "Example v Test",
       source: { kind: "pending-canlii", authorityKey: "b",
-        pdfUrl: "https://www.canlii.org/en/ca/scc/doc/2009/2009scc32/2009scc32.pdf" } });
+        pageUrl: "https://www.canlii.org/en/ca/scc/doc/2009/2009scc32/2009scc32.html" } });
     expect(draft.authorityOrder).toEqual(["a", "b"]);
     expect(draft.outputMode).toBe("book");
     draft = reduceAuthoritiesDraft(draft, { type: "attach-source", authorityId: "b",

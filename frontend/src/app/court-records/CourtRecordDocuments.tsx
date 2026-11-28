@@ -33,6 +33,8 @@ type Props = {
   heading?: string;
   step?: number;
   showUnassigned?: boolean;
+  /** Starts the authorities from the filing's brief, where the slot takes an Authorities book. */
+  onMakeAuthorities?: () => void;
 };
 
 export function CourtRecordDocuments(props: Props) {
@@ -124,7 +126,7 @@ function PendingFiles(props: Props & { pending: RecordEntry[] }) {
   </section>;
 }
 
-function DocumentSlot({ profile, kind, hideLabel, entries, busyEntryId, entryFindings, onFiles, onDescription, onChoose, onEntry, onRemove, onAssign, onAssignKind, reading, onRelink }: Props & { kind: DocumentKind; hideLabel?: boolean }) {
+function DocumentSlot({ profile, kind, hideLabel, entries, busyEntryId, entryFindings, onFiles, onDescription, onChoose, onEntry, onRemove, onAssign, onAssignKind, reading, onRelink, onMakeAuthorities }: Props & { kind: DocumentKind; hideLabel?: boolean }) {
   const matching = entries.filter((entry) => entry.kindId === kind.id);
   if (kind.descriptionOnly) {
     const first = matching[0];
@@ -182,7 +184,8 @@ function DocumentSlot({ profile, kind, hideLabel, entries, busyEntryId, entryFin
           {kind.requirement === "required" && !kind.generated && !matching.length &&
             <span className="ms-2 inline-flex"><RequiredBadge /></span>}
         </h3>
-        <DocumentActions kind={kind} entries={entries} onChoose={onChoose} onDescription={onDescription} />
+        <DocumentActions kind={kind} entries={entries} onChoose={onChoose} onDescription={onDescription}
+          onMakeAuthorities={onMakeAuthorities} />
       </div>}
       {!!matching.length && (
         <div className={cn("divide-y divide-gray-100", !hideLabel && "mt-3")}>
@@ -211,13 +214,16 @@ function DocumentSlot({ profile, kind, hideLabel, entries, busyEntryId, entryFin
   );
 }
 
-function DocumentActions({ kind, entries, onDescription, ...sources }:
-  Pick<Props, "entries" | "onChoose" | "onDescription"> &
+function DocumentActions({ kind, entries, onDescription, onMakeAuthorities, ...sources }:
+  Pick<Props, "entries" | "onChoose" | "onDescription" | "onMakeAuthorities"> &
   { kind: DocumentKind }) {
   const count = entries.filter((entry) => entry.kindId === kind.id).length;
   const canAdd = kind.repeatable || count === 0;
   if (!canAdd) return null;
+  const authorities = !count && kind.acceptedWorkProductOutputs?.some((rule) => rule.kind === "authorities");
   return <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
+    {authorities && onMakeAuthorities && <Button type="button" variant="outline" className="h-9 border-gray-500/80 px-3"
+      onClick={onMakeAuthorities}>Make from the brief</Button>}
     <AddFileControls {...sources} kind={kind} label={kind.generated ? "Add signed PDF" : "Add file"} />
     {canAdd && kind.allowUnavailableNote && <Button type="button" variant="outline"
       className="h-9 border-gray-500/80 px-3" onClick={() => onDescription(kind.id)}>

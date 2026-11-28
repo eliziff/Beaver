@@ -1,6 +1,6 @@
 import type { Progress } from "./followedRoute";
 import { mapBounded } from "./mapBounded";
-import { authorityCitationForms } from "./authoritiesDomain";
+import { authorityCitationForms } from "./authoritiesLedger";
 import { structureNative } from "./structureNative";
 import { docxToPdf, wordToPdfAvailable } from "./convert";
 import type { AuthoritiesBookSlot } from "mike/shared/authorities-sources.mjs";
@@ -11,7 +11,7 @@ import { applyAuthoritiesInitialSettings, applyAuthoritiesUserAction,
   type AuthoritiesInitialSettings, type AuthoritiesUserAction } from "./authoritiesActions";
 import { authorityPassageTargets, buildAuthorities,
   type AuthoritiesBuildResult, type BuildSourceText } from "./authoritiesBuild";
-import { attachAuthorityFile, correctedAuthoritiesDraft, refreshedAuthoritiesDraft,
+import { applyGatheredActions, attachAuthorityFile, correctedAuthoritiesDraft, refreshedAuthoritiesDraft,
   type KeptPdf } from "./authoritiesCore";
 import { authorityStatuteText, bookSourceServices, gatherAuthoritySources, resolveAuthoritiesSources }
   from "./authoritiesBookSources";
@@ -28,10 +28,9 @@ import { prepareAuthoritiesCorrection } from "./authoritiesCorrection";
 import { authorityReferenceText } from "./authoritiesSourceResolution";
 import { createdDocumentRollback, createdVersionRollback, rollbackDocuments,
   type DocumentFile, type DocumentRollback, type DocumentStore } from "./documentStore";
-import { canonicalJsonSha256 } from "./hash";
 import { cancelPdfJobs, enqueueAuthorityOcr } from "./pdfJobs";
 import { preparePdf } from "./sourceDocument";
-import { instrumentReading } from "./authorityPdfText";
+import { AUTHORITY_PDF, instrumentReading } from "./authorityPdfText";
 import type { ResolvedWorkProductInput, WorkProduct, WorkProductInput, WorkProductState } from "./workProduct";
 import { saveWorkProductBuild, type WorkProductApplication } from "./workProductApplication";
 import type { WorkflowFiles } from "./workflowFiles";
@@ -69,9 +68,6 @@ function boundPdfs(draft: AuthoritiesDraft) {
           ({ type: "attach-source", authorityId: authority.id, bindingRole: source.bindingRole,
             binding, filename: next.filename, sourceSha256: next.sourceSha256,
             sourceUrl: source.sourceUrl, origin: source.origin, language: source.language }) }))),
-    ...draft.bookParts.supplements.map((supplement) => ({ pdf: supplement,
-      apply: (next: BoundPdf, binding: LibraryBinding): AuthoritiesAction =>
-        ({ type: "set-book-supplement", supplement: { ...supplement, ...next }, binding }) })),
     ...(["cover", "index", "brief"] as const).flatMap((slot) => {
       const part = draft.bookParts[slot];
       return part ? [{ pdf: part, apply: (next: BoundPdf, binding: LibraryBinding):
@@ -96,51 +92,32 @@ export function createAuthoritiesWorkspaceApplication(
     return { product: found, draft: draftState(found.state) };
   }
 
-  async function edit(scope: ApplicationScope, id: string, revision: number) {
-    const current = await open(scope, id);
-    if (current.product.revision !== revision) throw new ApplicationError(409,
-      "This draft changed. Reload it before saving.", {
-        current_revision: String(current.product.revision),
-      });
-    return current;
-  }
-
   async function withRollback<T>(scope: ApplicationScope, rollback: DocumentRollback[], save: () => Promise<T>,
     message = "Authorities changes could not be saved or rolled back") {
     try { return await save(); }
     catch (error) { return rollbackDocuments(documents, scope, rollback, error, message); }
   }
 
-  /** Library keeps each PDF the core hands it as a document of its own, removed again if the change is not saved. */
-  async function keepInLibrary(scope: ApplicationScope, created: DocumentRollback[], file: DocumentFile,
-    projectId: string | null | undefined): Promise<KeptPdf> {
+  /** Library keeps each PDF the core hands it as a document of its own; with `created`, removed again if the change is
+   *  not saved. */
+  async function keepInLibrary(scope: ApplicationScope, file: DocumentFile, projectId: string | null | undefined,
+    created?: DocumentRollback[]): Promise<KeptPdf> {
     const saved = await files.create(scope, "authorities", file, { projectId, pdfOcrProvider: null });
-    created.push(createdDocumentRollback(saved));
+    created?.push(createdDocumentRollback(saved));
     return { binding: { kind: "document", documentId: saved.id,
       version: { versionId: saved.current_version_id, sha256: saved.source_sha256 } },
     reference: { documentId: saved.id, versionId: saved.current_version_id }, filename: saved.filename };
   }
 
-  async function resolveSources(scope: ApplicationScope, initial: AuthoritiesDraft,
-    projectId?: string | null, signal?: AbortSignal, onlyAuthorityId?: string, progress?: Progress) {
-    const created: DocumentRollback[] = [];
-    return withRollback(scope, created, async () => ({ created, ...await gatherAuthoritySources(initial, {
-      progress, signal,
-      resolve: (draft) => resolveAuthoritiesSources(draft, sources, signal, onlyAuthorityId, progress),
-      keep: async (attachments) => {
-        const kept: KeptPdf[] = [];
-        for (const { filename, bytes } of attachments) {
-          signal?.throwIfAborted();
-          kept.push(await keepInLibrary(scope, created, { filename, fileType: "pdf", bytes }, projectId));
-        }
-        return kept;
-      },
-    }) }), "Authority sources could not be saved or rolled back");
+  /** Gathering's steps applied to the draft as it is now, which keeps its step. */
+  async function applyGathered(scope: ApplicationScope, id: string, actions: AuthoritiesAction[]) {
+    const { product, draft } = await open(scope, id);
+    return workProducts.save(scope, id, { revision: product.revision, state: applyGatheredActions(draft, actions) });
   }
 
   async function saveRefresh(scope: ApplicationScope, product: AuthoritiesProduct,
-    draft: AuthoritiesDraft, revision: number, source: AuthoritiesImportSource) {
-    return workProducts.save(scope, product.id, { revision,
+    draft: AuthoritiesDraft, source: AuthoritiesImportSource) {
+    return workProducts.save(scope, product.id, { revision: product.revision,
       state: await refreshedAuthoritiesDraft(draft, await reimport(scope, draft, source)) });
   }
   /** A brief read again as the draft reads its sources. */
@@ -257,14 +234,14 @@ export function createAuthoritiesWorkspaceApplication(
   }
 
   /** A PDF the user uploads, kept in Library only once the core has checked it. */
-  async function attachUpload(scope: ApplicationScope, id: string, input: { revision: number; file: DocumentFile },
+  async function attachUpload(scope: ApplicationScope, id: string, input: { file: DocumentFile },
     attach: (draft: AuthoritiesDraft, bytes: Buffer, keep: () => Promise<KeptPdf>) => Promise<AuthoritiesDraft>) {
     if (input.file.fileType.toLowerCase() !== "pdf") throw new ApplicationError(400, "Attach a PDF file");
-    const { product, draft } = await edit(scope, id, input.revision);
+    const { product, draft } = await open(scope, id);
     const bytes = "bytes" in input.file ? input.file.bytes : await readFile(input.file.path);
     const created: DocumentRollback[] = [];
-    return withRollback(scope, created, async () => workProducts.save(scope, id, { revision: input.revision,
-      state: await attach(draft, bytes, () => keepInLibrary(scope, created, input.file, product.projectId)) }),
+    return withRollback(scope, created, async () => workProducts.save(scope, id, { revision: product.revision,
+      state: await attach(draft, bytes, () => keepInLibrary(scope, input.file, product.projectId, created)) }),
     "Attaching the PDF could not be completed");
   }
   return Object.freeze({
@@ -289,9 +266,9 @@ export function createAuthoritiesWorkspaceApplication(
       return pendingDiscrepancies((await open(scope, id)).draft, signal);
     },
     async resolveDiscrepancy(scope: ApplicationScope, id: string, input: {
-      revision: number; id: string; action: AuthoritiesDiscrepancyRequest;
+      id: string; action: AuthoritiesDiscrepancyRequest;
     }, signal?: AbortSignal) {
-      const { draft } = await edit(scope, id, input.revision);
+      const { product, draft } = await open(scope, id);
       const prepared = await prepareAuthoritiesCorrection(draft, input, async (imported) => {
         const snapshot = imported.snapshot;
         if (!snapshot) throw new ApplicationError(409,
@@ -304,7 +281,7 @@ export function createAuthoritiesWorkspaceApplication(
         return { ...source, binding, snapshot };
       }, reviewAuthoritiesDiscrepancies, signal);
       if (prepared.kind === "ignored") {
-        return workProducts.save(scope, id, { revision: input.revision, state: prepared.draft });
+        return workProducts.save(scope, id, { revision: product.revision, state: prepared.draft });
       }
       const { bytes, draft: decided, source } = prepared, { binding, snapshot } = source;
       const version = await documents.addVersion(scope, binding.documentId, {
@@ -320,7 +297,7 @@ export function createAuthoritiesWorkspaceApplication(
         signal?.throwIfAborted();
         const fresh = await reimport(scope, draft, { kind: "document", documentId: binding.documentId,
           version: { versionId: version.id, sha256: version.source_sha256 } });
-        return workProducts.save(scope, id, { revision: input.revision,
+        return workProducts.save(scope, id, { revision: product.revision,
           state: correctedAuthoritiesDraft(decided, fresh, draft.stage) });
       }, "The accepted Authorities correction could not be saved");
     },
@@ -343,9 +320,8 @@ export function createAuthoritiesWorkspaceApplication(
       return workProducts.create(scope,
         { kind: "authorities", title, projectId: input.projectId, state: initial });
     },
-    async addReceipts(scope: ApplicationScope, id: string, revision: number,
-      seeds: readonly GroundedReceiptSeed[]) {
-      const { draft } = await edit(scope, id, revision);
+    async addReceipts(scope: ApplicationScope, id: string, seeds: readonly GroundedReceiptSeed[]) {
+      const { product, draft } = await open(scope, id);
       const incoming = review(await importer.draft(scope, { kind: "receipts", seeds }));
       const current = review(draft);
       const changed = update(draft, { type: "refresh", review: {
@@ -355,50 +331,53 @@ export function createAuthoritiesWorkspaceApplication(
           (authorityId) => !current.authorities[authorityId],
         )],
       } });
-      return workProducts.save(scope, id, { revision, state: changed });
+      return workProducts.save(scope, id, { revision: product.revision, state: changed });
     },
-    async act(scope: ApplicationScope, id: string, revision: number,
-      action: AuthoritiesUserAction) {
-      const { draft } = await edit(scope, id, revision);
-      const changed = applyAuthoritiesUserAction(draft, action, sources);
-      return workProducts.save(scope, id, { revision, state: changed });
+    async act(scope: ApplicationScope, id: string, action: AuthoritiesUserAction) {
+      const { product, draft } = await open(scope, id);
+      return workProducts.save(scope, id, { revision: product.revision,
+        state: applyAuthoritiesUserAction(draft, action, sources) });
     },
-    async prepareSources(scope: ApplicationScope, id: string, revision: number,
-      signal?: AbortSignal, onlyAuthorityId?: string, progress?: Progress) {
-      const { product, draft } = await edit(scope, id, revision);
-      const resolved = await resolveSources(scope,
-        onlyAuthorityId ? draft : await followLatestBindings(scope, draft, signal),
-        product.projectId, signal, onlyAuthorityId, progress);
-      // Every reducer hands back a fresh object, so re-offering a CanLII handoff
-      // the draft already holds reads as a change. Opening a draft that needed
-      // nothing must not spend a revision: compare the state, not the reference.
-      if (!resolved.created.length && (resolved.draft === draft ||
-        canonicalJsonSha256(resolved.draft) === canonicalJsonSha256(draft))) return product;
-      return withRollback(scope, resolved.created, () =>
-        workProducts.save(scope, id, { revision, state: resolved.draft }));
+    /** With `step`, each of gathering's steps goes to the page as it is made, which saves it (`applyGathered`), and
+     *  nothing is saved here; its PDFs are kept in Library as they arrive. */
+    async prepareSources(scope: ApplicationScope, id: string,
+      signal?: AbortSignal, onlyAuthorityId?: string, progress?: Progress,
+      step?: (value: { actions: AuthoritiesAction[]; found?: boolean }) => void) {
+      const { product, draft } = await open(scope, id);
+      const followed = onlyAuthorityId ? draft : await followLatestBindings(scope, draft, signal);
+      if (followed !== draft) await workProducts.save(scope, id, { revision: product.revision, state: followed });
+      // Without `step`, each step is saved here, in order.
+      let saving = Promise.resolve();
+      const save = step ?? (({ actions }) => {
+        if (actions.length) saving = saving.then(async () => { await applyGathered(scope, id, actions); });
+      });
+      await gatherAuthoritySources(followed, { progress, signal,
+        report: (actions) => save({ actions }), found: () => save({ actions: [], found: true }),
+        resolve: (draft, report) => resolveAuthoritiesSources(draft, sources, signal, onlyAuthorityId, progress,
+          false, "resolve", report),
+        keep: ({ filename, bytes }) => keepInLibrary(scope, { filename, fileType: "pdf", bytes }, product.projectId) });
+      await saving;
+      return (await open(scope, id)).product;
     },
-    async refresh(scope: ApplicationScope, id: string, revision: number,
-      receiptSeeds?: readonly GroundedReceiptSeed[]) {
-      const { product, draft } = await edit(scope, id, revision);
+    applyGathered,
+    async refresh(scope: ApplicationScope, id: string, receiptSeeds?: readonly GroundedReceiptSeed[]) {
+      const { product, draft } = await open(scope, id);
       const binding = draft.import.kind === "document"
         ? libraryBinding(draft, draft.import.bindingRole) : null;
       if (!binding && !receiptSeeds?.length) return product;
       const source: AuthoritiesImportSource = binding ??
         { kind: "receipts", seeds: receiptSeeds! };
-      return saveRefresh(scope, product, draft, revision, source);
+      return saveRefresh(scope, product, draft, source);
     },
-    async refreshInput(scope: ApplicationScope, id: string, input: {
-      revision: number; role: string;
-    }) {
-      const { product, draft } = await edit(scope, id, input.revision);
+    async refreshInput(scope: ApplicationScope, id: string, input: { role: string }) {
+      const { product, draft } = await open(scope, id);
       const binding = libraryBinding(draft, input.role);
       if (draft.import.kind === "document" && draft.import.bindingRole === input.role) {
         await currentLibraryVersion(scope, binding, draft.import.fileType);
-        return saveRefresh(scope, product, draft, input.revision,
-          { ...binding, version: "latest" });
+        return saveRefresh(scope, product, draft, { ...binding, version: "latest" });
       }
       const version = (await currentLibraryVersion(scope, binding, "pdf"))!;
-      return workProducts.save(scope, id, { revision: input.revision,
+      return workProducts.save(scope, id, { revision: product.revision,
         state: adoptCurrentPdf(draft, input.role, binding, version) });
     },
     /** The authority still without a PDF that a PDF from the watched folder is, if exactly one. */
@@ -409,21 +388,21 @@ export function createAuthoritiesWorkspaceApplication(
         (authority) => authorityReferenceText(draft, authority, sources));
     },
     attachPdf: (scope: ApplicationScope, id: string, input: {
-      revision: number; authorityId: string; file: DocumentFile; language: AuthoritySourceLanguage;
+      authorityId: string; file: DocumentFile; language: AuthoritySourceLanguage;
       autoFetched?: boolean;
     }) => attachUpload(scope, id, input, (draft, bytes, keep) => attachAuthorityFile(draft, {
       authorityId: input.authorityId, language: input.language, autoFetched: input.autoFetched,
       filename: input.file.filename, bytes, keep })),
     attachBookPdf: (scope: ApplicationScope, id: string, input: {
-      revision: number; slot: AuthoritiesBookSlot; file: DocumentFile; supplementId?: string;
+      slot: AuthoritiesBookSlot; file: DocumentFile;
     }) => attachUpload(scope, id, input, (draft, bytes, keep) => attachBookFile(draft, {
-      slot: input.slot, supplementId: input.supplementId, filename: input.file.filename, bytes, keep })),
+      slot: input.slot, filename: input.file.filename, bytes, keep })),
     async attachLibraryPdf(scope: ApplicationScope, id: string, input: {
-      revision: number; documentId: string; versionId: string;
+      documentId: string; versionId: string;
       target: { kind: "authority"; authorityId: string; language: AuthoritySourceLanguage } |
-        { kind: "book"; slot: AuthoritiesBookSlot; supplementId?: string };
+        { kind: "book"; slot: AuthoritiesBookSlot };
     }) {
-      const { draft } = await edit(scope, id, input.revision);
+      const { product, draft } = await open(scope, id);
       const version = await documents.metadata(scope, input.documentId);
       if (!version || version.current_version_id !== input.versionId ||
           version.file_type.toLowerCase() !== "pdf") {
@@ -435,7 +414,7 @@ export function createAuthoritiesWorkspaceApplication(
       const keep = async (): Promise<KeptPdf> => ({
         binding: { kind: "document", documentId: input.documentId, version: "latest" },
         reference: { documentId: input.documentId, versionId: input.versionId }, filename: version.filename });
-      return workProducts.save(scope, id, { revision: input.revision,
+      return workProducts.save(scope, id, { revision: product.revision,
         state: input.target.kind === "authority"
           ? await attachAuthorityFile(draft, { authorityId: input.target.authorityId, language: input.target.language,
             filename: version.filename, bytes: file.bytes, keep })
@@ -479,7 +458,7 @@ export function createAuthoritiesWorkspaceApplication(
           // An explicit recognition request also repairs missing retained artifacts;
           // an OCR profile alone is not proof that its selectable text still exists.
           const bytes = await resolved.readBytes();
-          const prepared = await preparePdf({ ...reference, bytes, ocrProvider: null, doc: false, instrument: instrumentReading(authority) });
+          const prepared = await preparePdf({ ...reference, bytes, ...AUTHORITY_PDF, instrument: instrumentReading(authority) });
           if (pages?.some((page) => page > prepared.pageCount)) throw new ApplicationError(400,
             `Choose page numbers within the PDF for ${source.filename}.`);
           const citations = authorityCitationForms(draft, authority.id);
@@ -498,9 +477,9 @@ export function createAuthoritiesWorkspaceApplication(
           return { role: source.bindingRole, documentId: resolved.documentId };
         }));
     },
-    async build(scope: ApplicationScope, id: string, revision: number, signal?: AbortSignal, progress?: Progress):
+    async build(scope: ApplicationScope, id: string, signal?: AbortSignal, progress?: Progress):
       Promise<{ product: AuthoritiesProduct; receipt: AuthoritiesBuildResult["receipt"] }> {
-      const { product, draft: storedDraft } = await edit(scope, id, revision);
+      const { product, draft: storedDraft } = await open(scope, id), { revision } = product;
       const draft = await followLatestBindings(scope, storedDraft, signal);
       let built: AuthoritiesBuildResult;
       try {

@@ -23,16 +23,20 @@ reference parity; remaining release gates are in
 
 ## Workflow
 
-Import a brief/factum through three steps, each beside a live preview: the court
-(the last one used is preselected) with the cover and the index, drawn by the book's
-renderer; source handling and scanned PDFs, beside a source that has arrived; and
-passage marking, beside a marked page. The court's defaults finish the import from
-any step. The brief is read when it is chosen, so its citations, sources and scans
-are worked on while the steps are open; finishing applies only the choices that
-differ from those it was read with. Changing the court later keeps every setting the
-user chose (any that differs from the outgoing court's default), applies the new
-court's locks and defaults, and says which settings it changed. The steps' choices
-reappear closed at Sources and Highlights and as the cover and index at Build.
+Import a brief/factum through four steps, each beside a live preview of what its
+choices make: Cover (the court, the last one used preselected, and the cover);
+Index (groups, order, subsequent history, tab numbering, what the index lists, TAB
+pages and bookmarks); Pages (whole or excerpt by kind, excerpt context, each case's
+printed link); and Marking. A court that takes only a table has its table's choices
+and Marking. The court's defaults finish the import from any step. The brief is read
+when it is chosen, so its citations, sources and scans are worked on while the steps
+are open; finishing applies only the choices that differ from those it was read
+with. Changing the court later keeps every setting the user chose (any that differs
+from the outgoing court's default), applies the new court's locks and defaults, and
+says which settings it changed. Cover, Index and Pages reappear at Build's Book
+card; Marking at Highlights. Source handling and Scanned PDFs are not import steps:
+they sit under Sources › Source settings, a new draft takes the last source handling
+chosen there, and choices a court locks are not shown.
 Build lists three outputs: the Book of
 Authorities, the Word copy (for a PDF brief, the Table of Authorities), and the final
 PDF. The book can be turned off for a table-only build; Manual mode always makes
@@ -46,10 +50,13 @@ after inspection unless the user chose page-margin mode. Pinpoint changes update
 recognition demand even for an already tracked PDF; paused/cancelled work stays
 stopped until resumed. Old asynchronous responses cannot finish newer OCR demand.
 PDF inspection is reused by source hash. Citation edits and leaving Citations keep
-source gathering running. Saving gathered results retries against the latest draft
-revision; acquisition is not streamed one case at a time.
-**Find missing PDFs** opens source instructions when requested. Lookup results do
-not open that dialog or move keyboard focus.
+source gathering running. Each source is saved and shown as it is found, in both hosts:
+the runtime reports each step of the shared gathering (`gatherAuthoritySources`), the
+host carries it (the page's worker, or Beaver's followed `/sources` stream, its PDFs kept
+in Library), and the workspace's one step queue saves it through `applyGathered`,
+behind the user's own edits.
+When a draft's lookup ends with PDFs still missing, Sources opens the instructions
+for adding them once; there is no button for them.
 Resolve remaining source identities and attachments before highlight review; build follows review.
 
 After Sources, scanned inputs open the **Recognize text** modal before Highlights.
@@ -92,10 +99,12 @@ assembly worker.
 
 User authority order is distinct from Table of Authorities sorting. Each included
 authority occupies a monotonically numbered slot even when its PDF is missing;
-excluded authorities do not. Supplemental material follows the included sequence.
-Drag and keyboard movement change authority order through the same operation.
-Custom tab labels/styles belong to fixed slots, not to the authorities moving
-between them.
+excluded authorities do not. A PDF that is not a cited authority goes in as a source
+added by hand (Add source, then its PDF). Drag and keyboard movement change authority
+order through the same operation. The numbering pattern (style, start, prefix) is
+the book's, set with the index; a row's own label (`AuthorityIdentity.tabLabel`, its
+options menu's Change tab label) belongs to that authority and moves with it, and
+the slots after it keep counting.
 
 A statute goes in the book whole or as an excerpt, chosen on its Sources row and
 kept as `AuthorityIdentity.excerpt`, else as the import's Excerpts step sets

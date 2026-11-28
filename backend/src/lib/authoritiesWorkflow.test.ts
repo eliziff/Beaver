@@ -39,9 +39,11 @@ describe("Authorities workflow contracts", () => {
     expect(decodeAuthoritiesUserAction({ type: "move-authority", authorityId: "Zulu", toIndex: 2 }))
       .toEqual({ type: "move-authority", authorityId: "Zulu", toIndex: 2 });
     expect(decodeAuthoritiesUserAction({ type: "set-settings", settings: { tabStart: 4, tabPrefix: "Schedule ",
-      tabLabels: ["Intro", ""], allowIncomplete: true } })).toEqual({ type: "set-settings", settings: {
-      tabStart: 4, tabPrefix: "Schedule ", tabLabels: ["Intro", ""], allowIncomplete: true,
+      allowIncomplete: true } })).toEqual({ type: "set-settings", settings: {
+      tabStart: 4, tabPrefix: "Schedule ", allowIncomplete: true,
     } });
+    expect(decodeAuthoritiesUserAction({ type: "set-authority-tab-label", authorityId: "Zulu", label: "Tab 5A" }))
+      .toEqual({ type: "set-authority-tab-label", authorityId: "Zulu", label: "Tab 5A" });
     expect(() => decodeAuthoritiesUserAction({ type: "set-settings", settings: { tabStart: 0 } })).toThrow();
     expect(() => decodeAuthoritiesUserAction({ type: "set-settings", settings: { allowIncomplete: "yes" } })).toThrow();
     expect(() => decodeAuthoritiesUserAction({ type: "set-stage", stage: "export-everything" })).toThrow();

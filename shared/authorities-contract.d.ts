@@ -24,7 +24,6 @@ export type AuthoritiesBuildSettings = {
   tabStyle: "numeric" | "alpha" | "lower-alpha" | "roman" | "lower-roman";
   tabStart?: number;
   tabPrefix?: string;
-  tabLabels?: string[];
   /** Explicit draft export only; never a representation of filing completeness. */
   allowIncomplete?: boolean;
   /** The tab reference after each citation in the Word copy and the final PDF's brief. */
@@ -184,6 +183,8 @@ export type AuthorityIdentity = {
   citation: string;
   name: string | null;
   displayName: string | null;
+  /** The tab this authority is filed under in place of the numbering pattern ("Tab 5A"). */
+  tabLabel?: string;
   evidenceIds: string[];
   locators: Array<{ kind: string; label: string }>;
   sourceIdentity: AuthoritySourceIdentity | null;
@@ -280,6 +281,7 @@ export type AuthoritiesUserAction =
       citation: string; name: string | null }
   | { type: "rename-authority"; authorityId: string; displayName: string | null }
   | { type: "set-authority-link"; authorityId: string; url: string | null }
+  | { type: "set-authority-tab-label"; authorityId: string; label: string | null }
   /** The case the brief's name finds is the one meant: the authority takes its citation and keeps
    *  the brief's name. */
   | { type: "use-named-case"; authorityId: string }
@@ -310,7 +312,7 @@ export type AuthoritiesUserAction =
   | { type: "begin-canlii-handoff"; authorityId: string }
   | { type: "clear-authority-source"; authorityId: string }
   | { type: "clear-book-part"; slot: "cover" | "index" | "brief" }
-  | { type: "remove-book-supplement"; id: string }
+
   | { type: "set-cover"; cover: AuthoritiesCover }
   | { type: "set-profile"; profileId: AuthoritiesProfileId }
   | { type: "set-settings"; settings: Partial<AuthoritiesBuildSettings> }

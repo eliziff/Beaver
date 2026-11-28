@@ -1,11 +1,11 @@
-import { randomUUID } from "node:crypto";
 import { ApplicationError } from "./applicationError";
-import { AuthoritiesDomainError, attachedAuthoritySources, authorityCitationForms, canliiCasePage, reduceAuthoritiesDraft, authoritiesDraftEditor,
-  authoritiesProfile, unusedScanOnlyAuthority, type AuthoritiesAction, type AuthoritiesBuildSettings,
+import { AuthoritiesDomainError, attachedAuthoritySources, reduceAuthoritiesDraft, authoritiesDraftEditor,
+  authoritiesProfile, type AuthoritiesAction, type AuthoritiesBuildSettings,
   type AuthoritiesDraft, type AuthoritiesFreshReview, type AuthorityIdentity,
   type AuthorityKind, type AuthorityOccurrence, type AuthoritySourceLanguage, type AuthorityCitedCase,
   type AuthoritiesOutputMode, type AuthoritiesProfileId } from "./authoritiesDomain";
-import { plainAuthorityPdf } from "./authoritiesPdf";
+import { authorityCitationForms, canliiCasePage, unusedScanOnlyAuthority } from "./authoritiesLedger";
+import { plainAuthorityPdf } from "./authorityPdfText";
 import { a2ajStorePath } from "./legalDataPath";
 import { canonicalJsonSha256, sha256 } from "./hash";
 import { structureNative } from "./structureNative";
@@ -98,7 +98,7 @@ export function attachAuthorityPdf(draft: AuthoritiesDraft, authority: Authority
 export function attachSourceAction(draft: AuthoritiesDraft, authority: AuthorityIdentity,
   binding: WorkProductInput, filename: string,
   sourceSha256: string, language: AuthoritySourceLanguage, { origin = "manual",
-    sourceUrl = authority.source.kind === "pending-canlii" ? authority.source.pdfUrl
+    sourceUrl = authority.source.kind === "pending-canlii" ? authority.source.pageUrl
       : attachedAuthoritySources(authority.source).find(source => source.language === language)?.sourceUrl
         ?? authority.sourceIdentity?.externalUrl ?? null, pageCount, pageLabels, pagesNeedingOcr }: AttachOptions = {}): AuthoritiesAction {
   return { type: "attach-source", authorityId: authority.id, bindingRole:
@@ -215,27 +215,15 @@ export async function authorityPdfCaption(draft: AuthoritiesDraft, authorityId: 
 }
 
 export function attachAuthoritiesBookPdf(draft: AuthoritiesDraft, input: {
-  slot: AuthoritiesBookSlot; supplementId?: string;
+  slot: AuthoritiesBookSlot;
 }, binding: WorkProductInput, filename: string,
 sourceSha256: string) {
-  if (input.supplementId && input.slot !== "supplemental") {
-    throw new ApplicationError(400, "Only another book PDF can have a supplemental ID");
-  }
   if (input.slot === "brief" && (draft.import.kind !== "document" || draft.import.fileType !== "docx")) {
     throw new ApplicationError(400, "Only a Word brief takes a separate brief PDF");
   }
-  const existing = input.slot === "supplemental"
-    ? draft.bookParts.supplements.find(({ id }) => id === input.supplementId)
-    : draft.bookParts[input.slot];
-  if (input.supplementId && !existing) {
-    throw new ApplicationError(409, "This book PDF is no longer in the draft");
-  }
-  const partId = input.slot === "supplemental" ? input.supplementId ?? randomUUID() : input.slot;
-  const pdf = { bindingRole: existing?.bindingRole ?? `book:${input.slot}:${partId}`, filename,
+  const pdf = { bindingRole: draft.bookParts[input.slot]?.bindingRole ?? `book:${input.slot}:${input.slot}`, filename,
     sourceSha256 };
-  return input.slot === "supplemental"
-    ? updateAuthoritiesDraft(draft, { type: "set-book-supplement", supplement: { ...pdf, id: partId }, binding })
-    : updateAuthoritiesDraft(draft, { type: "set-book-part", slot: input.slot, pdf, binding });
+  return updateAuthoritiesDraft(draft, { type: "set-book-part", slot: input.slot, pdf, binding });
 }
 
 const sameValue = (values: unknown[]) => values.length > 0 &&
@@ -368,9 +356,7 @@ function trimmedRange(unit: AuthoritiesDraft["units"][number], start: number, en
 }
 
 function selectedRange(draft: AuthoritiesDraft, occurrenceId: string, start: number, end: number) {
-  const occurrence = draft.occurrences[occurrenceId];
-  const unit = occurrence && draft.units.find(({ id }) => id === occurrence.unitId);
-  if (!occurrence || !unit) throw new ApplicationError(400, "Select text inside this citation unit");
+  const { occurrence, unit } = reviewItem(draft, occurrenceId);
   return { occurrence, unit, ...trimmedRange(unit, start, end) };
 }
 
@@ -419,14 +405,12 @@ function chosenAuthorityMatch(matches: CitationOccurrence[], occurrence: Authori
   throw new ApplicationError(400, "Select one complete authority citation");
 }
 
-function removeUnusedDetections(draft: AuthoritiesDraft, donors: AuthorityOccurrence[],
+function removeUnusedDetections(editor: ReturnType<typeof editAuthoritiesDraft>, donors: AuthorityOccurrence[],
   retainedId: string | null) {
-  let changed = draft;
   for (const id of new Set(donors.flatMap(({ authorityId }) => authorityId ? [authorityId] : []))) {
-    if (id === retainedId || !unusedScanOnlyAuthority(changed, id)) continue;
-    changed = updateAuthoritiesDraft(changed, { type: "remove-authority", authorityId: id });
+    if (id !== retainedId && unusedScanOnlyAuthority(editor.draft, id))
+      editor.apply({ type: "remove-authority", authorityId: id });
   }
-  return changed;
 }
 
 function correctOccurrenceSpan(draft: AuthoritiesDraft,
@@ -464,17 +448,14 @@ function correctOccurrenceSpan(draft: AuthoritiesDraft,
   const match = chosenAuthorityMatch(sources.occurrences(selected.text, selected.start), occurrence,
     draft, sources);
   const key = match ? lookupKey(sources, match.spans.coreSpan.text) : "";
-  let changed = draft;
-  // The span the occurrence extends from: the selection itself for a parsed match,
-  // but manualOccurrence's whitespace-trimmed bounds on the manual path.
+  const editor = editAuthoritiesDraft(draft);
   let basis = { start: selected.start, end: selected.end };
   if (match && key) {
     const known = knownAuthority(draft, key, sources);
     const discovered = known ?? parsedAuthority(match, key);
-    if (!known) changed = updateAuthoritiesDraft(draft,
-      { type: "add-authority", authority: discovered });
+    if (!known) editor.apply({ type: "add-authority", authority: discovered });
     const selectedName = styledName(match);
-    if (known && selectedName && !known.name && !known.displayName) changed = updateAuthoritiesDraft(changed,
+    if (known && selectedName && !known.name && !known.displayName) editor.apply(
       { type: "rename-authority", authorityId: known.id, displayName: selectedName });
     Object.assign(occurrence, match.spans, {
       kind: parsedKind(match), citation: match.spans.coreSpan.text,
@@ -497,9 +478,9 @@ function correctOccurrenceSpan(draft: AuthoritiesDraft,
   if (previousPinpoint?.phrase) occurrence.pinpointPhrase = previousPinpoint.phrase;
   else delete occurrence.pinpointPhrase;
   Object.assign(occurrence, basis, { text: selected.unit.text.slice(basis.start, basis.end) });
-  changed = updateAuthoritiesDraft(changed, { type: "replace-occurrences",
-    occurrenceIds: [occurrence.id, ...absorbedIds], replacements: [occurrence] });
-  return removeUnusedDetections(changed, donors, occurrence.authorityId);
+  editor.apply({ type: "replace-occurrences", occurrenceIds: [occurrence.id, ...absorbedIds], replacements: [occurrence] });
+  removeUnusedDetections(editor, donors, occurrence.authorityId);
+  return editor.result();
 }
 
 const placed = (item: AuthorityOccurrence["pinpoints"][number]): item is Pinpoint =>
@@ -510,15 +491,6 @@ type Pinpoint = AuthorityOccurrence["pinpoints"][number] & { start: number; end:
  *  three words back, give their kind. Unless `strict`, a value with no such words is a page. */
 const pinpointsAt = (text: string, start: number, end: number, strict = false): Pinpoint[] =>
   structureNative().pinpointsAt(text, start, end, strict);
-
-/** The pinpoints a selection of a unit's text holds, read as a save reads them: the review shows
- *  an added pinpoint whole, its kind included, without waiting for the save. */
-export function readPinpoints(text: unknown, start: unknown, end: unknown) {
-  const unit = typeof text === "string" ? text : "", from = Number(start), to = Number(end);
-  if (!Number.isInteger(from) || !Number.isInteger(to) || from < 0 || to > unit.length || to <= from)
-    throw new ApplicationError(400, "Select the pinpoint in this citation's paragraph or footnote");
-  return pinpointsAt(unit, from, to).map(({ kind, start, end }) => ({ kind, start, end }));
-}
 
 /** The citation's pinpoints as given, its range untouched: they may lie anywhere in its unit. */
 function placePinpoints(draft: AuthoritiesDraft, current: AuthorityOccurrence,
@@ -582,9 +554,10 @@ function setCitationRange(draft: AuthoritiesDraft,
         replacements.push(manualOccurrence(draft, selected.unit, start, end, [donor], sources));
     }
   }
-  const changed = updateAuthoritiesDraft(withDiscovered(draft, replacements), { type: "replace-occurrences",
-    occurrenceIds: donors.map(({ id }) => id), replacements: replacements.map(({ occurrence }) => occurrence) });
-  const editor = editAuthoritiesDraft(changed);
+  const editor = editAuthoritiesDraft(draft);
+  addDiscovered(editor, replacements);
+  editor.apply({ type: "replace-occurrences", occurrenceIds: donors.map(({ id }) => id),
+    replacements: replacements.map(({ occurrence }) => occurrence) });
   for (const { occurrence, parsedName } of replacements) {
     const authority = occurrence.authorityId && editor.draft.authorities[occurrence.authorityId];
     if (!authority || !parsedName) continue;
@@ -592,15 +565,14 @@ function setCitationRange(draft: AuthoritiesDraft,
     authority.mentionedAs = parsedName;
     if (!authority.sourceIdentity && !authority.userAdded) authority.name = parsedName;
   }
-  return removeUnusedDetections(editor.result(), donors, replacement.occurrence.authorityId);
+  removeUnusedDetections(editor, donors, replacement.occurrence.authorityId);
+  return editor.result();
 }
 
-/** The draft with the authorities its replacement citations found listed. */
-function withDiscovered(draft: AuthoritiesDraft, replacements: ReturnType<typeof manualOccurrence>[]) {
-  let changed = draft;
-  for (const { discovered } of replacements) if (discovered && !changed.authorities[discovered.id])
-    changed = updateAuthoritiesDraft(changed, { type: "add-authority", authority: discovered });
-  return changed;
+/** Adds any authorities discovered by replacement citations into `editor`. */
+function addDiscovered(editor: ReturnType<typeof editAuthoritiesDraft>, replacements: ReturnType<typeof manualOccurrence>[]) {
+  for (const { discovered } of replacements) if (discovered && !editor.draft.authorities[discovered.id])
+    editor.apply({ type: "add-authority", authority: discovered });
 }
 
 /** The counterpart of set-pinpoint-span: a pinpoint that belongs to another citation. The
@@ -696,12 +668,13 @@ function editOccurrences(draft: AuthoritiesDraft,
       [previous, occurrence], sources)];
     ids = [previous.id, occurrence.id];
   }
-  const changed = withDiscovered(draft, replacements);
-  return action.type === "split-occurrence"
-    ? updateAuthoritiesDraft(changed, { type: "split-occurrence", occurrenceId: action.occurrenceId,
-      replacements: [replacements[0].occurrence, replacements[1].occurrence] })
-    : updateAuthoritiesDraft(changed, { type: "merge-occurrences", occurrenceIds: ids,
-      replacement: replacements[0].occurrence });
+  const editor = editAuthoritiesDraft(draft);
+  addDiscovered(editor, replacements);
+  editor.apply(action.type === "split-occurrence"
+    ? { type: "split-occurrence", occurrenceId: action.occurrenceId,
+      replacements: [replacements[0].occurrence, replacements[1].occurrence] }
+    : { type: "merge-occurrences", occurrenceIds: ids, replacement: replacements[0].occurrence });
+  return editor.result();
 }
 
 export function applyAuthoritiesUserAction(
@@ -739,7 +712,10 @@ export function applyAuthoritiesUserAction(
   if (action.type === "add-occurrence") return addOccurrence(draft, action, sources);
   if (action.type === "remove-occurrence") {
     const { occurrence } = reviewItem(draft, action.occurrenceId);
-    return removeUnusedDetections(updateAuthoritiesDraft(draft, action), [occurrence], null);
+    const editor = editAuthoritiesDraft(draft);
+    editor.apply(action);
+    removeUnusedDetections(editor, [occurrence], null);
+    return editor.result();
   }
   return action.type === "split-occurrence" || action.type === "merge-occurrence"
     ? editOccurrences(draft, action, sources) : updateAuthoritiesDraft(draft, action);

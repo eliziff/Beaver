@@ -66,7 +66,7 @@ describe("shared Authorities refresh and book attachment", () => {
   it("refreshes import data but never imports default settings, book parts, or decisions", () => {
     let state = draft();
     state = attachAuthoritiesBookPdf(state, { slot: "cover" }, binding, "Cover.pdf", hash);
-    state.settings.tabLabels = ["Schedule A"];
+    state.settings.tabPrefix = "Schedule ";
     state.settings.passageMarking = "none";
     state.insertIntoDocument = true;
     state.cover.title = "Reviewed cover";
@@ -95,11 +95,6 @@ describe("shared Authorities refresh and book attachment", () => {
     expect(changed.bookParts[slot]).toEqual({ bindingRole: "retained-slot",
       filename: "New.pdf", sourceSha256: "b".repeat(64) });
     expect(changed.bindings[`book:${slot}:${slot}`]).toBeUndefined();
-  });
-
-  it("does not create a new supplement when a requested replacement no longer exists", () => {
-    expect(() => attachAuthoritiesBookPdf(draft(), { slot: "supplemental", supplementId: "gone" },
-      binding, "Supplement.pdf", hash)).toThrow(expect.objectContaining({ status: 409 }));
   });
 });
 

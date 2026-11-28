@@ -1,7 +1,8 @@
 /** How the book of authorities reads its sources' PDFs. Only a host that builds the book loads this. */
 import { authoritiesInputPlan } from "mike/shared/authorities-sources.mjs";
 import { authoritiesTextRoles, authorityFilingTargets, authorityPassageTargets, bookScanPolicy } from "./authoritiesBuild";
-import { authorityCitationForms, authoritiesProfile, type AuthoritiesDraft } from "./authoritiesDomain";
+import { authoritiesProfile, type AuthoritiesDraft } from "./authoritiesDomain";
+import { authorityCitationForms } from "./authoritiesLedger";
 import { authorityPdfOutline, authorityPdfReading, instrumentReading } from "./authorityPdfText";
 import { structureNative } from "./structureNative";
 

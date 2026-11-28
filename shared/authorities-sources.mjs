@@ -129,10 +129,9 @@ export const authorityReproducedInBook = (draft, authority) =>
 export const authoritiesBookPdfs = (draft) => [
   ...(draft.bookParts.cover ? [draft.bookParts.cover] : []),
   ...(draft.bookParts.index ? [draft.bookParts.index] : []),
-  ...draft.bookParts.supplements,
 ];
 /** Where an uploaded PDF goes when it is not an authority's own source. */
-export const AUTHORITIES_BOOK_SLOTS = ["cover", "index", "supplemental", "brief"];
+export const AUTHORITIES_BOOK_SLOTS = ["cover", "index", "brief"];
 /** A PDF the user saved from their Word brief: the final PDF's brief when no converter runs. */
 export const authoritiesBriefPdf = (draft) => draft.settings?.finalPdf && draft.import.kind === "document" &&
   draft.import.fileType === "docx" && draft.bookParts.brief || null;

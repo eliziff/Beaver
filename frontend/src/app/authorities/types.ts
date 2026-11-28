@@ -7,8 +7,7 @@ export type {
   AuthoritiesProfile, QuotationDiff,
 } from "../../../../shared/authorities-contract.d.ts";
 
-export type { AuthoritySourceLanguage, AttachedAuthoritySource, AuthoritiesBoundPdf,
-  AuthoritiesBookSupplement } from "../../../../shared/authorities-sources.mjs";
+export type { AuthoritySourceLanguage, AttachedAuthoritySource, AuthoritiesBoundPdf } from "../../../../shared/authorities-sources.mjs";
 import type { WorkProduct } from "@/app/lib/workProducts";
 
 export type AuthoritiesProduct = WorkProduct<AuthoritiesDraft>;

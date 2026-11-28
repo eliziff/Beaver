@@ -389,7 +389,7 @@ async fn rows<D: Source>(request: &Request, host: &Host<D>) -> Vec<Row> {
         }
         let full = occurrences.iter().filter(|(_, other)| other.authority_id == item.authority_id && other.kind != "reference")
             .collect::<Vec<_>>();
-        let cites = full.iter().filter(|(other, _)| *other < at).last().or(full.first())?;
+        let cites = full.iter().rfind(|(other, _)| *other < at).or(full.first())?;
         part_at(cites.0)
     }).collect::<Vec<_>>();
     // The part a reference names directly, else its origin.

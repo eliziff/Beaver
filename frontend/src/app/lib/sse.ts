@@ -44,9 +44,9 @@ export async function* readSseData(
     }
 }
 
-/** Progress records precede a result whose bytes remain untouched. */
+/** Progress records and events precede a result whose bytes remain untouched. */
 export async function readFollowedResponse(stream: ReadableStream<Uint8Array>,
-  progress: (message: string) => void): Promise<Response> {
+  progress: (message: string) => void, event?: (value: unknown) => void): Promise<Response> {
   const reader = stream.getReader(), decoder = new TextDecoder();
   let buffer = new Uint8Array(0);
   for (;;) {
@@ -59,9 +59,10 @@ export async function readFollowedResponse(stream: ReadableStream<Uint8Array>,
       continue;
     }
     const line = JSON.parse(decoder.decode(buffer.subarray(0, newline))) as
-      { progress: string } | { result: { status: number; type: string } };
+      { progress: string } | { event: unknown } | { result: { status: number; type: string } };
     buffer = buffer.subarray(newline + 1);
     if ("progress" in line) { progress(line.progress); continue; }
+    if ("event" in line) { event?.(line.event); continue; }
     const rest = buffer;
     const body = new ReadableStream<Uint8Array>({
       start: (controller) => { if (rest.length) controller.enqueue(rest); },

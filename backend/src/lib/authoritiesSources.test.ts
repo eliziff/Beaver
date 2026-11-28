@@ -16,7 +16,7 @@ function draft() {
       [role, { handleId: role }])),
     authorities: { included: authority([source("en"), source("fr", "fr")]),
       excluded: authority([source("excluded")], true) },
-    bookParts: { cover: source("cover"), index: null, supplements: [] },
+    bookParts: { cover: source("cover"), index: null },
     outputMode: "both" as "table" | "book" | "both", insertIntoDocument: false,
     stage: "build" as "citations" | "sources" | "highlights" | "build",
   };

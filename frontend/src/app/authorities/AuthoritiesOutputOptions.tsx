@@ -6,7 +6,7 @@ import { cn } from "@/app/lib/utils";
 
 /** The outputs a brief can ask for: its Word copy, the tab references in it, and the final PDF
  *  with the book appended. */
-export type AuthoritiesOutputOptionsValue = { insertIntoDocument?: boolean } &
+type AuthoritiesOutputOptionsValue = { insertIntoDocument?: boolean } &
   Partial<Pick<AuthoritiesBuildSettings, "tableDelivery" | "citationSuffix" | "citationSuffixLabel" | "tabPrefix" |
     "finalPdf" | "linkTabs" | "linkPinpoints">>;
 

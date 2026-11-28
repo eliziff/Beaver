@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { authorityName } from "./authorityPresentation";
+import { authorityName } from "./workspaceHelpers";
 import type { AuthoritiesHost } from "./host";
 import type { AuthoritiesProduct } from "./types";
 import { canonicalJson } from "../../../../shared/canonical-json.mjs";
 
-export type ScannedPdf = { role: string; name: string; sourceSha256: string; textlessPages: number[]; demand?: string };
+type ScannedPdf = { role: string; name: string; sourceSha256: string; textlessPages: number[]; demand?: string };
 /** `pages` is the pass being read now (empty for the whole PDF); `recognized` is what it has finished. Asked for, a
  *  source is starting; once the host has it, it waits behind other sources or runs. */
 export type SourceOcrStatus = ScannedPdf & { documentId?: string; pages?: number[]; recognized: number; error?: string;

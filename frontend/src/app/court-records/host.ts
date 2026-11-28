@@ -64,6 +64,9 @@ export interface CourtRecordsHost {
   importDraftOutput?(choice: DraftOutputChoice, destination: DocumentKind,
     progress?: PreparationProgress):
     Promise<PreparedFile>;
+  /** Starts an Authorities draft from the filing's brief, under the filing's court: its id. */
+  makeAuthorities?(brief: { documentId: string; title: string }, courtId: string,
+    projectId: string | null): Promise<string>;
   saveArtifacts?(input: { artifacts: BuildArtifact[]; product: WorkProduct<CourtRecordDraft>;
     entries: RecordEntry[]; receipt: CourtRecordReceipt }): Promise<{
     documents: Document[];

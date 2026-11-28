@@ -3,15 +3,16 @@
 // what it delivers is opened.
 import path from "node:path";
 import { fixtureA2aj } from "../fixtures.mjs";
-import { attach, build, chooseCourt, dock, downloads, importBrief, outputMode, outputOptions, outputsChange, row, setOption, step } from "../flows.mjs";
+import { attach, build, chooseSources, chooseCourt, dock, downloads, importBrief, outputMode, outputOptions, outputsChange, row, setOption, step } from "../flows.mjs";
 import { BUDGETS } from "../harness.mjs";
 import { checkPdf } from "../outputs.mjs";
 
 const pick = (files, pattern) => Object.entries(files).find(([name]) => pattern.test(name))?.[1];
 /** A fixture brief with its statute and recognized scan attached, at Build. */
 async function toBuild(app, fixtures, { sourceMode, scan = true } = {}) {
-  await importBrief(app, fixtures.briefPdf, { sourceMode, scanned: scan ? "full" : undefined });
+  await importBrief(app, fixtures.briefPdf);
   await step(app, "Sources", { via: "next" });
+  await chooseSources(app, { sourceMode, scanned: scan ? "full" : undefined });
   await attach(app, "Waterways Licensing Act", fixtures.statute);
   if (scan) {
     await attach(app, "Lakeshore", fixtures.scan);
@@ -110,17 +111,15 @@ export const SETTINGS_CASES = [{
     const app = await open({ network: { a2aj: fixtureA2aj() } });
     await app.load();
     await importBrief(app, fixtures.briefDocx);
-    await step(app, "Sources", { via: "next" });
-    const help = app.button("Find missing PDFs");
+    // Sources that could not be fetched: the help opens on its own, and holds the keyboard until closed.
     const guidance = app.page.getByRole("dialog", { name: "Some sources need adding" });
-    record.check(!await guidance.isVisible(), "source lookup does not open a dialog");
-    await help.focus(); await app.page.keyboard.press("Enter");
+    await app.page.removeLocatorHandler(guidance);
+    await step(app, "Sources", { via: "next" });
     await guidance.waitFor();
     for (let i = 0; i < 5; i++) await app.page.keyboard.press("Tab");
     record.check(await guidance.evaluate(dialog => dialog.contains(document.activeElement)), "source help keeps keyboard focus in the dialog");
     await app.interact("close source help with Escape", () => app.page.keyboard.press("Escape"), { rest: 0 });
     await guidance.waitFor({ state: "detached" });
-    record.check(await help.evaluate(button => button === document.activeElement), "source help restores focus to its button");
     await attach(app, "Waterways Licensing Act", fixtures.statute);
     await step(app, "Highlights", { via: "next" });
     await step(app, "Build book", { via: "next" });

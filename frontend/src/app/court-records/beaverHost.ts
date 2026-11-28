@@ -8,9 +8,10 @@ import {
 } from "@/app/lib/api/documents";
 import {
   buildAuthorities,
-  prepareAuthoritiesSources,
+  createAuthorities,
   refreshAuthoritiesInput,
 } from "@/app/lib/api/authorities";
+import { beaverAuthoritiesHost } from "@/app/authorities/beaverHost";
 import {
   createWorkProduct,
   deleteWorkProduct,
@@ -46,6 +47,7 @@ import { canonicalJson } from "../../../../shared/canonical-json.mjs";
 import { acceptsWorkProductOutput } from "../../../../shared/court-record-work-products.mjs";
 import { mentionKey } from "../../../../shared/court-record-exhibits.mjs";
 import type { AuthoritiesProduct } from "../authorities/types";
+import { AUTHORITIES_PROFILES } from "../authorities/profiles";
 
 const resolutionRequests = new Map<string, Promise<WorkProductResolution>>();
 function currentResolution(id: string, progress?: PreparationProgress) {
@@ -55,17 +57,16 @@ function currentResolution(id: string, progress?: PreparationProgress) {
     if (resolution.freshness === "current" || resolution.product.kind !== "authorities") {
       return resolution;
     }
-    let product = resolution.product;
     try {
       const changed = Object.entries(resolution.inputs)
         .filter(([, input]) => input.status === "changed").map(([role]) => role);
       if (changed.length) {
         progress?.(`Refreshing ${resolution.product.title}`);
         for (const role of changed) {
-          product = await refreshAuthoritiesInput(id, role, product.revision);
+          await refreshAuthoritiesInput(id, role);
         }
       }
-      product = await prepareAuthoritiesSources(id, product.revision);
+      const product = await beaverAuthoritiesHost.prepareSources(id);
       const draft = product.state as AuthoritiesProduct["state"];
       for (const authority of Object.values(draft.authorities)) {
         if (authority.excluded || authority.source.kind !== "attached") continue;
@@ -77,7 +78,7 @@ function currentResolution(id: string, progress?: PreparationProgress) {
         }
       }
       progress?.(`Building ${resolution.product.title}`);
-      await buildAuthorities(id, product.revision);
+      await buildAuthorities(id);
       return getWorkProductResolution(id);
     } catch (error) {
       const detail = error instanceof Error ? `: ${error.message}` : ".";
@@ -159,6 +160,11 @@ export const beaverCourtRecordsHost: CourtRecordsHost = {
       }));
   },
   importDraftOutput: prepareDraftOutput,
+  async makeAuthorities(brief, courtId, projectId) {
+    const profile = AUTHORITIES_PROFILES.find((item) => item.courtId === courtId);
+    return (await createAuthorities({ source: { kind: "document", documentId: brief.documentId, version: "latest" },
+      title: brief.title, projectId, ...(profile && { settings: { profileId: profile.id } }) })).id;
+  },
   async resolveInput(input, progress, destination) {
     if (input.kind === "work-product-output") {
       if (!destination) return { status: "missing", reason: "unavailable" };

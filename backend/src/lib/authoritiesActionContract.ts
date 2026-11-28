@@ -28,6 +28,7 @@ export function integer(value: unknown, min = 0) {
   if (!Number.isSafeInteger(value) || Number(value) < min) return bad();
   return Number(value);
 }
+const bool = (value: unknown) => typeof value === "boolean" ? value : bad();
 export function choice<T extends string>(value: unknown, choices: readonly T[]): T {
   return typeof value === "string" && choices.includes(value as T) ? value as T : bad();
 }
@@ -50,7 +51,7 @@ export const AUTHORITIES_TOOL_ACTIONS = [
     "remove-authority", "exclude-authority",
     "rename-authority", "clear-authority-source", "set-profile", "set-settings",
     "set-output-mode", "set-document-output", "set-cover", "clear-book-part",
-    "remove-book-supplement", "set-highlight-exclusion",
+    "set-highlight-exclusion",
   ] as const;
 export const AUTHORITIES_SETTINGS_CHOICES = {
   sourceMode: ["automatic", "manual-originals", "render"], tabStyle: ["numeric", "alpha", "lower-alpha", "roman", "lower-roman"],
@@ -73,6 +74,12 @@ export const AUTHORITIES_SETTINGS_CHOICES = {
   supraLinking: ["safest", "safe", "moderate", "aggressive"],
 } as const;
 
+export const AUTHORITIES_BOOLEAN_SETTINGS = [
+  "allowIncomplete", "finalPdf", "linkTabs", "linkPinpoints", "tabPages",
+  "rightHandStarts", "sourceText", "foreignCaseLookup", "excerptFirstPage",
+  "caseLinks", "indexLinks",
+] as const;
+
 export function decodeAuthoritiesInitialSettings(value: unknown): AuthoritiesInitialSettings {
   return settings(value, true);
 }
@@ -80,8 +87,9 @@ function settings(value: unknown, initial: true): AuthoritiesInitialSettings;
 function settings(value: unknown, initial?: false): Partial<AuthoritiesBuildSettings>;
 function settings(value: unknown, initial = false) {
   const item = object(value), allowed = new Set([
-    ...Object.keys(AUTHORITIES_SETTINGS_CHOICES), "tabStart", "tabPrefix", "tabLabels", "citationSuffixLabel", "allowIncomplete", "finalPdf", "linkTabs", "linkPinpoints", "tabPages", "rightHandStarts", "sourceText", "foreignCaseLookup", "contextParagraphs", "contextPages", "excerptFirstPage", "caseLinks", "indexLinks", ...(initial
-      ? ["profileId", "outputMode", "insertIntoDocument"] : []),
+    ...Object.keys(AUTHORITIES_SETTINGS_CHOICES), "tabStart", "tabPrefix", "citationSuffixLabel",
+    "contextParagraphs", "contextPages", ...AUTHORITIES_BOOLEAN_SETTINGS,
+    ...(initial ? ["profileId", "outputMode", "insertIntoDocument"] : []),
   ]);
   if (Object.keys(item).some((key) => !allowed.has(key))) return bad();
   const result: Record<string, unknown> = {};
@@ -98,19 +106,13 @@ function settings(value: unknown, initial = false) {
     plain(item.tabPrefix, 80); result.tabPrefix = item.tabPrefix;
   }
   if (item.citationSuffixLabel !== undefined) result.citationSuffixLabel = text(item.citationSuffixLabel, 120);
-  if (item.tabLabels !== undefined) {
-    if (!Array.isArray(item.tabLabels) || item.tabLabels.length > 10_000) return bad();
-    result.tabLabels = item.tabLabels.map((label) => plain(label, 100));
-  }
-  for (const key of ["allowIncomplete", "finalPdf", "linkTabs", "linkPinpoints", "tabPages", "rightHandStarts", "sourceText", "foreignCaseLookup",
-    "excerptFirstPage", "caseLinks", "indexLinks"])
-    if (item[key] !== undefined) result[key] = typeof item[key] === "boolean" ? item[key] : bad();
+  for (const key of AUTHORITIES_BOOLEAN_SETTINGS)
+    if (item[key] !== undefined) result[key] = bool(item[key]);
   if (initial && item.profileId !== undefined) result.profileId = choice(
     item.profileId, authoritiesProfileIds) as AuthoritiesProfileId;
   if (initial && item.outputMode !== undefined) result.outputMode = choice(
     item.outputMode, AUTHORITIES_ACTION_CHOICES.outputMode);
-  if (initial && item.insertIntoDocument !== undefined) result.insertIntoDocument =
-    typeof item.insertIntoDocument === "boolean" ? item.insertIntoDocument : bad();
+  if (initial && item.insertIntoDocument !== undefined) result.insertIntoDocument = bool(item.insertIntoDocument);
   if (!Object.keys(result).length) return bad();
   return result as AuthoritiesInitialSettings;
 }
@@ -151,20 +153,13 @@ export function decodeAuthoritiesUserAction(value: unknown): AuthoritiesUserActi
     case "add-authority": {
       if (item.authority !== undefined) return bad();
       return { type, kind: choice(item.kind, authorityKinds),
-      citation: text(item.citation, 2_000),
-      ...(item.name === undefined ? {} : {
-        name: item.name === null ? null : text(item.name, 2_000),
-      }) };
+        citation: text(item.citation, 2_000),
+        ...(item.name !== undefined && { name: nullableText(item.name, 2_000) }) };
     }
-    case "set-stage": return { type,
-      stage: choice(item.stage, AUTHORITIES_ACTION_CHOICES.stage) };
-    case "move-authority": return { type, authorityId: text(item.authorityId),
-      toIndex: integer(item.toIndex) };
-    case "remove-authority": return { type, authorityId: text(item.authorityId) };
-    case "exclude-authority": return { type, authorityId: text(item.authorityId),
-      excluded: typeof item.excluded === "boolean" ? item.excluded : bad() };
-    case "set-authority-excerpt": return { type, authorityId: text(item.authorityId),
-      excerpt: typeof item.excerpt === "boolean" ? item.excerpt : bad() };
+    case "set-stage": return { type, stage: choice(item.stage, AUTHORITIES_ACTION_CHOICES.stage) };
+    case "move-authority": return { type, authorityId: text(item.authorityId), toIndex: integer(item.toIndex) };
+    case "exclude-authority": return { type, authorityId: text(item.authorityId), excluded: bool(item.excluded) };
+    case "set-authority-excerpt": return { type, authorityId: text(item.authorityId), excerpt: bool(item.excerpt) };
     case "set-annotations": {
       if (!Array.isArray(item.entries) || !item.entries.length || item.entries.length > 2_000) return bad();
       return { type, entries: item.entries.map(value => {
@@ -176,80 +171,71 @@ export function decodeAuthoritiesUserAction(value: unknown): AuthoritiesUserActi
     case "set-highlight-exclusion": {
       const locator = object(item.locator);
       return { type, authorityId: text(item.authorityId),
-        locator: { kind: choice(locator.kind, AUTHORITIES_ACTION_CHOICES.locator),
-          label: text(locator.label, 500) },
-        excluded: typeof item.excluded === "boolean" ? item.excluded : bad() };
+        locator: { kind: choice(locator.kind, AUTHORITIES_ACTION_CHOICES.locator), label: text(locator.label, 500) },
+        excluded: bool(item.excluded) };
     }
     case "edit-authority": return { type, authorityId: text(item.authorityId),
       kind: choice(item.kind, authorityKinds), citation: text(item.citation, 2_000),
       name: nullableText(item.name, 2_000) };
     case "rename-authority": return { type, authorityId: text(item.authorityId),
       displayName: nullableText(item.displayName, 2_000) };
+    case "set-authority-tab-label": return { type, authorityId: text(item.authorityId),
+      label: item.label === null ? null : plain(item.label, 100) };
     case "set-authority-link": return { type, authorityId: text(item.authorityId),
-      url: item.url === null ? null : text(item.url, 8192) };
+      url: nullableText(item.url, 8192) };
+    case "begin-canlii-handoff":
+      if (item.pageUrl !== undefined) return bad();
+      return { type, authorityId: text(item.authorityId) };
+    case "remove-authority":
     case "use-named-case":
-    case "keep-cited-case": return { type, authorityId: text(item.authorityId) };
-    case "split-occurrence": return { type, occurrenceId: text(item.occurrenceId),
-      cursor: integer(item.cursor, 1) };
-    case "merge-occurrence": return { type, occurrenceId: text(item.occurrenceId) };
+    case "keep-cited-case":
+    case "clear-authority-source": return { type, authorityId: text(item.authorityId) };
+    case "split-occurrence": return { type, occurrenceId: text(item.occurrenceId), cursor: integer(item.cursor, 1) };
+    case "merge-occurrence":
     case "remove-occurrence":
-    case "restore-occurrence": return { type, occurrenceId: text(item.occurrenceId) };
+    case "restore-occurrence":
+    case "clear-pinpoint": return { type, occurrenceId: text(item.occurrenceId) };
     case "set-authority-span":
     case "set-citation-range":
     case "set-pinpoint-span": return { type, occurrenceId: text(item.occurrenceId),
       start: integer(item.start), end: integer(item.end, 1) };
-    case "clear-pinpoint": return { type, occurrenceId: text(item.occurrenceId) };
     case "set-pinpoints": {
       if (!Array.isArray(item.pinpoints) || item.pinpoints.length > 50) return bad();
       return { type, occurrenceId: text(item.occurrenceId),
-        ...(item.manual !== undefined && { manual: typeof item.manual === "boolean" ? item.manual : bad() }),
+        ...(item.manual !== undefined && { manual: bool(item.manual) }),
         pinpoints: item.pinpoints.map((value) => {
-        const pinpoint = object(value);
-        return { start: integer(pinpoint.start), end: integer(pinpoint.end, 1),
-          ...(pinpoint.kind !== undefined && { kind: choice(pinpoint.kind, AUTHORITIES_ACTION_CHOICES.pinpoint) }) };
-      }) };
+          const pinpoint = object(value);
+          return { start: integer(pinpoint.start), end: integer(pinpoint.end, 1),
+            ...(pinpoint.kind !== undefined && { kind: choice(pinpoint.kind, AUTHORITIES_ACTION_CHOICES.pinpoint) }) };
+        }) };
     }
-    case "add-occurrence": return { type, unitId: text(item.unitId),
-      start: integer(item.start), end: integer(item.end, 1) };
-    case "relink-occurrence": return { type, occurrenceId: text(item.occurrenceId),
-      authorityId: item.authorityId === null ? null : text(item.authorityId) };
-    case "set-reviewed": return { type, occurrenceId: text(item.occurrenceId),
-      reviewed: typeof item.reviewed === "boolean" ? item.reviewed : bad() };
+    case "add-occurrence": return { type, unitId: text(item.unitId), start: integer(item.start), end: integer(item.end, 1) };
+    case "relink-occurrence": return { type, occurrenceId: text(item.occurrenceId), authorityId: nullableText(item.authorityId) };
+    case "set-reviewed": return { type, occurrenceId: text(item.occurrenceId), reviewed: bool(item.reviewed) };
     case "set-occurrence-links": {
       if (!Array.isArray(item.links) || !item.links.length || item.links.length > 5_000) return bad();
       return { type, links: item.links.map((value) => {
         const link = object(value);
-        return { occurrenceId: text(link.occurrenceId), url: link.url === null ? null : text(link.url, 8192) };
+        return { occurrenceId: text(link.occurrenceId), url: nullableText(link.url, 8192) };
       }) };
     }
-    case "set-reference": return { type, occurrenceId: text(item.occurrenceId),
-      reference: reference(item.reference) };
-    case "begin-canlii-handoff": {
-      if (item.pageUrl !== undefined) return bad();
-      return { type, authorityId: text(item.authorityId) };
-    }
-    case "clear-authority-source": return { type, authorityId: text(item.authorityId) };
-    case "clear-book-part": return { type,
-      slot: choice(item.slot, AUTHORITIES_ACTION_CHOICES.slot) };
-    case "remove-book-supplement": return { type, id: text(item.id) };
+    case "set-reference": return { type, occurrenceId: text(item.occurrenceId), reference: reference(item.reference) };
+    case "clear-book-part": return { type, slot: choice(item.slot, AUTHORITIES_ACTION_CHOICES.slot) };
     case "set-cover": return { type, cover: cover(item.cover) };
-    case "set-profile": return { type,
-      profileId: choice(item.profileId, authoritiesProfileIds) };
+    case "set-profile": return { type, profileId: choice(item.profileId, authoritiesProfileIds) };
     case "set-settings": return { type, settings: settings(item.settings) };
-    case "set-output-mode": return { type,
-      outputMode: choice(item.outputMode, AUTHORITIES_ACTION_CHOICES.outputMode) };
-    case "set-document-output": return { type,
-      enabled: typeof item.enabled === "boolean" ? item.enabled : bad() };
+    case "set-output-mode": return { type, outputMode: choice(item.outputMode, AUTHORITIES_ACTION_CHOICES.outputMode) };
+    case "set-document-output": return { type, enabled: bool(item.enabled) };
     default: return bad();
   }
 }
 
 export function decodeAuthoritiesDiscrepancyAction(value: unknown): {
-  id: string; action: AuthoritiesDiscrepancyRequest; revision: number;
+  id: string; action: AuthoritiesDiscrepancyRequest;
 } {
   const item = object(value);
-  if (Object.keys(item).sort().join(",") !== "action,id,revision") return bad();
+  if (Object.keys(item).sort().join(",") !== "action,id") return bad();
   return { id: text(item.id, 64), action: choice(item.action,
-    [...AUTHORITIES_ACTION_CHOICES.discrepancy, "reopen"] as const), revision: integer(item.revision, 1) };
+    [...AUTHORITIES_ACTION_CHOICES.discrepancy, "reopen"] as const) };
 }
 

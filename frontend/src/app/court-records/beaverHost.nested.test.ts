@@ -8,7 +8,7 @@ const mocks = vi.hoisted(() => ({
   getWorkProduct: vi.fn(),
   getWorkProductResolution: vi.fn(),
   refreshAuthoritiesInput: vi.fn(),
-  prepareAuthoritiesSources: vi.fn(),
+  gatherAuthoritiesSources: vi.fn(),
   buildAuthorities: vi.fn(),
   listWorkProducts: vi.fn(),
   listWorkProductMetadata: vi.fn(),
@@ -36,7 +36,7 @@ vi.mock("@/app/lib/api/workProducts", async (original) => ({
 vi.mock("@/app/lib/api/authorities", async (original) => ({
   ...await original<typeof import("@/app/lib/api/authorities")>(),
   refreshAuthoritiesInput: mocks.refreshAuthoritiesInput,
-  prepareAuthoritiesSources: mocks.prepareAuthoritiesSources,
+  gatherAuthoritiesSources: mocks.gatherAuthoritiesSources,
   buildAuthorities: mocks.buildAuthorities
 }));
 vi.mock("@/app/lib/api/documents", async (original) => ({
@@ -124,9 +124,9 @@ beforeEach(() => {
     mocks.product = { ...current, revision: current.revision + 1 };
     return mocks.product;
   });
-  mocks.prepareAuthoritiesSources.mockImplementation(async () => ({
-    ...mocks.product as WorkProduct, state: { authorities: {}, bindings: {} },
-  }));
+  mocks.gatherAuthoritiesSources.mockImplementation(async () => {
+    mocks.product = { ...mocks.product as WorkProduct, state: { authorities: {}, bindings: {} } };
+  });
   mocks.buildAuthorities.mockImplementation(async () => {
     const current = mocks.product as WorkProduct;
     mocks.product = { ...current, revision: current.revision + 1,
@@ -253,8 +253,8 @@ describe("nested Court Record inputs", () => {
       .resolves.toMatchObject({
       status: "ready", prepared: { origin: { versionId: "version-2", sourceSha256: hash("b") } },
     });
-    expect(mocks.prepareAuthoritiesSources).toHaveBeenCalledWith("authorities-1", 2);
-    expect(mocks.buildAuthorities).toHaveBeenCalledWith("authorities-1", 2);
+    expect(mocks.gatherAuthoritiesSources.mock.calls[0][0]).toBe("authorities-1");
+    expect(mocks.buildAuthorities).toHaveBeenCalledWith("authorities-1");
     expect(mocks.refreshAuthoritiesInput).not.toHaveBeenCalled();
     expect(progress).toHaveBeenCalledWith("Building Appeal authorities");
   });
@@ -269,10 +269,10 @@ describe("nested Court Record inputs", () => {
 
     await beaverCourtRecordsHost.resolveInput(binding, undefined, authoritiesSlot);
     expect(mocks.refreshAuthoritiesInput.mock.calls).toEqual([
-      ["authorities-1", "source", 2], ["authorities-1", "authority:grant", 3],
+      ["authorities-1", "source"], ["authorities-1", "authority:grant"],
     ]);
-    expect(mocks.prepareAuthoritiesSources).toHaveBeenCalledWith("authorities-1", 4);
-    expect(mocks.buildAuthorities).toHaveBeenCalledWith("authorities-1", 4);
+    expect(mocks.gatherAuthoritiesSources.mock.calls[0][0]).toBe("authorities-1");
+    expect(mocks.buildAuthorities).toHaveBeenCalledWith("authorities-1");
 
     mocks.freshness = "stale";
     mocks.buildAuthorities.mockRejectedValueOnce(new Error("Source PDF is password protected"));

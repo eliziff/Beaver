@@ -393,8 +393,7 @@ export interface EngineOperations {
    * The CanLII page an alias's target ("onca/2019onca1") names, in French where `french`; with `pdf`, its PDF; null
    * where the target names no decision.
    */
-  canliiAliasTarget(target: string, french?: boolean | null, pdf?: boolean | null): string | null;
-  /**
+  canliiAliasTarget(target: string, french?: boolean | null, pdf?: boolean | null): string | null;  /**
    * Each number the pinpoints write, linked on its own to the place the page at `url` has for it.
    */
   pinpointLinks(pinpoints: ReadonlyArray<Pinpoint>, url: string): Array<PinpointLink>;

@@ -4,7 +4,7 @@
 import path from "node:path";
 import { copyFile, readFile, writeFile } from "node:fs/promises";
 import { fixtureA2aj } from "../fixtures.mjs";
-import { attach, build, downloads, importBrief, row, step } from "../flows.mjs";
+import { attach, build, chooseSources, downloads, importBrief, row, step } from "../flows.mjs";
 import { checkPdf } from "../outputs.mjs";
 import { caseRecord } from "../network.mjs";
 
@@ -35,8 +35,9 @@ export const FILE_CASES = [{
   async run({ open, fixtures, record }) {
     const app = await open({ init: [() => Object.defineProperty(window, "showDirectoryPicker", { value: undefined })] });
     await app.load();
-    await importBrief(app, fixtures.folderBrief, { sourceMode: "manual" });
+    await importBrief(app, fixtures.folderBrief);
     await step(app, "Sources", { via: "next" });
+    await chooseSources(app, { sourceMode: "manual" });
     await app.idle();
     const target = row(app, fixtures.decisions[0].name);
     const choose = async (directory) => {
@@ -193,8 +194,9 @@ export const FILE_CASES = [{
     await writeFile(brief, await page.pdf({ preferCSSPageSize: true })); await page.close();
     const app = await open({ network: { a2aj, service }, label: "file" });
     await app.load();
-    await importBrief(app, brief, { sourceMode: "manual" });
+    await importBrief(app, brief);
     await step(app, "Sources", { via: "next" });
+    await chooseSources(app, { sourceMode: "manual" });
     await app.idle(); await app.page.waitForTimeout(500);
     const slots = app.page.getByRole("list", { name: "Authority tab slots" }).getByRole("listitem");
     const marks = await slots.evaluateAll((items) => items.map((item) => item.querySelector("[role=img]")?.getAttribute("aria-label")));

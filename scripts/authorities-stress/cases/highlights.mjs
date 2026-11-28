@@ -2,7 +2,7 @@
 // marking, each built and its marks read back from the book: their kind and their colour.
 import path from "node:path";
 import { fixtureA2aj } from "../fixtures.mjs";
-import { attach, build, dock, downloads, importBrief, MARKINGS, step } from "../flows.mjs";
+import { attach, build, chooseSources, dock, downloads, importBrief, MARKINGS, step } from "../flows.mjs";
 import { BUDGETS } from "../harness.mjs";
 import { checkPdf } from "../outputs.mjs";
 
@@ -23,8 +23,9 @@ export const HIGHLIGHT_CASES = [{
   async run({ open, fixtures, record, renderer }) {
     const app = await open({ network: { a2aj: fixtureA2aj() } });
     await app.load();
-    await importBrief(app, fixtures.briefPdf, { scanned: "full" });
+    await importBrief(app, fixtures.briefPdf);
     await step(app, "Sources", { via: "next" });
+    await chooseSources(app, { scanned: "full" });
     await attach(app, "Waterways Licensing Act", fixtures.statute);
     await attach(app, "Lakeshore", fixtures.scan);
     await app.idle();

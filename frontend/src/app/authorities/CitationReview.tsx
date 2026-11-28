@@ -5,8 +5,7 @@ import { DocxCanvas } from '@/app/components/shared/views/DocxCanvas';
 import { PdfCanvas } from '@/app/components/shared/views/PdfCanvas';
 import type { WorkProductFocus } from '@/app/lib/workProducts';
 import { errorMessage } from '@/app/lib/utils';
-import { authorityCitationLine, authorityCitationText, authorityItalic, authorityName } from './authorityPresentation';
-import { CitationText } from './CitationText';
+import { authorityCitationLine, authorityCitationText, authorityItalic, authorityName } from './workspaceHelpers';
 import type { AuthoritiesHost } from './host';
 import type { AuthoritiesAction, AuthoritiesProduct, AuthorityOccurrence, AuthorityIdentity } from './types';
 import type { Finding } from './QuotationFinding';
@@ -15,6 +14,11 @@ import { caretAt, citationMarksChanged, citationSelection, clearCitationMarks, l
   type UnitText } from './citationDocument';
 import { pinpointEdit as edit, placedPins } from './reviewEdits';
 import './citationReview.css';
+
+function CitationText({ text, italic }: { text: string; italic?: number | readonly [number, number] }) {
+  const [start, end] = typeof italic === 'number' ? [0, italic] : italic ?? [0, 0];
+  return end <= start ? <>{text}</> : <>{text.slice(0, start)}<i>{text.slice(start, end)}</i>{text.slice(end)}</>;
+}
 
 type Unit = AuthoritiesProduct['state']['units'][number];
 const SCROLLERS = '.beaver-pdf-scroll,.docx-view-scroll,.citation-fallback>div';
@@ -467,7 +471,7 @@ function Review({ product, host, sourceVersion, occurrences, selected, authoriti
     if (!reveal) return;
     const frame = requestAnimationFrame(() => { scrollPending.current = true; activate(); });
     return () => cancelAnimationFrame(frame);
-  }, [reveal]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [reveal]);
   useLayoutEffect(() => {
     // The selection is kept by its own events: reading it here would lay out the page again.
     flushNudge(); activate(); repaint('active');
