@@ -9,8 +9,8 @@ legal-citations = { path = "common-law-cite/crates/legal-citations", default-fea
 # The citation engine's data, which only programs link (its src/lib.rs).
 legal-citations-data = { path = "common-law-cite/crates/legal-citations-data", default-features = false, features = ["canada", "uk", "us"] }
 legal-citations-model = { path = "common-law-cite/crates/legal-citations-model" }
-legal-structure-stores = { path = "legal-structure/stores" }
-legal-structure-markup = { path = "legal-structure/markup" }
+legal-structure-stores = { path = "legal-structure/stores", default-features = false }
+legal-structure-markup = { path = "legal-structure/markup", default-features = false, features = ["a2aj"] }
 
 # The native consumers of the parser stack build as one workspace: one Cargo.lock resolves every
 # third-party crate once, so the addon and the grader share each dependency's

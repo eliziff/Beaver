@@ -19,7 +19,7 @@ required-features = ["binding-types"]
 # An engine is these features, and differs from another only in the crates they link: every crate below is built one
 # way. The full engine (Authorities, ALR) has them all; the lite page's has PDFs and Word documents; Authority Linker's,
 # Word documents alone (build-engine.mjs --lite, --word).
-default = ["legalpdf", "stores", "alr", "formats", "binding-types", "spellcheck", "court-records", "all-jurisdictions"]
+default = ["legalpdf", "stores", "alr", "formats", "binding-types", "spellcheck", "court-records", "all-jurisdictions", "journals", "courtlistener", "citator-graph", "gold-store", "markup-all"]
 # Word documents, read by the parser's Word crate alone.
 docx = ["dep:legal-pdf-language"]
 # Hunspell dictionaries and spelling checks inside text operations (native builds only).
@@ -32,10 +32,15 @@ court-records = ["legal-assembly?/court-records"]
 all-jurisdictions = ["legal-citations/default", "legal-citations-data/default"]
 # Optional pure-Rust DOC layout heads over legalpdf (wasm32 builds omit it by default).
 doc = ["legalpdf?/doc"]
-# The local stores and the providers they mirror (A2AJ and its citator graph, the journals, CourtListener), on SQLite.
+# The local stores and the providers they mirror (A2AJ by default; journals, CourtListener, citator graph, gold store by feature).
 stores = ["dep:legal-structure-stores"]
+journals = ["legal-structure-markup/journal", "legal-structure-stores?/journals"]
+courtlistener = ["legal-structure-markup/courtlistener", "legal-structure-markup/opinion", "legal-structure-stores?/courtlistener"]
+citator-graph = ["legal-structure-stores?/citator-graph"]
+gold-store = ["legal-structure-stores?/gold-store"]
+markup-all = ["legal-structure-markup/default"]
 # The ALR Quote Verifier's workbook of a checked draft, which reads the journal store.
-alr = ["dep:alr-verifier", "stores"]
+alr = ["dep:alr-verifier", "stores", "journals"]
 # Workbooks, slides, email and a Word document's redline, which Beaver's library opens and no page does.
 formats = ["dep:document-formats"]
 # The TypeScript declarations of its wire types and the crates' it serves (src/bindings.rs, the export-types bin).

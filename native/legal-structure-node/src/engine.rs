@@ -1,14 +1,18 @@
 //! The engine's documents and the operations on them that do more than call a reader: what dispatch.rs, the one
 //! surface the Node addon and the browser's WebAssembly module share, calls beside the readers themselves.
 
-use legal_structure::{analyze_instrument, journal_document_structure, journal_text_document_structure, provider_text_document_structure, utf16_prefix_ceil, AuthoritativeTableCell, DocumentQuery, DocumentStructure, FollowDirection, JournalPageLabel, NodeKind, ProviderTextInput};
+use legal_structure::{analyze_instrument, provider_text_document_structure, utf16_prefix_ceil, AuthoritativeTableCell, DocumentQuery, DocumentStructure, FollowDirection, NodeKind, ProviderTextInput};
+#[cfg(feature = "journals")]
+use legal_structure::{journal_document_structure, journal_text_document_structure, JournalPageLabel};
 #[cfg(feature = "docx")]
 use legal_pdf_language::docx_structure_lint;
 
 use legal_structure_markup::{analyze_native_markup, NativeMarkupInput};
 use legal_structure_features::{grounded_prose_errors, VisibleEvidenceText};
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "journals")]
 use std::fs::File;
+#[cfg(feature = "journals")]
 use std::io::BufReader;
 
 pub type CoreResult<T> = Result<T, String>;
@@ -67,7 +71,9 @@ pub enum StructureRequest {
     ProviderText { input: ProviderTextInput },
     NativeMarkup { input: NativeMarkupInput },
     /// A CourtListener opinion read whole: every rendition, the case's citations and its cluster's fields.
+    #[cfg(feature = "courtlistener")]
     Opinion { record: legal_structure_markup::opinion::OpinionRecord, url: Option<String> },
+    #[cfg(feature = "journals")]
     Journal {
         article_id: usize,
         url: Option<String>,
@@ -94,6 +100,7 @@ pub(crate) enum NativeProduct {
 /// and its opinions' documents, in the order the page prints them, each quotation located in every one of them and
 /// linked from the one `location_order` chooses. Held weakly: an opinion handed to the caller holds the case; one the
 /// caller did not ask for is held by the case (`kept`), and holds no case itself.
+#[cfg(feature = "courtlistener")]
 pub struct CourtListenerCase {
     pub page: legal_structure_features::CourtListenerPage,
     pub opinions: std::sync::OnceLock<Vec<std::sync::Weak<NativeDocument>>>,
@@ -112,6 +119,7 @@ pub struct NativeDocument {
     pub(crate) canlii: Option<String>,
     /// The document's CourtListener case, where it is an opinion read from CourtListener: the page the case's
     /// quotations are linked on and its opinions.
+    #[cfg(feature = "courtlistener")]
     pub(crate) courtlistener: Option<std::sync::Arc<CourtListenerCase>>,
     /// The PDF's page maps read so far, by the reports' first pages they are anchored on (`pdf_page_map`): a viewer
     /// asks for the map, the printed pages and the passages, each reading the same map.
@@ -121,7 +129,8 @@ pub struct NativeDocument {
 
 impl NativeDocument {
     pub(crate) fn new(product: NativeProduct) -> Self {
-        Self { product, query: DocumentQuery::new(), quotes: Default::default(), canlii: None, courtlistener: None,
+        Self { product, query: DocumentQuery::new(), quotes: Default::default(), canlii: None,
+            #[cfg(feature = "courtlistener")] courtlistener: None,
             #[cfg(feature = "legalpdf")] page_maps: Default::default() }
     }
 
@@ -176,7 +185,9 @@ pub fn derive_document_structure(request: StructureRequest) -> CoreResult<Native
             analyze_instrument(text, id, &table_cells, reconstruct_lineation).map_err(|error| error.to_string())?,
         StructureRequest::ProviderText { input } => provider_text_document_structure(input).map_err(|error| error.to_string())?,
         StructureRequest::NativeMarkup { input } => analyze_native_markup(input).map_err(|error| error.to_string())?,
+        #[cfg(feature = "courtlistener")]
         StructureRequest::Opinion { record, url } => legal_structure_markup::opinion::opinion_structure(&record, url),
+        #[cfg(feature = "journals")]
         StructureRequest::Journal { article_id, url, filename, text, page_rows } => if let Some(filename) = filename {
             let file = File::open(filename).map_err(|error| error.to_string())?;
             journal_document_structure(article_id, url, BufReader::new(file), &page_rows)
@@ -243,6 +254,7 @@ pub fn quote_locate_document(document: &NativeDocument, source: &legal_structure
         locate(&mut Default::default())
     };
     Ok(located.into_iter().zip(quotes).map(|(located, item)| {
+        #[cfg(feature = "courtlistener")]
         let link = match &document.courtlistener {
             // A CourtListener opinion's quotation is linked on its case's page, from whichever of the case's opinions
             // the locator places it in best (location_order), whichever opinion it was asked of.
@@ -259,6 +271,9 @@ pub fn quote_locate_document(document: &NativeDocument, source: &legal_structure
             None => legal_structure_features::quote_link(&document.query, document.structure(), document.canlii.as_deref(), source,
                 None, &located.found, &item.quote),
         };
+        #[cfg(not(feature = "courtlistener"))]
+        let link = legal_structure_features::quote_link(&document.query, document.structure(), document.canlii.as_deref(), source,
+            None, &located.found, &item.quote);
         if !compare {
             return LocatedQuotation { located, errors: None, link };
         }
