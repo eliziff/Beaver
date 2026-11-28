@@ -342,7 +342,7 @@ pub(crate) struct Written {
 }
 
 /// A Word document an assistant's edits were written into, and what each wrote or why it was left out.
-#[cfg(feature = "docx")]
+#[cfg(all(feature = "docx", feature = "beaver"))]
 #[derive(Serialize)]
 #[cfg_attr(feature = "binding-types", derive(ts_rs::TS))]
 pub(crate) struct TrackedEdited {
@@ -351,13 +351,13 @@ pub(crate) struct TrackedEdited {
     edits: legal_pdf_language::TrackedEdits,
 }
 
-#[cfg(feature = "docx")]
+#[cfg(all(feature = "docx", feature = "beaver"))]
 fn tracked(mut edits: legal_pdf_language::TrackedEdits) -> TrackedEdited {
     TrackedEdited { bytes: Buffer(std::mem::take(&mut edits.bytes)), edits }
 }
 
 /// The new version with the old one's changes tracked, each change, and what the redline leaves unshown.
-#[cfg(feature = "docx")]
+#[cfg(all(feature = "docx", feature = "beaver"))]
 #[derive(Serialize)]
 #[cfg_attr(feature = "binding-types", derive(ts_rs::TS))]
 pub(crate) struct Compared {
@@ -612,7 +612,7 @@ operations! { progress;
     }
     /// An assistant's edits, each found by its text and context on the document's accepted text (or at its pinned
     /// offsets), written as tracked changes by `author` or directly ("auto"); an edit left out says why.
-    #[cfg(feature = "docx")]
+    #[cfg(all(feature = "docx", feature = "beaver"))]
     off "docxTrackedEdits" (bytes: Bytes, edits: Vec<legal_pdf_language::EditInput>, author: String, mode: legal_pdf_language::EditMode) -> TrackedEdited {
         tracked(legal_pdf_language::apply_tracked_edits(&bytes, &edits, &author, mode).map_err(|error| error.to_string())?)
     }
@@ -624,13 +624,13 @@ operations! { progress;
         TextOpsWritten { bytes: Buffer(std::mem::take(&mut applied.edits.bytes)), applied }
     }
     /// The new version with what changed from the old one as tracked changes by `author`.
-    #[cfg(feature = "docx")]
+    #[cfg(all(feature = "docx", feature = "beaver"))]
     off "docxCompareVersions" (before: Bytes, after: Bytes, author: String) -> Compared {
         let mut compared = legal_pdf_language::compare_docx_versions(&before, &after, &author).map_err(|error| error.to_string())?;
         Compared { bytes: Buffer(std::mem::take(&mut compared.bytes)), compared }
     }
     /// New paragraphs inserted as tracked text by `author`, where `insert` puts them.
-    #[cfg(feature = "docx")]
+    #[cfg(all(feature = "docx", feature = "beaver"))]
     off "docxInsertTrackedBlocks" (bytes: Bytes, insert: legal_pdf_language::BlockInsert, author: String) -> TrackedEdited {
         tracked(legal_pdf_language::insert_tracked_blocks(&bytes, &insert, &author).map_err(|error| error.to_string())?)
     }
