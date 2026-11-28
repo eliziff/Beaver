@@ -6,6 +6,8 @@ license = "MIT"
 description = "The PDFs Beaver writes on the parser's page writer: books of authorities, court records, a source set from its text"
 
 [features]
+default = ["court-records"]
+court-records = []
 binding-types = ["dep:ts-rs", "engine-bytes/binding-types", "legalpdf/binding-types"]
 
 [dependencies]
