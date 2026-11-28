@@ -67,8 +67,10 @@ type SourcePicker = { kindId: string; exhibitLabel?: string; entryId?: string; o
 
 export function CourtRecordsWorkspace({ host, headerActions, onDraftChange, refreshToken,
   initialDraftId, initialDocuments, onDocumentsConsumed, initialNewDraft = false,
-  projectId, locked = false, jurisdictionOrder = [] }: {
+  projectId, locked = false, jurisdictionOrder = [], onOpenAuthorities }: {
   host: CourtRecordsHost;
+  /** Opens an Authorities draft, one this filing's brief just started. */
+  onOpenAuthorities?: (draftId: string, projectId: string | null) => void;
   headerActions?: ReactNode;
   onDraftChange?: (draft: WorkProduct<CourtRecordDraft> | undefined, synced: boolean) => void;
   refreshToken?: WorkProductRefresh;
@@ -113,6 +115,7 @@ export function CourtRecordsWorkspace({ host, headerActions, onDraftChange, refr
   const hasCaseDetails = !!(profile.cover.fields.length || profile.cover.partyStyles?.length);
   const operationBusy = draftBusy || building || saving || !!busyEntryId || importingSource || !!reading;
   const openDraftEffect = useEffectEvent(openDraft);
+  const cancelOpenEffect = useEffectEvent(cancelOpen);
   const saveDraftEffect = useEffectEvent(saveCurrentDraft);
   const refreshDraftEffect = useEffectEvent(refreshDraft);
   const clearDraftEffect = useEffectEvent(clearDraft);
@@ -175,7 +178,7 @@ export function CourtRecordsWorkspace({ host, headerActions, onDraftChange, refr
         setError(errorMessage(caught, "Drafts could not be opened."));
       }
     }).finally(() => { if (!cancelled) send({ type: "route", opening: false }); });
-    return () => { cancelled = true; cancelOpen(); };
+    return () => { cancelled = true; cancelOpenEffect(); };
   }, [host, initialDraftId, projectId, send]);
 
   useEffect(() => {
@@ -789,9 +792,21 @@ export function CourtRecordsWorkspace({ host, headerActions, onDraftChange, refr
 
   const sourceKind = profile.documentKinds.find((item) => item.id === picking?.kindId);
   const WorkspaceElement = host.mode === "standalone" ? "main" : "div";
+  // The filing's brief, kept in the Library, from which its authorities can be started.
+  const brief = entries.find((entry) => entry.kindId === "brief" && entry.origin?.documentId);
+  const makeAuthorities = brief && host.makeAuthorities && onOpenAuthorities && session ? async () => {
+    send({ type: "task", task: { kind: "importing" } }); setError(undefined);
+    try {
+      const id = await host.makeAuthorities!({ documentId: brief.origin!.documentId!, title: brief.title },
+        profile.courtId, session.product.projectId);
+      onOpenAuthorities(id, session.product.projectId);
+    } catch (caught) { setError(errorMessage(caught, "The authorities could not be started from the brief.")); }
+    finally { send({ type: "task", task: NO_TASK }); }
+  } : undefined;
   const documents = (heading: string, kindIds?: string[], showUnassigned = false, step?: number) => (
     <CourtRecordDocuments
       profile={profile}
+      onMakeAuthorities={makeAuthorities && (() => void makeAuthorities())}
       entries={entries}
       busyEntryId={busyEntryId}
       entryFindings={entryFindings}

@@ -10,7 +10,7 @@ import type { BriefCorrection } from "mike/shared/engine-types/BriefCorrection";
 
 export type { AuthoritiesSourcePassage };
 
-export type AuthoritiesOccurrenceSource = {
+type AuthoritiesOccurrenceSource = {
   occurrenceId: string;
   cited: AuthoritiesSourcePassage;
   alternatives: AuthoritiesSourcePassage[];

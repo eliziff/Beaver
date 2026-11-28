@@ -18,7 +18,6 @@ import { legalSourceReferenceSchema, type LegalSourceReference } from "./legalSo
 import { resourceReference } from "mike/shared/runtime/resourceReferences.mjs";
 import { structureNative } from "./structureNative";
 import type { PdfStatus } from "mike/shared/engine-types/PdfStatus";
-import { isCanliiUrl } from "mike/shared/runtime/canliiPageUrls.mjs";
 import type { PdfProfileSelection } from "./documentStore";
 import type { JobHandler } from "./jobQueue";
 
@@ -92,8 +91,7 @@ const text = (value: string | null | undefined, maximum: number) => {
 
 function publicUrl(raw: string) {
   const url = normalizeRemoteHttpsUrl(raw, { label: "Source PDF URL", maxUrlLength: 8_192,
-    defaultPortOnly: true, allowIpLiterals: false, blockedHostSuffixes: [".local"] }).url;
-  if (isCanliiUrl(url)) throw new Error("Source PDF URL points to a blocked host.");
+    defaultPortOnly: true, allowIpLiterals: false, blockedHostSuffixes: [".local", "canlii.org", "canlii.ca"] }).url;
   return url;
 }
 

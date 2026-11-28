@@ -24,6 +24,8 @@ default = ["legalpdf", "stores", "alr", "formats", "binding-types"]
 docx = ["dep:legal-pdf-language"]
 # PDFs, read by the whole parser.
 legalpdf = ["docx", "dep:legalpdf", "dep:legal-assembly"]
+# Optional pure-Rust DOC layout heads over legalpdf (wasm32 builds omit it by default).
+doc = ["legalpdf?/doc"]
 # The local stores and the providers they mirror (A2AJ and its citator graph, the journals, CourtListener), on SQLite.
 stores = ["dep:legal-structure-stores"]
 # The ALR Quote Verifier's workbook of a checked draft, which reads the journal store.
@@ -67,7 +69,7 @@ libmimalloc-sys = { version = "0.1.49", features = ["extended"] }
 
 # The browser build (wasm32-wasip1) parses the same PDFs; recognition runs in the page.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-legalpdf = { package = "legal-pdf-parser", path = "../../legal-pdf-parser", features = ["pdf", "doc", "binding-types"], optional = true }
+legalpdf = { package = "legal-pdf-parser", path = "../../legal-pdf-parser", features = ["pdf", "binding-types"], optional = true }
 
 [build-dependencies]
 napi-build = "2"

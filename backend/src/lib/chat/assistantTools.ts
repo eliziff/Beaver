@@ -307,7 +307,6 @@ const workProductTool = (authoritiesEnabled: boolean, bound = false,
     "selection, and each is a button beside it: " +
     "set-authority-span (Use selection as citation), set-pinpoint-span (Use selection as pinpoint), split-occurrence (Split at cursor), merge-occurrence (Merge with previous), remove-occurrence (Not a citation); clear-pinpoint and add-occurrence (unitId + span_text) have no button. Update with authorities_action, " +
     "evidence_ids, authority_id + document_id + source_language, or book_slot + document_id. " +
-    "Reuse supplement_id to replace a supplemental PDF or authorities_action.id to remove it. " +
     "An authorities_action returns change.changed: the occurrences this edit altered, added or " +
     "removed, each with before and after, and an empty array where it altered nothing.",
   annotations: { readOnlyHint: false },
@@ -337,8 +336,7 @@ const workProductTool = (authoritiesEnabled: boolean, bound = false,
         description: "Authority ID returned by reading an Authorities draft." },
       source_language: { type: "string", enum: ["en", "fr", "bilingual"],
         description: "Official language of a PDF attached to an authority." },
-      book_slot: { type: "string", enum: ["cover", "index", "supplemental"] },
-      supplement_id: { type: "string", minLength: 1, maxLength: 200 },
+      book_slot: { type: "string", enum: ["cover", "index"] },
       authorities_action: AUTHORITIES_ACTION,
       evidence_ids: { type: "array", minItems: 1, uniqueItems: true,
         items: { type: "string", minLength: 1 } },
@@ -2443,10 +2441,7 @@ export function assistantTools<Context extends {
         ...(draft.settings.filingMedium
           ? { filing_medium: draft.settings.filingMedium } : {}),
         ...(draft.settings.bookRole ? { book_role: draft.settings.bookRole } : {}) },
-      book_parts: { cover: part(draft.bookParts.cover), index: part(draft.bookParts.index),
-        supplements: draft.bookParts.supplements.map(({ id, bindingRole, filename }) => ({
-          id, binding_role: bindingRole, filename: clip(filename, 300),
-        })) },
+      book_parts: { cover: part(draft.bookParts.cover), index: part(draft.bookParts.index) },
       insert_into_document: draft.insertIntoDocument,
       counts: { units: draft.units.length, occurrences: Object.keys(draft.occurrences).length,
         authorities: draft.authorityOrder.length },
@@ -2728,18 +2723,16 @@ export function assistantTools<Context extends {
       if (input.action === "refresh") {
         const role = trimmed(input.input_role);
         const product = role
-          ? await authorities.refreshInput(scope, target.product.id,
-            { revision: target.revision, role })
-          : await authorities.refresh(scope, target.product.id, target.revision);
+          ? await authorities.refreshInput(scope, target.product.id, { role })
+          : await authorities.refresh(scope, target.product.id);
         return respond(authoritiesMutationPayload(product,
           role ? { type: "refresh-input", role } : { type: "refresh" }),
         product.revision !== target.product.revision);
       }
       if (input.action === "build") {
-        const prepared = await authorities.prepareSources(scope, target.product.id,
-          target.revision, signal);
+        const prepared = await authorities.prepareSources(scope, target.product.id, signal);
         let built: Awaited<ReturnType<typeof authorities.build>>;
-        try { built = await authorities.build(scope, prepared.id, prepared.revision, signal); }
+        try { built = await authorities.build(scope, prepared.id, signal); }
         catch (error) {
           return respond(authoritiesMutationPayload(prepared, { type: "prepare-sources",
             build_error: safeErrorMessage(error, "The outputs could not be built") }),
@@ -2750,24 +2743,18 @@ export function assistantTools<Context extends {
       if (input.action !== "update") throw new Error("Unknown work-product action");
       const authorityId = trimmed(input.authority_id);
       const bookSlot = trimmed(input.book_slot);
-      const supplementId = trimmed(input.supplement_id);
       const action = authoritiesAction(input.authorities_action, target.product);
       const receipts = input.evidence_ids !== undefined;
-      const attachment = Boolean(trimmed(input.document_id) || authorityId || bookSlot || supplementId);
+      const attachment = Boolean(trimmed(input.document_id) || authorityId || bookSlot);
       if ([Boolean(action), attachment, receipts].filter(Boolean).length !== 1) {
         throw new Error("Update Authorities with exactly one edit, PDF attachment, or evidence list");
       }
       if (action) {
         const before = decodeAuthoritiesDraft(target.product.state);
-        const product = await authorities.act(scope, target.product.id, target.revision, action);
-        return respond(authoritiesMutationPayload(product, { type: action.type,
-          ...(action.type === "remove-book-supplement" ? { supplement_id: action.id } : {}) },
-        before), true);
+        const product = await authorities.act(scope, target.product.id, action);
+        return respond(authoritiesMutationPayload(product, { type: action.type }, before), true);
       }
       if (attachment) {
-        if (supplementId && bookSlot !== "supplemental") {
-          throw new Error("supplement_id requires the supplemental book_slot");
-        }
         if (Boolean(authorityId) === Boolean(bookSlot)) {
           throw new Error("Attach the PDF to one authority_id or one book_slot");
         }
@@ -2779,8 +2766,7 @@ export function assistantTools<Context extends {
             throw new Error("source_language is required for an authority PDF");
           }
           const product = await authorities.attachLibraryPdf(scope, target.product.id, {
-            revision: target.revision, documentId: document.documentId,
-            versionId: document.versionId, target: {
+            documentId: document.documentId, versionId: document.versionId, target: {
               kind: "authority", authorityId, language: sourceLanguage,
             },
           });
@@ -2788,23 +2774,14 @@ export function assistantTools<Context extends {
             { type: "attach-authority-pdf", authority_id: authorityId,
               source_language: sourceLanguage }), true);
         }
-        if (bookSlot !== "cover" && bookSlot !== "index" && bookSlot !== "supplemental") {
-          throw new Error("Select cover, index, or supplemental as book_slot");
-        }
+        if (bookSlot !== "cover" && bookSlot !== "index") throw new Error("Select cover or index as book_slot");
         const product = await authorities.attachLibraryPdf(scope, target.product.id, {
-          revision: target.revision, documentId: document.documentId,
-          versionId: document.versionId,
-          target: { kind: "book", slot: bookSlot, ...(supplementId ? { supplementId } : {}) },
+          documentId: document.documentId, versionId: document.versionId,
+          target: { kind: "book", slot: bookSlot },
         });
-        const partId = bookSlot === "supplemental" ? supplementId ||
-          decodeAuthoritiesDraft(product.state)?.bookParts.supplements.at(-1)?.id : undefined;
-        return respond(authoritiesMutationPayload(product, {
-          type: "attach-book-pdf", book_slot: bookSlot,
-          ...(partId ? { supplement_id: partId } : {}),
-        }), true);
+        return respond(authoritiesMutationPayload(product, { type: "attach-book-pdf", book_slot: bookSlot }), true);
       }
-      const product = await authorities.addReceipts(scope, target.product.id,
-        target.revision, evidenceSeeds(input));
+      const product = await authorities.addReceipts(scope, target.product.id, evidenceSeeds(input));
       return respond(authoritiesMutationPayload(product, { type: "add-authorities",
         evidence_count: Array.isArray(input.evidence_ids) ? input.evidence_ids.length : 0 }), true);
     } catch (error) {

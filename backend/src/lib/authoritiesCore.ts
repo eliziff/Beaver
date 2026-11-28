@@ -4,16 +4,38 @@
  *  book of authorities is built by authoritiesBookCore.ts, and its sources fetched or typeset by authoritiesBookSources.ts,
  *  which an app that builds no book never loads. */
 import { reject } from "./applicationError";
-import { attachAuthorityPdf, authoritiesReview, authorityPdfCaption, updateAuthoritiesDraft } from "./authoritiesActions";
-import type { AuthoritySourceLanguage, AuthoritiesDraft } from "./authoritiesDomain";
+import { attachAuthorityPdf, authoritiesReview, authorityPdfCaption, updateAuthoritiesDraft, updateAuthoritiesDraftAll } from "./authoritiesActions";
+import type { AuthoritiesAction, AuthoritySourceLanguage, AuthoritiesDraft } from "./authoritiesDomain";
+import type { PassageGeometry } from "mike/shared/engine-types/PassageGeometry";
+import { authorityCitationForms } from "./authoritiesLedger";
 import { carriedLinks } from "./authoritiesLinkPropagation";
-import { pageReading, sourcePageLabels, type SourcePdfReference } from "./authoritiesPageLabels";
-import { validateAuthoritiesPdf } from "./authoritiesPdf";
-import { instrumentReading } from "./authorityPdfText";
+import { AUTHORITY_PDF, instrumentReading, validateAuthoritiesPdf } from "./authorityPdfText";
+import { openDocument } from "./sourceDocument";
+import { structureNative } from "./structureNative";
 import { sha256 } from "./hash";
+import type { AttachedAuthoritySource } from "mike/shared/authorities-sources.mjs";
 import type { WorkProductInput } from "./workProduct";
 
-export type { SourcePdfReference };
+/** The stored document a PDF is, where a host stores it; a standalone PDF is known by its hash alone. */
+export type SourcePdfReference = { documentId: string; versionId: string };
+export type PageReading = { instrument: boolean; forms: string[] };
+
+export const pageReading = (draft: AuthoritiesDraft, authorityId: string): PageReading =>
+  ({ instrument: instrumentReading(draft.authorities[authorityId]), forms: authorityCitationForms(draft, authorityId) });
+
+/** Printed page numbers and pages needing OCR, read once with AUTHORITY_PDF when the PDF is attached. */
+export async function sourcePageLabels(reading: PageReading,
+  source: Pick<AttachedAuthoritySource, "sourceSha256">, bytes: Buffer, reference?: SourcePdfReference) {
+  const document = await openDocument({
+    documentId: reference?.documentId ?? `standalone-authority:${source.sourceSha256}`,
+    versionId: reference?.versionId ?? source.sourceSha256,
+    sourceSha256: source.sourceSha256, fileType: "pdf", readBytes: () => bytes,
+  }, { ...AUTHORITY_PDF, instrument: reading.instrument });
+  const native = structureNative();
+  return { pageLabels: native.pdfPageMap(document, reading.forms).map((page) => page.label),
+    pagesNeedingOcr: native.pdfDocumentSummary(document!).pagesNeedingOcr.map((page) => page + 1) };
+}
+
 /** A PDF as the host keeps it: its binding in the draft, the stored document it is (where the host stores documents)
  *  and the name the host gave it. */
 export type KeptPdf = { binding: WorkProductInput; reference?: SourcePdfReference; filename?: string };
@@ -38,6 +60,17 @@ export async function attachAuthorityFile(current: AuthoritiesDraft, input: {
  *  the citations they still describe. */
 export async function refreshedAuthoritiesDraft(current: AuthoritiesDraft, fresh: AuthoritiesDraft, signal?: AbortSignal) {
   return carriedLinks(current, updateAuthoritiesDraft(current, { type: "refresh", review: authoritiesReview(fresh) }), signal);
+}
+
+export const locatorLabel = (kind: string, value: string) =>
+  `${({ paragraph: "para", section: "s", article: "art", rule: "r" } as Record<string, string>)[kind] ?? "p"} ${value}`;
+
+export const hasPrintedParagraphLocator = (target: PassageGeometry["targets"][number]) =>
+  target.locatorKind !== "paragraph" || target.printed === true;
+
+export function applyGatheredActions(draft: AuthoritiesDraft, actions: AuthoritiesAction[]) {
+  const applied = updateAuthoritiesDraftAll(draft, actions);
+  return applied.stage === draft.stage ? applied : { ...applied, stage: draft.stage };
 }
 
 /** A draft whose Word brief a decided discrepancy corrected, read again from the corrected brief. */

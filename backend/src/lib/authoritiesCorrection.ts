@@ -57,28 +57,30 @@ export async function prepareAuthoritiesCorrection<T extends { bytes: Buffer }>(
     const before = { id: cited.id, citation: cited.citation, name: cited.name, citedCase: structuredClone(citedCase) };
     const take = (value: AuthoritiesDraft) => action === "ignore" ? value : updateAuthoritiesDraft(value,
       { type: action === "use_named_case" ? "use-named-case" : "keep-cited-case", authorityId: cited.id });
-    if (action === "use_cited_name") {
+    const citeCorrections = (build: (occurrence: AuthoritiesDraft["occurrences"][string]) => DocxCorrection | null) => {
       if (!word) reject(409, "Source corrections require an imported Word document");
-      // The citation is right: each place the brief writes the case in full takes the name of the case it cites.
       const corrections = Object.values(draft.occurrences).flatMap((occurrence) => {
-        if (occurrence.authorityId !== cited.id || occurrence.kind === "reference") return [];
-        const { authoritySpan: whole, coreSpan: core } = occurrence;
-        const name = whole.text.slice(0, Math.max(0, core.start - whole.start)).replace(/[\s,]+$/u, "");
-        return name && name !== citedCase.name ? [{ unitId: occurrence.unitId, start: whole.start, end: whole.start + name.length,
-          expected: name, replacement: citedCase.name }] : [];
+        const item = occurrence.authorityId === cited.id && occurrence.kind !== "reference" ? build(occurrence) : null;
+        return item ? [item] : [];
       });
       if (!corrections.length) reject(409, "The correction cannot be mapped to the reviewed Word document");
       return decide(corrections, before, take);
-    }
+    };
+    if (action === "use_cited_name") return citeCorrections((occurrence) => {
+      // The citation is right: each place the brief writes the case in full takes the name of the case it cites.
+      const { authoritySpan: whole, coreSpan: core } = occurrence;
+      const name = whole.text.slice(0, Math.max(0, core.start - whole.start)).replace(/[\s,]+$/u, "");
+      return name && name !== citedCase.name
+        ? { unitId: occurrence.unitId, start: whole.start, end: whole.start + name.length, expected: name, replacement: citedCase.name }
+        : null;
+    });
     if (action !== "use_named_case" || !word) return { kind: "ignored" as const, draft: take(updateAuthoritiesDraft(draft,
       { type: "resolve-discrepancy", id: input.id, action, ...action !== "ignore" ? { correction: { revisions: [], authority: before } } : {} })) };
     // Each place the brief writes the citation in full, as written there, takes the named case's.
-    const corrections = Object.values(draft.occurrences).flatMap((occurrence) =>
-      occurrence.authorityId === cited.id && occurrence.kind !== "reference" && occurrence.coreSpan.text
-        ? [{ unitId: occurrence.unitId, start: occurrence.coreSpan.start, end: occurrence.coreSpan.end,
-          expected: occurrence.coreSpan.text, replacement: named!.citation }] : []);
-    if (!corrections.length) reject(409, "The correction cannot be mapped to the reviewed Word document");
-    return decide(corrections, before, take);
+    return citeCorrections((occurrence) => occurrence.coreSpan.text
+      ? { unitId: occurrence.unitId, start: occurrence.coreSpan.start, end: occurrence.coreSpan.end,
+        expected: occurrence.coreSpan.text, replacement: named!.citation }
+      : null);
   }
   const finding = (await reviewer(draft, signal)).find(({ id }) =>
     id === input.id && !draft.discrepancyDecisions?.[id]) ?? reject(409,

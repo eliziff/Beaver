@@ -1,9 +1,32 @@
+import { ApplicationError } from "./applicationError";
 import { preparePdf, type PdfPreparationProgress } from "./sourceDocument";
 import type { PdfProfileSelection } from "./documentStore";
 import { sha256 } from "./hash";
-import { structureNative, type NativeDocument } from "./structureNative";
+import { pdfFailureKind, structureNative, type NativeDocument } from "./structureNative";
 import type { PassageTarget } from "mike/shared/engine-types/PassageTarget";
 import type { AuthoritiesBuildSettings } from "./authoritiesDomain";
+
+/** How every reading of an authority's PDF reads it, so one parse serves page numbers, text, passages, and builds. */
+export const AUTHORITY_PDF = { ocrProvider: null, layout: false } as const;
+
+export function plainAuthorityPdf(bytes: Buffer, instrument?: boolean) {
+  const sourceSha256 = sha256(bytes);
+  return preparePdf({ documentId: `standalone-authority:${sourceSha256}`, versionId: sourceSha256,
+    sourceSha256, bytes, ...AUTHORITY_PDF, instrument });
+}
+
+/** Rejects unusable input before it can become a draft's source or attachment; returns its page count. */
+export async function validateAuthoritiesPdf(bytes: Buffer, instrument?: boolean) {
+  const { pageCount } = await plainAuthorityPdf(bytes, instrument).catch((error: unknown) => {
+    const kind = pdfFailureKind(error);
+    if (kind === "encrypted") throw new ApplicationError(400, "PDF is encrypted. Save an unencrypted copy, then upload it again.");
+    if (kind === "corrupt" || kind === "parser") throw new ApplicationError(400, "PDF is invalid or corrupt. Choose a readable PDF.");
+    throw error;
+  });
+  if (!pageCount || pageCount > 2_000)
+    throw new ApplicationError(400, "Choose a PDF with between 1 and 2,000 pages.");
+  return pageCount;
+}
 
 type Prepared = Awaited<ReturnType<typeof preparePdf>>;
 
@@ -21,7 +44,7 @@ export async function authorityPdfOutline(input: {
     versionId: input.versionId ?? sourceSha256, sourceSha256 };
   // Recognized text already retained for the source is read too; nothing new is recognized.
   const prepared = await preparePdf({ ...reference, bytes: input.bytes, signal: input.signal, instrument: input.instrument,
-    ...(input.pdfProfile ? { pdfProfile: input.pdfProfile } : { ocrProvider: null, layout: false }) });
+    ...(input.pdfProfile ? { pdfProfile: input.pdfProfile } : AUTHORITY_PDF) });
   return structureNative().documentOutline(prepared.document)
     .flatMap(({ title, ...entry }) => entry.kind === "heading" && title ? [{ ...entry, title }] : []);
 }
@@ -52,18 +75,17 @@ export async function authorityPdfReading(input: {
     versionId: input.versionId ?? sourceSha256, sourceSha256 };
   const policy = input.scannedPdfPolicy ?? "page-margin";
   const targets = input.ocrTargets ?? [];
-  const pageOnly = targets.length > 0 && targets.every(target => target.locatorKind === "page" && !target.exactQuotes?.length);
   const options = { ...reference, bytes: input.bytes, instrument: input.instrument, signal: input.signal };
-  // Physical page selection needs folios, not a whole-document layout model.
-  const recognition = { ...options, ...(pageOnly ? { layout: false } : {}),
+  // A recognized reading is the same reading (AUTHORITY_PDF) with its scanned pages recognized.
+  const recognition = { ...options, ...AUTHORITY_PDF,
     ...(input.progress && { progress: (step: PdfPreparationProgress) => {
       if (step.phase === "recognizing") input.progress!(step.recognized, step.total);
     } }) };
   // Inspection never opts a newly uploaded source into recognition. Existing OCR
-  // artifacts, including partial OCR, remain usable without expanding coverage.
+  // artifacts, including partial OCR, remain usable without expanding coverage. Read as its page numbers were
+  // (AUTHORITY_PDF), so that one parse serves both.
   const retained = input.pdfProfile;
-  const native = await preparePdf({ ...options, ...(retained ? { pdfProfile: retained }
-    : { ocrProvider: null, ...(pageOnly ? { layout: false } : {}) }) });
+  const native = await preparePdf({ ...options, ...(retained ? { pdfProfile: retained } : AUTHORITY_PDF) });
   // A retained preparation of another kind of reading (one not read as an instrument) names none of this one's.
   if (retained && retained.profile.profile === native.profile.profile && native.cacheKey !== retained.cacheKey)
     throw new Error("Prepared authority PDF profile changed.");

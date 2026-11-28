@@ -1689,6 +1689,7 @@ dependencies = [
  "legal-pdf-rules",
  "legal-pdf-runs",
  "legal-pdf-structure-model",
+ "legal-pdf-tables",
  "legal-structure",
  "legal-structure-model",
  "pdf-inspector",
@@ -1731,6 +1732,7 @@ dependencies = [
  "legal-pdf-core",
  "legal-pdf-rules",
  "legal-pdf-structure-model",
+ "ort",
  "pdf-inspector",
 ]
 

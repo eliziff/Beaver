@@ -16,6 +16,7 @@ import { authoritiesProfile } from './profiles';
 import { recognizing, type SourceOcrPanel, type SourceOcrStatus } from './sourceOcr';
 import { toValue, useMachine } from '@/app/lib/useMachine';
 import type { AuthoritiesAction, AuthoritiesBuildSettings, AuthoritiesProduct, AuthoritiesProfileId } from './types';
+import { sourcePageLabels } from './workspaceHelpers';
 
 const ocrMessage = (status: SourceOcrStatus, total = status.textlessPages.length) =>
   status.state === 'done' ? 'Text recognition complete'
@@ -66,13 +67,12 @@ function SourceOcrProgress({ status, ocr }: { status: SourceOcrStatus; ocr: Sour
  * of progress under it and two icon buttons, so the row keeps its height from start to finish.
  * The full sentence is what assistive technology announces.
  */
+const OCR_WORDS = { done: 'Recognized', failed: 'Failed', cancelled: 'Cancelled', paused: 'Paused', waiting: 'Waiting',
+  starting: 'Recognizing', running: 'Recognizing' } as const;
+
 export function SourceOcrInline({ status, ocr, className }: { status: SourceOcrStatus; ocr: Omit<SourceOcrPanel, 'tracked'>; className?: string }) {
-  const total = status.textlessPages.length;
-  const pending = recognizing(status);
-  const word = status.state === 'done' ? 'Recognized' : status.state === 'failed' ? 'Failed'
-    : status.state === 'cancelled' ? 'Cancelled' : status.state === 'paused' ? 'Paused'
-    : status.state === 'waiting' ? 'Waiting' : 'Recognizing';
-  const count = pending ? `${status.recognized}/${total}` : '';
+  const total = status.textlessPages.length, pending = recognizing(status);
+  const word = OCR_WORDS[status.state], count = pending ? `${status.recognized}/${total}` : '';
   return <div className={cn('@container/ocr flex min-w-0 items-center gap-1 text-xs', className)}>
     <span role="status" className={cn('relative min-w-0 flex-1 truncate tabular-nums', ocrTone(status))}
       title={status.state === 'failed' ? status.error : ocrMessage(status, total)}>
@@ -83,6 +83,44 @@ export function SourceOcrInline({ status, ocr, className }: { status: SourceOcrS
     </span>
     <OcrControls status={status} ocr={ocr} className={cn(ocrButton, 'size-8 shrink-0 px-0 [&_svg]:size-3.5')} label="sr-only" />
   </div>;
+}
+
+type Fragments = PdfAnnotation['fragments'];
+const rectsTouch = ([a0, b0, a1, b1]: Fragments[number]['rects'][number], [c0, d0, c1, d1]: Fragments[number]['rects'][number]) => {
+  const gap = Math.min(b1 - b0, d1 - d0) / 2;
+  return a0 <= c1 + gap && c0 <= a1 + gap && b0 <= d1 && d0 <= b1;
+};
+const insideFragments = (outer: Fragments, inner: Fragments) => inner.every(({ pageNumber, rects }) => rects.every(([x0, y0, x1, y1]) =>
+  outer.some(f => f.pageNumber === pageNumber && f.rects.some(([a0, b0, a1, b1]) =>
+    x0 >= a0 - 1e-4 && x1 <= a1 + 1e-4 && y0 >= b0 - 1e-4 && y1 <= b1 + 1e-4))));
+
+/** Merges a new text highlight into overlapping existing highlights on the same PDF. */
+function mergeHighlight(marks: PdfAnnotation[], fragments: Fragments, text: string): { select: string; next?: PdfAnnotation[] } {
+  const joined = marks.filter(mark => mark.kind === 'highlight' &&
+    mark.fragments.some(l => fragments.some(r => l.pageNumber === r.pageNumber && l.rects.some(a => r.rects.some(b => rectsTouch(a, b))))));
+  const holder = joined.find(mark => insideFragments(mark.fragments, fragments));
+  if (holder) return { select: holder.id };
+  const pages = new Map<number, Fragments[number]['rects']>();
+  for (const part of [...joined.flatMap(mark => mark.fragments), ...fragments])
+    for (const rect of part.rects) {
+      const lines = pages.get(part.pageNumber) ?? [];
+      pages.set(part.pageNumber, lines);
+      const line = lines.find(([, y0, , y1]) => (rect[1] + rect[3]) / 2 >= y0 && (rect[1] + rect[3]) / 2 <= y1);
+      if (line) { line[0] = Math.min(line[0], rect[0]); line[2] = Math.max(line[2], rect[2]); } else lines.push([...rect]);
+    }
+  const merged = [...pages].sort(([a], [b]) => a - b).map(([pageNumber, rects]) =>
+    ({ pageNumber, rects: rects.sort((a, b) => a[1] - b[1] || a[0] - b[0]) }));
+  const excerpt = [...joined.map(mark => ({ at: mark.fragments, text: mark.excerpt ?? '' })), { at: fragments, text }]
+    .sort((a, b) => a.at[0].pageNumber - b.at[0].pageNumber || a.at[0].rects[0][1] - b.at[0].rects[0][1] || a.at[0].rects[0][0] - b.at[0].rects[0][0])
+    .reduce((all, { text: next }) => {
+      if (all.includes(next)) return all;
+      for (let n = Math.min(all.length, next.length); n > 0; n--) if (all.endsWith(next.slice(0, n))) return all + next.slice(n);
+      return all ? `${all} ${next}` : next;
+    }, '');
+  const gone = new Set(joined.map(mark => mark.id)), id = joined[0]?.id ?? crypto.randomUUID();
+  return { select: id, next: [...marks.filter(mark => !gone.has(mark.id)), { ...joined[0], id, kind: 'highlight', origin: 'manual',
+    label: joined[0]?.label ?? 'Custom highlight', excerpt: excerpt.slice(0, 2_000),
+    rgb: joined[0]?.rgb ?? [1, .92, .6], opacity: joined[0]?.opacity ?? .45, fragments: merged }] };
 }
 
 type Entry = Extract<AuthoritiesAction, { type: 'set-annotations' }>['entries'][number];
@@ -356,10 +394,6 @@ const inReadingOrder = (marks: readonly PdfAnnotation[]) => [...marks].sort((a, 
   return pa - pb || ta - tb;
 });
 
-/** Mark content independent of object key order, to tell whether stored highlights match. */
-const marksKey = (marks: readonly PdfAnnotation[]) => JSON.stringify(marks.map(mark => [mark.id, mark.kind,
-  mark.origin, mark.label, mark.excerpt, mark.rgb, mark.opacity,
-  mark.fragments.map(fragment => [fragment.pageNumber, fragment.rects])]));
 
 function AuthoritiesHighlightEditor({ product, choices: initialChoices, host, ocr, onClose, onSaved }: {
   product: AuthoritiesProduct; choices: Choice[]; host: AuthoritiesHost; ocr: SourceOcrPanel;
@@ -393,15 +427,12 @@ function AuthoritiesHighlightEditor({ product, choices: initialChoices, host, oc
   const [drawn, setDrawn] = useState<ReadonlySet<string>>(new Set());
   const [last, setLast] = useState(role);
   const shown = drawn.has(role) || error || !pdfs[last] ? role : last, shownRecognition = ocr.tracked[shown];
-  if (shown === role && last !== role) setLast(role);
+  useEffect(() => { if (shown === role && last !== role) setLast(role); }, [shown, role, last]);
   const near = [...new Set([role, neighbour(1).bindingRole, neighbour(-1).bindingRole])];
   const kept = [...new Set([shown, ...near])], wanted = shown === role ? near : [role];
   const loading = !pdfs[role] && !error;
   const current = documents[shown], marks = current?.history[current.position] ?? [];
   const marksOf = (key: string) => { const document = documents[key]; return document?.history[document.position] ?? []; };
-  // A source's printed page numbers were read when it was attached: they show with its first page.
-  const pageLabelsOf = (key: string) => Object.values(base.state.authorities).flatMap(authority =>
-    authority.source.kind === 'attached' ? authority.source.sources : []).find(source => source.bindingRole === key)?.pageLabels;
   // The count is the shown source's own, and only once its marks are known.
   const count = current && current.review !== 'preparing' ? marks.length : undefined;
   const visibleError = error || current?.warning || textError;
@@ -425,12 +456,9 @@ function AuthoritiesHighlightEditor({ product, choices: initialChoices, host, oc
   const remove = (id: string) => { edit(marks => marks.filter(mark => mark.id !== id)); if (selectedId===id) setSelectedId(null); };
   const close = () => { if (!saving && !dirty) onClose(); };
 
-  // Opening another source starts clean; mark histories survive source switches independently.
-  const [openFor, setOpenFor] = useState({ role, source, base, host });
-  if (openFor.role !== role || openFor.source !== source || openFor.base !== base || openFor.host !== host) {
-    setOpenFor({ role, source, base, host });
+  useEffect(() => {
     setSelectedId(null); setFocus(undefined); setError(''); setTextError('');
-  }
+  }, [role, source, base, host]);
   const readDocument = useEffectEvent((key: string) => documents[key]);
   const preparableNow = useEffectEvent((choice: Choice) => preparable(base, choice, ocr.tracked));
   const currentRole = useEffectEvent(() => role);
@@ -510,17 +538,17 @@ function AuthoritiesHighlightEditor({ product, choices: initialChoices, host, oc
       return undefined;
     }
   }, [role, recognition?.state, recognition?.recognized, base, host]); // eslint-disable-line react-hooks/exhaustive-deps
-  // New recognized text replaces a failed attempt to read it.
   const textKey = `${role}\n${recognition?.state}\n${recognition?.recognized}`;
-  const [textFor, setTextFor] = useState(textKey);
-  if (textFor !== textKey) { setTextFor(textKey); setTextError(''); }
+  useEffect(() => { setTextError(''); }, [textKey]);
   useEffect(() => { if(selectedId) cardRefs.current.get(selectedId)?.scrollIntoView({block:'nearest'}); },[selectedId]);
   useEffect(() => {
     if(!dirty) return;
     const guard=(event:BeforeUnloadEvent)=>{event.preventDefault();event.returnValue='';};
     window.addEventListener('beforeunload',guard); return ()=>window.removeEventListener('beforeunload',guard);
   },[dirty]);
-  useEffect(() => { if (dirty && !saving && !loading && !error) void save(); }, [documents, saving, loading, error]);
+  // Each edit is saved once nothing else is saving, loading or failed.
+  const autosave = useEffectEvent(() => { if (dirty && !saving && !loading && !error) void save(); });
+  useEffect(() => autosave(), [documents, saving, loading, error]);
 
   async function save() {
     if(latestSaving.current || loading) return;
@@ -532,10 +560,8 @@ function AuthoritiesHighlightEditor({ product, choices: initialChoices, host, oc
     });
     if(!entries.length) return;
     setSaving(true);setError('');
-    const before = Object.fromEntries(entries.map(entry => [entry.bindingRole,
-      savedDraft.current.state.authorities[entry.authorityId]?.annotations?.[entry.bindingRole]?.marks ?? []]));
-    // The saved draft now holds these entries' marks.
-    const saved = (next: AuthoritiesProduct) => {
+    try {
+      const next = await host.act(base.id, {type:'set-annotations',entries});
       savedDraft.current = next;
       setDocuments(values => {
         const updated = {...values};
@@ -543,30 +569,8 @@ function AuthoritiesHighlightEditor({ product, choices: initialChoices, host, oc
         return updated;
       });
       onSaved(next);
-    };
-    // One write owns one immutable snapshot; acknowledging it cannot acknowledge later edits.
-    try {
-      try {
-        const next=await host.act(base.id,savedDraft.current.revision,{type:'set-annotations',entries});
-        saved(next);
-      } catch(cause) {
-        // The write may have committed with its response lost, or an unrelated edit may have
-        // moved the draft on; either way every retry would repeat the same revision conflict.
-        // Continue from the stored revision only while these sources hold what this editor
-        // last saved or just submitted: another reviewer's highlights are never overwritten.
-        try {
-          const stored = await host.drafts.get<AuthoritiesProduct['state']>(base.id);
-          const held = (entry: Entry) => marksKey(stored.state.authorities[entry.authorityId]
-            ?.annotations?.[entry.bindingRole]?.marks ?? []);
-          if (entries.every(entry => held(entry) === marksKey(entry.annotations.marks))) {
-            setError(''); saved(stored as AuthoritiesProduct);
-          } else if (entries.every(entry => held(entry) === marksKey(before[entry.bindingRole]))) {
-            savedDraft.current = stored as AuthoritiesProduct;
-            saved(await host.act(base.id, stored.revision, {type:'set-annotations',entries}));
-          } else setError(errorMessage(cause));
-        } catch(retryCause) { setError(errorMessage(retryCause)); }
-      }
-    } finally { setSaving(false); }
+    } catch(cause) { setError(errorMessage(cause)); }
+    finally { setSaving(false); }
   }
   return <>
     <Modal open onClose={close} ariaLabel="Highlights" size="2xl"
@@ -590,45 +594,16 @@ function AuthoritiesHighlightEditor({ product, choices: initialChoices, host, oc
               // Stacked rather than hidden: hiding a PDF, or making it inert, restyles every text run on its pages.
               return <div key={key} className={cn('absolute inset-0 flex', key === shown && 'z-10')}>
                 <PdfView doc={null} bytes={pdf.bytes} rounded={false} ariaLabel="Authority PDF editor" hidden={key !== shown}
-                  pageLabels={pageLabelsOf(key)} loadRecognizedText={on && host.readSourceText ? loadRecognizedText : undefined}
+                  pageLabels={sourcePageLabels(base, key)} loadRecognizedText={on && host.readSourceText ? loadRecognizedText : undefined}
                   onRendered={() => { if (on) flushSync(draw); else draw(); }} onUnavailable={draw}
                   annotationEditor={{marks:marksOf(key),tool,selectedId:on ? selectedId : null,focus:on ? focus : undefined,
                     // The source left on screen while the next one draws takes no edits; one out of sight
                     // keeps its state, so showing it changes nothing on its pages.
                     highlightSelection,disabled: disabled || key === shown && !on,
                     onSelect:setSelectedId,onCreate:(fragments,text)=>{
-                      // Highlights merge as a reader's highlighter does: a selection overlapping or touching highlights
-                      // joins them into one, which widens a highlight from either end; words all highlighted already
-                      // add nothing and select their highlight.
-                      type Fragments=typeof fragments;
-                      const touch=([a0,b0,a1,b1]:Fragments[number]['rects'][number],[c0,d0,c1,d1]:Fragments[number]['rects'][number])=>{
-                        const gap=Math.min(b1-b0,d1-d0)/2;return a0<=c1+gap&&c0<=a1+gap&&b0<=d1&&d0<=b1;};
-                      const meets=(left:Fragments,right:Fragments)=>left.some(l=>right.some(r=>l.pageNumber===r.pageNumber&&
-                        l.rects.some(a=>r.rects.some(b=>touch(a,b)))));
-                      const inside=(outer:Fragments,inner:Fragments)=>inner.every(({pageNumber,rects})=>rects.every(([x0,y0,x1,y1])=>
-                        outer.some(f=>f.pageNumber===pageNumber&&f.rects.some(([a0,b0,a1,b1])=>
-                          x0>=a0-1e-4&&x1<=a1+1e-4&&y0>=b0-1e-4&&y1<=b1+1e-4))));
-                      const joined=marksOf(key).filter(mark=>mark.kind==='highlight'&&meets(mark.fragments,fragments));
-                      const holder=joined.find(mark=>inside(mark.fragments,fragments));
-                      if(holder){setSelectedId(holder.id);return;}
-                      // Each line keeps one rect: the widest reach of the highlights joined on it.
-                      const pages=new Map<number,Fragments[number]['rects']>();
-                      for(const part of [...joined.flatMap(mark=>mark.fragments),...fragments])
-                        for(const rect of part.rects){const lines=pages.get(part.pageNumber)??[];pages.set(part.pageNumber,lines);
-                          const line=lines.find(([,y0,,y1])=>(rect[1]+rect[3])/2>=y0&&(rect[1]+rect[3])/2<=y1);
-                          if(line){line[0]=Math.min(line[0],rect[0]);line[2]=Math.max(line[2],rect[2]);}else lines.push([...rect]);}
-                      const merged=[...pages].sort(([a],[b])=>a-b).map(([pageNumber,rects])=>({pageNumber,
-                        rects:rects.sort((a,b)=>a[1]-b[1]||a[0]-b[0])}));
-                      // The words joined, in reading order, each overlap written once.
-                      const excerpt=[...joined.map(mark=>({at:mark.fragments,text:mark.excerpt??''})),{at:fragments,text}]
-                        .sort((a,b)=>a.at[0].pageNumber-b.at[0].pageNumber||a.at[0].rects[0][1]-b.at[0].rects[0][1]||a.at[0].rects[0][0]-b.at[0].rects[0][0])
-                        .reduce((all,{text:next})=>{if(all.includes(next))return all;
-                          for(let n=Math.min(all.length,next.length);n>0;n--)if(all.endsWith(next.slice(0,n)))return all+next.slice(n);
-                          return all?`${all} ${next}`:next;},'');
-                      const gone=new Set(joined.map(mark=>mark.id)),id=joined[0]?.id??crypto.randomUUID();
-                      edit(marks => [...marks.filter(mark=>!gone.has(mark.id)),{...joined[0],id,kind:'highlight',origin:'manual',
-                        label:joined[0]?.label??'Custom highlight',excerpt:excerpt.slice(0,2_000),rgb:joined[0]?.rgb??[1,.92,.6],opacity:joined[0]?.opacity??.45,
-                        fragments:merged}]);setSelectedId(id);
+                      const merged=mergeHighlight(marksOf(key),fragments,text);
+                      if(merged.next)edit(() => merged.next!);
+                      setSelectedId(merged.select);
                     }}} /></div>; })}
             {!pdfs[shown] && <div className="grid min-h-48 flex-1 place-items-center bg-gray-100 text-sm text-gray-600" role="status">{!loading && 'PDF unavailable'}</div>}
           </div>

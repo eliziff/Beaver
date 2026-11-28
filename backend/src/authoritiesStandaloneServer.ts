@@ -6,7 +6,7 @@ import { ApplicationError } from "./lib/applicationError";
 import { profileFor } from "./lib/pdfProfile";
 import { createAuthoritiesRuntimeRouter } from "./routes/authoritiesRuntime";
 
-export type AuthoritiesStandaloneOptions = { port: number; buildId: string; frontend: string };
+type AuthoritiesStandaloneOptions = { port: number; buildId: string; frontend: string };
 
 /** Shared runtime and workspace, with a loopback-only HTTP deployment adapter. */
 export function createAuthoritiesStandaloneApp({ port, buildId, frontend }: AuthoritiesStandaloneOptions) {

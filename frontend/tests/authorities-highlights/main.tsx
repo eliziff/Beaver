@@ -33,7 +33,7 @@ const initial:AuthoritiesProduct={id:'browser-test',kind:'authorities',title:'Br
   createdAt:'2026-09-06',updatedAt:'2026-09-06',outputs:{},state:{schemaVersion:'beaver.authorities-draft.v1',import:{kind:'manual'},
     outputMode:'book',insertIntoDocument:false,settings:{profileId:'general',sourceMode:'automatic',tabStyle:'numeric',tableOrder:'first-reference',
       tableDelivery:'native-append',tableLocation:'pages',passageMarking:'margin',scannedPdfPolicy:'page-margin',missingSourcePolicy:'placeholder'},
-    cover:{courtFileNumber:'',partyGroups:[],applicationUnder:'',title:''},bookParts:{cover:null,index:null,supplements:[]},
+    cover:{courtFileNumber:'',partyGroups:[],applicationUnder:'',title:''},bookParts:{cover:null,index:null},
     ledger:null,units:[],occurrences:{},discrepancyDecisions:{},authorityOrder:['text','scan'],
     bindings:Object.fromEntries(Object.entries(files).map(([role,bytes])=>[role,{kind:'local-file',handleId:role,
       lastSeen:{name:`${role}.pdf`,size:bytes.length,modified:1,sha256:hashes[role]}}])),

@@ -461,7 +461,7 @@ function draft(
     outputMode: "both", settings: { ...createAuthoritiesDraft({ kind: "manual" }).settings,
       tableOrder: "custom", grouping: "none" },
     cover: structuredClone(FORM_66_COVER),
-    bookParts: { cover: null, index: null, supplements: [] },
+    bookParts: { cover: null, index: null },
     insertIntoDocument: false, ledger: null,
     bindings: {
       "source:grant": { kind: "local-file", handleId: "grant-handle",
@@ -780,7 +780,7 @@ describe("Authorities output builder", () => {
     state.outputMode = "book";
     state.authorities.fca.source = { kind: "unresolved" }; delete state.bindings["source:fca"];
     state = reduceAuthoritiesDraft(state, { type: "set-settings", settings: {
-      allowIncomplete: true, missingSourcePolicy: "omit", tabLabels: ["Schedule A", "Schedule B"],
+      allowIncomplete: true, missingSourcePolicy: "omit", tabStyle: "alpha", tabPrefix: "Schedule ",
     } });
     const input = { draft: state, title: "Working draft", workProduct: { id: "draft", revision: 1 },
       sources: { "source:grant": { bytes: casePdf } } };
@@ -1208,8 +1208,7 @@ describe("Authorities output builder", () => {
     linked.settings.tableOrder = "first-reference";
     linked.authorities.grant.displayName = "Grant (custom)";
     linked.authorities.grant.source = { kind: "pending-canlii", authorityKey: "grant",
-      pageUrl: "https://www.canlii.org/en/ca/scc/doc/2009/2009scc32/2009scc32.html",
-      pdfUrl: "https://www.canlii.org/en/ca/scc/doc/2009/2009scc32/2009scc32.pdf" };
+      pageUrl: "https://www.canlii.org/en/ca/scc/doc/2009/2009scc32/2009scc32.html" };
     const linkedResult = await buildAuthorities({ draft: linked, title: "Factum",
       workProduct: { id: "authorities-docx", revision: 3 }, sources: { source: {
         bytes: source, resolved: { kind: "document", documentId: "factum",

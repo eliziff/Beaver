@@ -145,15 +145,14 @@ export const PATH_CASES = [{
     await app.idle();
     const moved = await names();
     record.check(moved[1] === order[2] && moved[2] === order[1], "ArrowUp on a reorder handle moves the PDF up", moved);
-    // Tab labels as letters.
-    await app.interact("open Tab labels", () => app.button("Tab labels").click(), { budget: BUDGETS.dialog });
-    const labels = app.page.getByRole("dialog", { name: "Tab labels" });
-    await labels.getByRole("combobox").first().selectOption("alpha");
-    await app.shots("tab-labels");
-    await app.button("Done", labels).click(); await app.idle();
-    record.check((await tabSlots(app).first().locator("button").first().innerText()).includes("A"), "tabs are lettered", await tabSlots(app).first().innerText());
     await step(app, "Highlights", { via: "next" });
     await step(app, "Build book", { via: "next" });
+    // Tabs as letters, numbered at the index.
+    await app.interact("open the index", () => app.button("Change the index").click(), { budget: BUDGETS.dialog });
+    const index = app.page.getByRole("dialog", { name: "Book" });
+    await index.getByLabel("Numbering").selectOption("alpha");
+    await app.shots("tab-numbering");
+    await app.button("Save", index).click(); await app.idle();
     await app.shots("manual-build");
     await build(app, "manual book", { budget: 20_000 });
     const book = pick(await downloads(app, "book"), /\.pdf$/u);

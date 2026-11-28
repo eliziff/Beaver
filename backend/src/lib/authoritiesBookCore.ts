@@ -6,23 +6,22 @@ import { authoritiesBookFront, authorityPassageTargets, buildAuthorities, prepar
   type AuthoritiesBuildInput, type StatuteText } from "./authoritiesBuild";
 import type { KeptPdf, SourcePdfReference } from "./authoritiesCore";
 import { attachedAuthoritySources, type AuthoritiesDraft } from "./authoritiesDomain";
-import { validateAuthoritiesPdf } from "./authoritiesPdf";
 import { authoritiesSourceText, createAuthoritiesPreparation } from "./authoritiesPreparation";
-import { instrumentReading } from "./authorityPdfText";
+import { AUTHORITY_PDF, instrumentReading, validateAuthoritiesPdf } from "./authorityPdfText";
 import type { AuthoritiesBookSlot } from "mike/shared/authorities-sources.mjs";
-import { openDocument, PLAIN_PDF } from "./sourceDocument";
+import { openDocument } from "./sourceDocument";
 import type { PdfProfileSelection } from "./documentStore";
 import { sha256 } from "./hash";
 import { mapBounded } from "./mapBounded";
 import type { ResolvedWorkProductInput } from "./workProduct";
 
-/** A PDF for the book itself: its cover, index, brief or a supplement. */
+/** A PDF for the book itself: its cover, index or brief. */
 export async function attachBookFile(current: AuthoritiesDraft, input: {
-  slot: AuthoritiesBookSlot; supplementId?: string; filename: string; bytes: Buffer; keep: () => Promise<KeptPdf>;
+  slot: AuthoritiesBookSlot; filename: string; bytes: Buffer; keep: () => Promise<KeptPdf>;
 }) {
   await validateAuthoritiesPdf(input.bytes);
   const pdf = await input.keep();
-  return attachAuthoritiesBookPdf(current, { slot: input.slot, supplementId: input.supplementId }, pdf.binding,
+  return attachAuthoritiesBookPdf(current, { slot: input.slot }, pdf.binding,
     pdf.filename ?? input.filename, sha256(input.bytes));
 }
 
@@ -99,7 +98,7 @@ export async function buildAuthoritiesDraft(state: AuthoritiesDraft, options: {
       ? await openDocument({ documentId: file.reference?.documentId ?? `standalone-authority:${file.sourceSha256}`,
         versionId: file.reference?.versionId ?? file.sourceSha256, sourceSha256: file.sourceSha256, fileType: "pdf",
         readBytes: () => file.bytes, pdfProfile: file.pdfProfile },
-        { ...PLAIN_PDF, instrument: instrumentReading(attached.authority) }).then((document) => ({ document, plain: true }),
+        { ...AUTHORITY_PDF, instrument: instrumentReading(attached.authority) }).then((document) => ({ document, plain: true }),
       (error) => { if (signal.aborted) throw error; return undefined; }) : undefined;
     sources[file.role] = { ...(preparation.byteRoles.has(file.role) ? { bytes: file.bytes } : {}),
       ...text, ...(plain && { reading: plain }), ...(file.resolved ? { resolved: file.resolved } : {}) };

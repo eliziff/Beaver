@@ -66,18 +66,18 @@ export const PROGRESS_STREAM = "application/x-beaver-progress";
 /** Reads a followed response: each progress line goes to `progress` as it arrives, and the
  *  result after them comes back as a response of its own, or as the error it reports. */
 async function followedResult(response: Response, progress: (message: string) => void,
-  errorMessage?: string) {
+  errorMessage?: string, event?: (value: unknown) => void) {
   if (response.headers.get("content-type") !== PROGRESS_STREAM || !response.body) return response;
-  const result = await readFollowedResponse(response.body, progress);
+  const result = await readFollowedResponse(response.body, progress, event);
   if (!result.ok) throw await responseError(result, errorMessage);
   return result;
 }
-/** A request that reports its progress, when `progress` is given, and then its result. */
+/** A request that reports its progress and events, when either is asked for, and then its result. */
 export async function followedRequest(path: string, init: RequestInit,
-  progress?: (message: string) => void) {
-  if (!progress) return apiResponse(path, init);
+  progress?: (message: string) => void, event?: (value: unknown) => void) {
+  if (!progress && !event) return apiResponse(path, init);
   const headers = new Headers(init.headers); headers.set("Accept", PROGRESS_STREAM);
-  return followedResult(await apiResponse(path, { ...init, headers }), progress);
+  return followedResult(await apiResponse(path, { ...init, headers }), progress ?? (() => {}), undefined, event);
 }
 export async function apiRequest<T>(path: string, init?: RequestInit, errorMessage?: string): Promise<T> {
   const response = await apiResponse(path, init, errorMessage);

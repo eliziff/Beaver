@@ -7,7 +7,7 @@ import { createAuthoritiesOperations, assertAuthoritiesBuildUploadSize } from ".
 import { asyncRoute } from "../lib/asyncRoute";
 import { followedRoute } from "../lib/followedRoute";
 import { multipleFileUpload, singleFileUpload } from "../lib/upload";
-import type { AuthoritiesOperation, AuthoritiesOperationInput, AuthoritiesRuntimeResult } from "mike/shared/runtime/authoritiesRuntime.mjs";
+import type { AuthoritiesOperation, AuthoritiesOperationInput, AuthoritiesRuntimeResult, AuthoritiesSourceStep } from "mike/shared/runtime/authoritiesRuntime.mjs";
 function sendMultipart(res: Response, metadata: Record<string, unknown>,
   files: Iterable<{ role: string; mimeType: string; bytes: Uint8Array; filename?: string }>) {
   const boundary = `beaver-${randomUUID()}`;
@@ -27,15 +27,7 @@ function sendMultipart(res: Response, metadata: Record<string, unknown>,
   })(), res);
 }
 
-async function sendDraft(res: Response, state: unknown,
-  attachments: NonNullable<AuthoritiesRuntimeResult["attachments"]>) {
-  if (!attachments.length) return void res.json(state);
-  await sendMultipart(res, { draft: state, attachments: attachments.map((item, index) => ({
-      part: `file-${index}`, authorityId: item.authorityId, filename: item.filename,
-      sourceSha256: item.sourceSha256, language: item.language,
-    })) }, attachments.map((item, index) => ({ role: `file-${index}`,
-      filename: "source.pdf", mimeType: "application/pdf", bytes: item.bytes })));
-}
+
 
 
 async function operationInput(req: Request): Promise<AuthoritiesOperationInput> {
@@ -46,7 +38,7 @@ async function operationInput(req: Request): Promise<AuthoritiesOperationInput> 
   }))) };
 }
 async function sendResult(res: Response, operation: AuthoritiesOperation, result: AuthoritiesRuntimeResult) {
-  if (result.attachments) return sendDraft(res, result.data, result.attachments);
+
   if (operation === "book-front") return void res.type("application/pdf").send(Buffer.from(result.files![0].bytes));
   if (result.files) return sendMultipart(res, result.data as Record<string, unknown>, result.files);
   res.json(result.data);
@@ -70,14 +62,17 @@ export function createAuthoritiesRuntimeRouter(authenticate: RequestHandler) {
         ? error.message : "Checking stopped. Completed receipts are available to download." })}\n\n`);
     } finally { res.end(); }
   }));
-  const uploads = new Set<AuthoritiesOperation>(["source-text", "source-labels", "source-quotes", "source-read", "excerpt-pages",
+  const uploads = new Set<AuthoritiesOperation>(["source-text", "source-quotes", "source-read", "excerpt-pages",
     "annotations", "import", "refresh", "discrepancies/actions", "pdf", "pdf-authority"]);
   const streamed = new Set<AuthoritiesOperation>(["source-text", "source-read", "sources", "build"]);
   for (const operation of Object.keys(operations) as AuthoritiesOperation[]) {
     if (operation === "capabilities" || operation === "quote-check") continue;
-    const handle = async (req: Request, res: Response, progress?: (message: string) => void) => {
+    // Gathering's steps go as events, each PDF in base64.
+    const handle = async (req: Request, res: Response, progress?: (message: string) => void, event?: (value: unknown) => void) => {
       const abort = new AbortController(); res.once("close", () => abort.abort());
-      await sendResult(res, operation, await operations[operation](await operationInput(req), { signal: abort.signal, progress }));
+      await sendResult(res, operation, await operations[operation](await operationInput(req), { signal: abort.signal, progress,
+        sourceProgress: event && ((value: unknown) => { const { attachment, ...step } = value as AuthoritiesSourceStep; event({ ...step,
+          ...attachment && { attachment: { ...attachment, bytes: Buffer.from(attachment.bytes).toString("base64") } } }); }) }));
     };
     const middleware = operation === "build" ? [multipleFileUpload("files", 500, 16 * 1024 * 1024)]
       : uploads.has(operation) ? [singleFileUpload("file")] : [];

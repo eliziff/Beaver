@@ -76,7 +76,8 @@ export function clearCitationMarks(root: HTMLElement, unitId?: string, ids?: Set
     if (unitId !== undefined && mark.dataset.unit !== unitId || ids && !ids.has(mark.dataset.citationId!)) return;
     parents.add(mark.parentNode!); mark.replaceWith(...mark.childNodes);
   });
-  // One unit's marks are cleared without touching the rest of the document.
+  // The text the marks split is joined again: one unit's, without touching the rest of the document.
+  if (!parents.size) return;
   if (unitId === undefined) root.normalize(); else parents.forEach(parent => parent.normalize());
 }
 

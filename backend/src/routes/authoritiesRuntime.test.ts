@@ -35,7 +35,7 @@ const manualState = () => ({ schemaVersion: "beaver.authorities-draft.v1" as con
     tableDelivery: "native-append" as const, tableLocation: "pages" as const,
     passageMarking: "margin" as const, scannedPdfPolicy: "page-margin" as const,
     missingSourcePolicy: "placeholder" as const },
-  bookParts: { cover: null, index: null, supplements: [] },
+  bookParts: { cover: null, index: null },
   insertIntoDocument: false, ledger: null, units: [], occurrences: {}, discrepancyDecisions: {},
   authorityOrder: ["case"], authorities: { case: {
     id: "case", key: "case", kind: "case" as const, citation: "2024 ABKB 123",

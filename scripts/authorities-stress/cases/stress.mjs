@@ -7,7 +7,7 @@ import { createHash } from "node:crypto";
 import { readFile, rm, stat, writeFile } from "node:fs/promises";
 import { briefHtml, fixtureA2aj, LONG_STATUTE, longBrief, longStatuteRecord, NAVIGATION_ACT,
   navigationSubsection } from "../fixtures.mjs";
-import { attach, build, chooseCard, dock, downloads, importBrief, outputOptions, row, setOption, step, tick } from "../flows.mjs";
+import { attach, build, chooseSources, dock, downloads, importBrief, outputOptions, row, setOption, step, tick } from "../flows.mjs";
 import { BUDGETS } from "../harness.mjs";
 import { checkPdf, inspectPdf } from "../outputs.mjs";
 import { loadHar } from "../network.mjs";
@@ -42,7 +42,7 @@ const tabRanges = (pdf) => pdf.tabs.map((tab, index) => ({ ...tab, last: (pdf.ta
 async function excerptIndex(app) {
   await app.button("Change the index").click();
   const dialog = app.page.getByRole("dialog", { name: "Book", exact: true });
-  await chooseCard(app, dialog, "Its tab and pages");
+  await dialog.getByLabel("Beside each authority").selectOption("tabs-and-pages");
   for (const name of ["A TAB page before each authority", "Start each on a right-hand page"])
     await tick(app, dialog.getByRole("checkbox", { name, exact: true }), false);
   await app.button("Save", dialog).click(); await app.idle();
@@ -270,9 +270,6 @@ export const STRESS_CASES = [{
     await app.backgroundTasks(sources, "gathering");
     const slots = await app.page.getByRole("list", { name: "Authority tab slots" }).getByRole("listitem").count();
     record.check(slots === fixtures.long.authorities.length, "each authority has one tab slot", [slots, fixtures.long.authorities.length]);
-    const help = app.page.getByRole("dialog", { name: "Some sources need adding" });
-    if (await help.waitFor({ timeout: 2000 }).then(() => true, () => false))
-      await help.getByRole("button", { name: "Got it", exact: true }).click();
     await app.shots("sources");
     await app.interact("scroll the sources", async () => {
       for (let step = 0; step < 12; step += 1) { await app.page.mouse.wheel(0, 600); await app.page.waitForTimeout(40); }
@@ -308,8 +305,9 @@ export const STRESS_CASES = [{
   async run({ open, fixtures, record, renderer }) {
     const app = await open({});
     await app.load();
-    await importBrief(app, fixtures.scanBrief, { sourceMode: 'manual', scanned: 'full' });
+    await importBrief(app, fixtures.scanBrief);
     await step(app, "Sources", { via: "next" });
+    await chooseSources(app, { sourceMode: "manual", scanned: "full" });
     const files = fixtures.scans.map(({ file }) => file);
     const startedAt = Date.now(), started = await app.now();
     for (const item of fixtures.scans) await attach(app, item.name, item.file);

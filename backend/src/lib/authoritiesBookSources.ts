@@ -3,18 +3,17 @@
  *  the host and attached with its page count and printed page numbers. Only a host that builds a book loads this: a PDF
  *  typeset from a provider's text is never a source anything is checked against. */
 import { ApplicationError } from "./applicationError";
-import { attachSourceAction, editAuthoritiesDraft, type AttachOptions } from "./authoritiesActions";
-import { attachedAuthoritySources, authorityCitationForms, authoritiesProfile, authorityBytesRequired,
+import { attachSourceAction, editAuthoritiesDraft } from "./authoritiesActions";
+import { attachedAuthoritySources, authoritiesProfile, authorityBytesRequired,
   authoritySourceRequirement, bilingualEnactmentRequired, type AuthoritiesAction, type AuthoritiesDraft,
   type AuthorityIdentity } from "./authoritiesDomain";
-import type { KeptPdf } from "./authoritiesCore";
-import { pageReading, sourcePageLabels, type PageReading, type SourcePages } from "./authoritiesPageLabels";
+import { authorityCitationForms } from "./authoritiesLedger";
+import { pageReading, sourcePageLabels, type KeptPdf, type PageReading } from "./authoritiesCore";
 import { authoritySourceServices, canliiHandoffs, lookUpAuthorities, sourceIdentityLanguage,
   type ResolvedSource } from "./authoritiesSourceResolution";
-import { isCanliiUrl } from "mike/shared/runtime/canliiPageUrls.mjs";
 import { sha256 } from "./hash";
 import { stableA2AJSourceId } from "./legalSources/a2aj";
-import { bounded, mapBounded } from "./mapBounded";
+import { mapBounded } from "./mapBounded";
 import { legislationPdfUrl, publisherOpenUrl, publisherPdfCandidate } from "./legalSourcePresentation";
 import { downloadProviderOriginalPdf, publisherOriginalUrls, PublisherDownloadFailure } from "./providerPdfLibraryBridge";
 import type { structureNative } from "./structureNative";
@@ -33,7 +32,7 @@ const pdfFilename = (value: string) => `${value.trim().replace(
   /[<>:"/\\|?*\u0000-\u001f]/gu, "-",
 ).replace(/[. ]+$/u, "").slice(0, 180) || "Authority"}.pdf`;
 
-export type PreparedAuthoritySource = {
+type PreparedAuthoritySource = {
   authorityId: string;
   filename: string;
   bytes: Buffer;
@@ -42,6 +41,7 @@ export type PreparedAuthoritySource = {
   origin: "original" | "reconstructed";
   language: "en" | "fr" | "bilingual";
   pageCount?: number;
+  reading: PageReading;
 };
 
 /** A single-authority retry asks again for a publisher PDF or for a lookup that went unanswered. */
@@ -84,16 +84,16 @@ async function keptOriginals(initial: AuthoritiesDraft, sources: BookSourceServi
         authority.sourceVerificationUrl), (url) => sources.stored!(url).catch(() => null));
       if (!kept) continue;
       attachments.push({ authorityId: id, filename: source.filename, bytes: kept.bytes, sourceSha256: kept.sourceSha256,
-        sourceUrl: kept.url, origin: "original", language: source.language });
+        sourceUrl: kept.url, origin: "original", language: source.language, reading: pageReading(editor.draft, id) });
       found = true;
     }
     if (found) editor.apply({ type: "set-source-verification", authorityId: id, pageUrl: null });
   }
-  return { draft: editor.result(), attachments };
+  return { actions: editor.taken(), draft: editor.result(), attachments };
 }
 
 /** What gathering decides, step by step (resolveAuthoritiesSources' `report`). */
-export type GatheringReport = (step: { actions: AuthoritiesAction[] } | { attachment: PreparedAuthoritySource }) => void;
+type GatheringReport = (step: { actions: AuthoritiesAction[] } | { attachment: PreparedAuthoritySource }) => void;
 
 /** Resolves canonical identities and prepares source bytes. `warn` flags a different case while retaining
  *  the cited source for quotation checks; `resolve` waits for the user's choice and looks for the named case. */
@@ -109,7 +109,12 @@ export async function resolveAuthoritiesSources(
   // Applied in order to the draft given, they make the draft returned, its attachments attached.
   report?: GatheringReport,
 ) {
-  if (keptOnly) return keptOriginals(initial, sources);
+  if (keptOnly) {
+    const kept = await keptOriginals(initial, sources);
+    report?.({ actions: kept.actions });
+    for (const attachment of kept.attachments) report?.({ attachment });
+    return kept;
+  }
   if (onlyAuthorityId && !retryableAuthoritySource(initial, onlyAuthorityId))
     throw new ApplicationError(409, "This authority has nothing to retry.");
   const attachments: PreparedAuthoritySource[] = [];
@@ -168,11 +173,7 @@ export async function resolveAuthoritiesSources(
       .map((document) => ({ ...item, source: document,
         paired: documents.length === 2 || existing.size > 0 }));
   })).flat();
-  const locations = (source: ResolvedSource) => {
-    const publisherUrl = source.publisherUrl ?? source.url;
-    return { pdfUrl: source.verifiedPdf && !isCanliiUrl(source.verifiedPdf.url) ? source.verifiedPdf.url : null,
-      sourceUrl: publisherUrl && !isCanliiUrl(publisherUrl) ? publisherUrl : null };
-  };
+  const locations = (source: ResolvedSource) => ({ pdfUrl: source.verifiedPdf?.url ?? null, sourceUrl: source.publisherUrl ?? null });
   // A publisher that blocked the downloader, or a download service that refused this page, is not
   // asked again in this run.
   const blockedPublishers = new Map<string, PublisherDownloadFailure["reason"]>();
@@ -248,7 +249,8 @@ export async function resolveAuthoritiesSources(
     sourceSha256: digest, sourceUrl: original
       ? original.url ?? source.verifiedPdf?.url ?? source.publisherUrl ?? source.url
       : source.publisherUrl ?? source.url ?? null,
-    origin: original ? "original" : "reconstructed", language: source.language, ...(pageCount && { pageCount }) });
+    origin: original ? "original" : "reconstructed", language: source.language,
+    reading: pageReading(draft, authorityId), ...(pageCount && { pageCount }) });
   await mapBounded([...publishers.values()], async (indices) => {
     for (const index of indices) {
       const item = prepared[index] = await prepareSource(languageSources[index]);
@@ -284,84 +286,45 @@ export async function resolveAuthoritiesSources(
 }
 
 /** The sources the draft's authorities resolve to, each fetched PDF kept by the host and attached with its page count
- *  and printed page numbers. Finding sources is no step the user takes: a PDF found, or a case handed to CanLII, would
- *  send a draft past Citations back to Sources as one the user attaches does, so the draft stays at its step. */
+ *  and printed page numbers, reported a step at a time: the steps applied in order to the draft given are the draft
+ *  gathered. The draft keeps its step (stage): gathering is not a step the user takes. */
 export async function gatherAuthoritySources(current: AuthoritiesDraft, options: {
-  resolve: (draft: AuthoritiesDraft, report?: GatheringReport) =>
+  resolve: (draft: AuthoritiesDraft, report: GatheringReport) =>
     Promise<{ draft: AuthoritiesDraft; attachments: PreparedAuthoritySource[] }>;
-  keep: (attachments: readonly PreparedAuthoritySource[]) => Promise<KeptPdf[]>;
+  keep: (attachment: PreparedAuthoritySource) => Promise<KeptPdf>;
   progress?: (message: string) => void; signal?: AbortSignal;
-  // Each step as it is made, for a host that applies it as it comes: the actions that applied in order to the draft
-  // given make the draft returned, each with the PDF its attaching keeps (the PDF itself, where it attaches one).
-  report?: (actions: AuthoritiesAction[], attachment?: PreparedAuthoritySource) => void;
-  // Every source found or not, and its actions reported: what follows (each PDF's page map) changes no source.
-  found?: () => void;
-  // Reads a PDF's pages where the host reads that PDF (the browser's runtime that owns it), in place of here.
-  readPages?: (attachment: PreparedAuthoritySource, reading: PageReading) => Promise<SourcePages>;
+  /** Each step's actions, with the PDF its attaching keeps where it attaches one. */
+  report: (actions: AuthoritiesAction[], attachment?: PreparedAuthoritySource) => void;
+  /** Every source found or not: what follows (each PDF's page numbers) changes no source. */
+  found: () => void;
 }) {
   const { report } = options;
-  // The draft as the steps so far leave it, on one working copy, checked after each step: a copy of the draft a step
-  // was 1.5 s of gathering a brief of 120 authorities' sources.
-  const sofar = editAuthoritiesDraft(current);
   let steps = Promise.resolve();
-  const step = (make: () => Promise<{ actions: AuthoritiesAction[]; attachment?: PreparedAuthoritySource }>) => {
+  const enqueue = (make: () => Promise<{ actions: AuthoritiesAction[]; attachment?: PreparedAuthoritySource }>) => {
     steps = steps.then(async () => {
       const { actions, attachment } = await make();
-      for (const action of actions) sofar.apply(structuredClone(action));
-      if (actions.length) sofar.result();
-      report!(actions, attachment);
+      report(actions, attachment);
     });
   };
-  // Each PDF is kept and read for its pages as soon as it is here, a few at once: read while the publishers send the
-  // next. One plain reading gives its printed page numbers and the pages with no text of their own.
-  const reading = bounded(3), kept = new Map<PreparedAuthoritySource, Promise<KeptPdf>>();
-  const read = new Map<PreparedAuthoritySource, Promise<SourcePages>>();
-  let started = 0;
-  const keptOf = (attachment: PreparedAuthoritySource) => kept.get(attachment) ??
-    kept.set(attachment, options.keep([attachment]).then(([pdf]) => pdf!)).get(attachment)!;
-  const pagesOf = (attachment: PreparedAuthoritySource, draft: AuthoritiesDraft) => {
-    const held = read.get(attachment);
-    if (held) return held;
-    // What the reading takes of the draft, taken now: the reading waits its turn, and the steps' draft changes under it.
-    const taken = pageReading(draft, attachment.authorityId);
-    return read.set(attachment, keptOf(attachment).then((pdf) => reading(async () => {
-      options.signal?.throwIfAborted();
-      options.progress?.(`Reading the page numbers of ${attachment.filename.replace(/\.pdf$/iu, "")} · ${++started} of ${read.size}`);
-      return options.readPages ? options.readPages(attachment, taken)
-        : sourcePageLabels(taken, attachment, attachment.bytes, pdf.reference);
-    }))).get(attachment)!;
-  };
-  const withPages = (attachment: PreparedAuthoritySource, pages: SourcePages) =>
-    ({ ...attachment, ...pages, pageCount: attachment.pageCount ?? pages.pageLabels.length });
-  const attach = (attachment: PreparedAuthoritySource, pdf: KeptPdf, fields: AttachOptions = attachment) =>
-    attachSourceAction(sofar.draft, sofar.draft.authorities[attachment.authorityId], pdf.binding,
-      pdf.filename ?? attachment.filename, attachment.sourceSha256, attachment.language, fields);
-  // A PDF attached as it arrives, its pages read from the draft its lookups made, and attached again with them once
-  // they are read: the steps after it do not wait for the reading.
-  const paged: Promise<void>[] = [];
-  const arrived = (attachment: PreparedAuthoritySource) => step(async () => {
-    const pdf = await keptOf(attachment);
-    paged.push(pagesOf(attachment, sofar.draft).then((pages) =>
-      step(async () => ({ actions: [attach(attachment, pdf, withPages(attachment, pages))] }))));
-    return { actions: [attach(attachment, pdf)], attachment };
-  });
-  const prepared = await options.resolve(current, report && ((made) => "actions" in made
-    ? step(async () => ({ actions: made.actions })) : arrived(made.attachment)));
+  const arrived: Array<{ attachment: PreparedAuthoritySource; pdf: KeptPdf;
+    action: Extract<AuthoritiesAction, { type: "attach-source" }> }> = [];
+  await options.resolve(current, (made) => "actions" in made ? enqueue(async () => ({ actions: made.actions }))
+    : enqueue(async () => {
+      const pdf = await options.keep(made.attachment);
+      const action = attachSourceAction(current, current.authorities[made.attachment.authorityId], pdf.binding,
+        pdf.filename ?? made.attachment.filename, made.attachment.sourceSha256, made.attachment.language,
+        made.attachment) as Extract<AuthoritiesAction, { type: "attach-source" }>;
+      arrived.push({ attachment: made.attachment, pdf, action });
+      return { actions: [action], attachment: made.attachment };
+    }));
   await steps;
   options.signal?.throwIfAborted();
-  options.found?.();
-  await Promise.all(prepared.attachments.map((attachment) => pagesOf(attachment, prepared.draft)));
-  await Promise.all(paged);
-  await steps;
-  // Every PDF attached on one working copy of the draft.
-  const editor = editAuthoritiesDraft(prepared.draft);
-  for (const attachment of prepared.attachments) {
-    const pdf = await keptOf(attachment);
-    editor.apply(structuredClone(attachSourceAction(editor.draft, editor.draft.authorities[attachment.authorityId], pdf.binding,
-      pdf.filename ?? attachment.filename, attachment.sourceSha256, attachment.language,
-      withPages(attachment, await pagesOf(attachment, prepared.draft)))));
+  options.found();
+  for (const [index, { attachment, pdf, action }] of arrived.entries()) {
+    options.signal?.throwIfAborted();
+    options.progress?.(`Reading the page numbers of ${attachment.filename.replace(/\.pdf$/iu, "")} · ${index + 1} of ${arrived.length}`);
+    const pages = await sourcePageLabels(attachment.reading, attachment, attachment.bytes, pdf.reference);
+    enqueue(async () => ({ actions: [{ ...action, ...pages, pageCount: attachment.pageCount ?? pages.pageLabels.length }] }));
   }
-  const draft = editor.result();
-  return { draft: draft.stage === current.stage ? draft : { ...draft, stage: current.stage },
-    attachments: prepared.attachments };
+  await steps;
 }

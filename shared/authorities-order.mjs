@@ -4,11 +4,9 @@ const GROUPS = { case: "Cases", legislation: "Legislation", commentary: "Seconda
 const KIND_ORDER = { "cases-first": ["case", "legislation", "commentary", "other"],
   "legislation-first": ["legislation", "case", "commentary", "other"] };
 
-/** Labels belong to fixed book slots, never to PDFs or authority identities. */
+/** The numbering pattern's label for a book slot. */
 function tabLabel(index, style = "numeric", format = {}) {
   if (!Number.isSafeInteger(index) || index < 1) throw new RangeError("Invalid tab slot");
-  const custom = format.tabLabels?.[index - 1];
-  if (custom?.trim()) return custom.trim();
   const number = index + (format.tabStart ?? 1) - 1;
   let label = String(number);
   if (style === "alpha" || style === "lower-alpha") {
@@ -53,9 +51,10 @@ function authorityProcedure(draft) {
   // A stable sort: what no rule tells apart stays as listed.
   const ordered = [...listed].sort((left, right) =>
     (kinds ? kinds.indexOf(left.kind) - kinds.indexOf(right.kind) : 0) || (within?.(left, right) ?? 0));
+  // An authority's own label takes its slot's; the slots after it keep counting.
   let number = 0;
   return ordered.map((item) => ({ id: item.id,
-    tab: item.excluded ? "Not reproduced" : tabLabel(number += 1, settings.tabStyle, settings),
+    tab: item.excluded ? "Not reproduced" : (number += 1, item.tabLabel || tabLabel(number, settings.tabStyle, settings)),
     group: kinds ? GROUPS[item.kind] : "Authorities" }));
 }
 

@@ -15,31 +15,22 @@ export type {
   AuthoritiesLedgerOccurrence, AuthoritiesDismissedOccurrence, AuthoritySourceLookupFailure, AuthorityCitedCase, AuthoritiesDiscrepancyCorrectionRecord,
 };
 
-import { attachAuthoritySource, attachedAuthoritySources,
-  authoritiesBookPdfs, removeUnusedBinding, replaceSource } from "mike/shared/authorities-sources.mjs";
 import type { AuthoritySourceLanguage, AttachedAuthoritySource, AuthoritySourceDecision,
-  AuthoritiesBoundPdf, AuthoritiesBookParts,
-  AuthoritiesBookSupplement } from "mike/shared/authorities-sources.mjs";
+  AuthoritiesBoundPdf, AuthoritiesBookParts } from "mike/shared/authorities-sources.mjs";
 export { attachedAuthoritySources,
   authoritiesBookPdfs, authorityBytesRequired, authorityReproducedInBook,
   authoritySourceRequirement, authoritySourceUrl,
   bilingualEnactmentRequired } from "mike/shared/authorities-sources.mjs";
 export type { AuthoritySourceLanguage, AttachedAuthoritySource, AuthoritySourceDecision,
-  AuthoritiesBoundPdf, AuthoritiesBookSupplement, AuthoritiesBookParts } from "mike/shared/authorities-sources.mjs";
-import type { LegalEvidenceReceipt } from "mike/shared/runtime/researchContract.mjs";
-import { buildCanliiPdfUrl } from "mike/shared/runtime/canliiPageUrls.mjs";
-import { sha256 } from "./hash";
-import { normalizeWhitespace } from "./text";
+  AuthoritiesBoundPdf, AuthoritiesBookParts } from "mike/shared/authorities-sources.mjs";
 import { decodeWorkProductBindings, type WorkProductInput } from "./workProduct";
-import { closed, dictionary, flag, hash, integer, isJsonRecord, jsonRecord, list, literal,
+import { closed, dictionary, flag, hash, integer, isJsonRecord, jsonRecord, list, literal, natural,
   maybe, nonempty, nullable, oneOf, plain, tagged, text, trimmed,
   type Check, type FieldTable } from "./value";
 import profileValues from "mike/shared/authorities-profiles.json";
-import { courtCover } from "mike/shared/authorities-cover.mjs";
-import { authorityProcedure } from "mike/shared/authorities-order.mjs";
 
-import { AUTHORITIES_ACTION_CHOICES, AUTHORITIES_SETTINGS_CHOICES, authorityKinds,
-  decodeAuthoritiesInitialSettings } from "./authoritiesActionContract";
+import { AUTHORITIES_ACTION_CHOICES, AUTHORITIES_BOOLEAN_SETTINGS, AUTHORITIES_SETTINGS_CHOICES, authorityKinds } from "./authoritiesActionContract";
+import { applyAuthoritiesAction } from "./authoritiesReducer";
 export { authoritiesProfileIds } from "./authoritiesActionContract";
 /** Filing defaults only; source receipts remain in the repository audit data. */
 const authoritiesProfiles = profileValues as AuthoritiesProfile[];
@@ -74,6 +65,7 @@ export type AuthoritiesAction =
   | { type: "keep-cited-case"; authorityId: string }
   | { type: "rename-authority"; authorityId: string; displayName: string | null }
   | { type: "set-authority-link"; authorityId: string; url: string | null }
+  | { type: "set-authority-tab-label"; authorityId: string; label: string | null }
   | { type: "add-occurrence"; occurrence: AuthorityOccurrence }
   | { type: "split-occurrence"; occurrenceId: string;
       replacements: [AuthorityOccurrence, AuthorityOccurrence] }
@@ -104,9 +96,6 @@ export type AuthoritiesAction =
   | { type: "set-book-part"; slot: "cover" | "index" | "brief"; pdf: AuthoritiesBoundPdf;
       binding: WorkProductInput }
   | { type: "clear-book-part"; slot: "cover" | "index" | "brief" }
-  | { type: "set-book-supplement"; supplement: AuthoritiesBookSupplement;
-      binding: WorkProductInput }
-  | { type: "remove-book-supplement"; id: string }
   | { type: "set-cover"; cover: AuthoritiesCover }
   | { type: "set-profile"; profileId: AuthoritiesProfileId }
   | { type: "set-settings"; settings: Partial<AuthoritiesBuildSettings> }
@@ -131,22 +120,15 @@ export function createAuthoritiesDraft(
     import: source, bindings: structuredClone(bindings), outputMode,
     settings: { profileId: "general", ...structuredClone(profile.defaults.settings) },
     cover: { courtFileNumber: "", partyGroups: [], applicationUnder: "", title: "" },
-    bookParts: { cover: null, index: null, supplements: [] },
+    bookParts: { cover: null, index: null },
     insertIntoDocument: false, ledger: null,
     units: [], occurrences: {}, authorities: {}, authorityOrder: [],
     discrepancyDecisions: {} };
 }
 
-const uniqueSorted = (values: string[]) => [...new Set(values)].sort();
-/** Locators once each, in one order. */
-const uniqueLocators = (locators: ReadonlyArray<{ kind: string; label: string }>) =>
-  uniqueSorted(locators.map(({ kind, label }) => `${kind}\0${label}`)).map((value) => {
-    const [kind, label] = value.split("\0");
-    return { kind, label };
-  });
-const same = (left: unknown, right: unknown) => JSON.stringify(left) === JSON.stringify(right);
-const exactSourceHash = (value: string) => /^(?:sha256:)?[a-f0-9]{64}$/u.test(value);
-const sameSnapshot = (left: AuthoritiesDocumentSnapshot, right: AuthoritiesDocumentSnapshot) =>
+export const same = (left: unknown, right: unknown) => JSON.stringify(left) === JSON.stringify(right);
+export const exactSourceHash = (value: string) => /^(?:sha256:)?[a-f0-9]{64}$/u.test(value);
+export const sameSnapshot = (left: AuthoritiesDocumentSnapshot, right: AuthoritiesDocumentSnapshot) =>
   left.documentId === right.documentId && left.versionId === right.versionId &&
   left.sha256 === right.sha256;
 const sourceHash: Check = (value) => typeof value === "string" && exactSourceHash(value);
@@ -155,27 +137,31 @@ const pair: Check = (value) => Array.isArray(value) && value.length === 2 &&
   Array.from(value).every(integer);
 const linkSpan: Check = (value) => Array.isArray(value) && value.length === 3 && integer(value[0]) && integer(value[1]) &&
   text(value[2]);
-const count: Check = (value) => integer(value) && Number(value) >= 0;
+
 const choice = (key: keyof typeof AUTHORITIES_SETTINGS_CHOICES): Check =>
   oneOf(AUTHORITIES_SETTINGS_CHOICES[key]);
+const maybeFlag = maybe(flag);
+const booleanSettings = Object.fromEntries(AUTHORITIES_BOOLEAN_SETTINGS.map((key) => [key, maybeFlag])) as unknown as Record<
+  typeof AUTHORITIES_BOOLEAN_SETTINGS[number], typeof maybeFlag
+>;
 
 const settingsShape = closed<AuthoritiesSettings>({
   profileId: text, sourceMode: choice("sourceMode"), tabStyle: choice("tabStyle"),
-  tabStart: maybe(integer), tabPrefix: maybe(text), tabLabels: maybe(list(10_000, text)),
-  allowIncomplete: maybe(flag), tableOrder: choice("tableOrder"), grouping: maybe(choice("grouping")),
-  indexShows: maybe(choice("indexShows")), indexLinks: maybe(flag), bookmarks: maybe(choice("bookmarks")), tabPages: maybe(flag), rightHandStarts: maybe(flag),
-  citationSuffix: maybe(choice("citationSuffix")), citationSuffixLabel: maybe(text), finalPdf: maybe(flag), sourceText: maybe(flag), foreignCaseLookup: maybe(flag),
-  linkTabs: maybe(flag), linkPinpoints: maybe(flag),
+  tabStart: maybe((value) => integer(value) && Number(value) >= 1 && Number(value) <= 10_000),
+  tabPrefix: maybe(plain(80)),
+  tableOrder: choice("tableOrder"), grouping: maybe(choice("grouping")),
+  indexShows: maybe(choice("indexShows")), bookmarks: maybe(choice("bookmarks")),
+  citationSuffix: maybe(choice("citationSuffix")), citationSuffixLabel: maybe(nonempty(120)),
   tableDelivery: choice("tableDelivery"), tableLocation: choice("tableLocation"),
   passageMarking: choice("passageMarking"), scannedPdfPolicy: choice("scannedPdfPolicy"),
   missingSourcePolicy: choice("missingSourcePolicy"), filingMedium: maybe(choice("filingMedium")),
   bookRole: maybe(choice("bookRole")), subsequentHistory: maybe(choice("subsequentHistory")),
   caseCopy: maybe(choice("caseCopy")), otherCopy: maybe(choice("otherCopy")),
-  legislationCopy: maybe(choice("legislationCopy")), contextParagraphs: maybe(count), contextPages: maybe(count),
-  excerptFirstPage: maybe(flag), caseLinks: maybe(flag),
+  legislationCopy: maybe(choice("legislationCopy")), contextParagraphs: maybe(natural), contextPages: maybe(natural),
   supraLinking: maybe(choice("supraLinking")),
+  ...booleanSettings,
 });
-/** Settings the chosen profile actually offers, read back through its own decoder. */
+/** Settings the chosen profile actually offers. */
 const buildSettings: Check = (item) => {
   if (!settingsShape(item)) return false;
   const profile = AUTHORITIES_PROFILES.get(item.profileId);
@@ -187,18 +173,15 @@ const buildSettings: Check = (item) => {
     ? profile?.id === "federal-court" && !Object.hasOwn(item, "bookRole") ||
       oneOf(bookRoles)(item.bookRole)
     : !Object.hasOwn(item, "bookRole");
-  if (!profile || !context || !roleContext ||
-      profile.requirements?.markedPassages && item.passageMarking === "none") return false;
-  try { decodeAuthoritiesInitialSettings(item); return true; }
-  catch { return false; }
+  return !!profile && !!context && !!roleContext &&
+    !(profile.requirements?.markedPassages && item.passageMarking === "none");
 };
 
 const boundPdfFields = { bindingRole: trimmed(200), filename: trimmed(500),
   sourceSha256: hash } satisfies FieldTable<AuthoritiesBoundPdf>;
 const boundPdf = closed<AuthoritiesBoundPdf>(boundPdfFields);
-const bookSupplement = closed<AuthoritiesBookSupplement>({ id: trimmed(200), ...boundPdfFields });
 const bookParts = closed<AuthoritiesBookParts>({ cover: nullable(boundPdf),
-  index: nullable(boundPdf), supplements: list(500, bookSupplement), brief: maybe(nullable(boundPdf)) });
+  index: nullable(boundPdf), brief: maybe(nullable(boundPdf)) });
 
 const partyGroup = closed<AuthoritiesCover["partyGroups"][number]>({ role: plain(100),
   parties: list(50, plain(500)) });
@@ -223,14 +206,14 @@ const sourceIdentity = closed<AuthoritySourceIdentity>({ provider: text, stableS
   sourceSha256: sourceHash, version: nullable(text), externalUrl: nullable(text),
   citationForms: maybe(list(50, nonempty(2000))), canliiUrl: maybe(nullable(text)) });
 const attachedSource = closed<AttachedAuthoritySource>({ bindingRole: text, filename: text,
-  sourceSha256: text, sourceUrl: nullable(text),
+  sourceSha256: hash, sourceUrl: nullable(text),
   origin: oneOf(["manual", "original", "reconstructed"]),
   language: oneOf(["en", "fr", "bilingual"]), pageCount: maybe((value) => integer(value) && Number(value) > 0),
   pageLabels: maybe(list(100_000, nullable(text))),
   pagesNeedingOcr: maybe(list(100_000, (value) => integer(value) && Number(value) > 0)) });
 const decisionShape = tagged<AuthoritySourceDecision>({ unresolved: {}, resolved: {},
   attached: { sources: list(50_000, attachedSource) },
-  "pending-canlii": { authorityKey: text, pageUrl: text, pdfUrl: text } });
+  "pending-canlii": { authorityKey: text, pageUrl: text } });
 /** One source per language, and a bilingual source stands alone. */
 const sourceDecision: Check = (value) => {
   if (!decisionShape(value)) return false;
@@ -264,7 +247,7 @@ const authorityShape = closed<AuthorityIdentity>({ id: text, key: text, kind: au
   sourceUrl: maybe(isObservedSourceUrl),
   shortNames: maybe(strings), mentionedAs: maybe(text),
   citedCase: maybe(citedCase), citationFormat: maybe(oneOf(["database", "docket"])),
-  citation: text, name: nullable(text), displayName: nullable(text), evidenceIds: strings,
+  citation: text, name: nullable(text), displayName: nullable(text), tabLabel: maybe(text), evidenceIds: strings,
   locators: list(50_000, locator), sourceIdentity: nullable(sourceIdentity), excluded: flag,
   source: sourceDecision, highlightExclusions: maybe(list(500, locator)),
   annotations: maybe(isJsonRecord), excerpt: maybe(flag), userAdded: maybe(literal(true)),
@@ -338,483 +321,6 @@ export function decodeAuthoritiesDraft(stored: unknown): AuthoritiesDraft | null
   } catch { return null; }
 }
 
-/** Projects already-grounded receipts using the Rust-owned authority key supplied by the caller. */
-export function authoritySeedFromReceipts(
-  key: string,
-  receipts: readonly LegalEvidenceReceipt[],
-): AuthoritySeed {
-  if (!key.trim() || !receipts.length) {
-    throw new AuthoritiesDomainError("Authority key and receipts are required.");
-  }
-  const first = receipts[0];
-  const identity = (receipt: LegalEvidenceReceipt) => [receipt.provider,
-    receipt.source_class, receipt.stable_source_id, receipt.source_sha256, receipt.citation,
-    receipt.name, receipt.version, receipt.external_url];
-  if (receipts.some((receipt) => !same(identity(receipt), identity(first)))) {
-    throw new AuthoritiesDomainError("Evidence receipts must identify one exact source version.");
-  }
-  if (!exactSourceHash(first.source_sha256)) {
-    throw new AuthoritiesDomainError("Evidence receipts require an exact source hash.");
-  }
-  return {
-    key,
-    kind: first.source_class,
-    provider: first.provider,
-    stableSourceId: first.stable_source_id,
-    sourceSha256: first.source_sha256,
-    citation: first.citation,
-    name: first.name,
-    version: first.version,
-    externalUrl: first.external_url,
-    evidenceIds: uniqueSorted(receipts.map((receipt) => receipt.evidence_id)),
-    locators: uniqueLocators(receipts.map(({ locator }) => locator)),
-  };
-}
-
-const authorityFromSeed = (seed: AuthoritySeed): AuthorityIdentity => ({
-  id: seed.key,
-  key: seed.key,
-  kind: seed.kind,
-  citation: seed.citation,
-  name: seed.name,
-  displayName: null,
-  evidenceIds: [...seed.evidenceIds],
-  locators: structuredClone(seed.locators),
-  sourceIdentity: { provider: seed.provider, stableSourceId: seed.stableSourceId,
-    sourceSha256: seed.sourceSha256, version: seed.version, externalUrl: seed.externalUrl,
-    ...(seed.citationForms ? { citationForms: seed.citationForms } : {}) },
-  excluded: false,
-  source: { kind: "resolved" },
-});
-
-function ledgerSpans(item: AuthoritiesLedgerOccurrence, citation: string) {
-  const local = item.text.toLocaleLowerCase().indexOf(citation.toLocaleLowerCase());
-  const coreStart = local < 0 ? item.start : item.start + local;
-  const coreEnd = local < 0 ? item.end : coreStart + citation.length;
-  const coreSpan = { start: coreStart, end: coreEnd,
-    text: item.unit.text.slice(coreStart, coreEnd) };
-  const candidates = item.pinpoints.flatMap(({ text }) => {
-    const at = item.text.lastIndexOf(text);
-    return at < 0 ? [] : [{ start: item.start + at, end: item.start + at + text.length }];
-  }).sort((left, right) => left.start - right.start);
-  const pinpointSpan = candidates.length ? { start: candidates[0].start,
-    end: candidates.at(-1)!.end,
-    text: item.unit.text.slice(candidates[0].start, candidates.at(-1)!.end) } : null;
-  return { authoritySpan: coreSpan, coreSpan, pinpointSpan };
-}
-
-function requireRecord<T>(record: Record<string, T>, id: string, label: string): T {
-  const value = record[id];
-  if (!value) throw new AuthoritiesDomainError(`Unknown ${label}: ${id}`);
-  return value;
-}
-
-/** Citation forms observed for one authority, in filing order. A citation that another authority
- * answers to stays that authority's even where a reviewer linked it here, so source resolution can
- * never take this authority for the other and merge the two. A citation the brief broke across
- * lines is the same citation on one line, and is looked up as one. */
-export function authorityCitationForms(draft: AuthoritiesDraft, authorityId: string): string[] {
-  return citationForms(draft)(authorityId);
-}
-/** The CanLII page of an authority's decision in language (English by default): the first its citations name, as the
- *  import read them, else its source's. */
-export const canliiCasePage = (authority: AuthorityIdentity, language = "en") =>
-  authority.canlii?.find((page) => !page.legislation && page[language === "fr" ? "fr" : "en"])?.[language === "fr" ? "fr" : "en"]
-    ?? authority.sourceIdentity?.canliiUrl ?? null;
-/** authorityCitationForms of each of the draft's authorities, as it stands, from one reading of the draft. */
-export function citationForms(draft: AuthoritiesDraft) {
-  // The authorities answering to each form: their citations and their sources' forms.
-  const owners = new Map<string, Set<string>>();
-  for (const { id, citation, sourceIdentity } of Object.values(draft.authorities))
-    for (const form of [citation, ...(sourceIdentity?.citationForms ?? [])].map(normalizeWhitespace))
-      (owners.get(form) ?? owners.set(form, new Set()).get(form)!).add(id);
-  // Each authority's citations, in filing order.
-  const cited = new Map<string, AuthorityOccurrence[]>();
-  for (const unit of draft.units) for (const occurrenceId of unit.occurrenceIds) {
-    const occurrence = draft.occurrences[occurrenceId];
-    if (!occurrence?.authorityId || occurrence.kind === "reference") continue;
-    (cited.get(occurrence.authorityId) ?? cited.set(occurrence.authorityId, []).get(occurrence.authorityId)!).push(occurrence);
-  }
-  return (authorityId: string) => {
-    const canonical = requireRecord(draft.authorities, authorityId, "authority").citation;
-    const forms = new Set([canonical, ...(draft.authorities[authorityId].sourceIdentity?.citationForms ?? [])]
-      .map(normalizeWhitespace));
-    const another = (form: string) => [...owners.get(form) ?? []].some((id) => id !== authorityId);
-    for (const occurrence of cited.get(authorityId) ?? []) {
-      if (another(normalizeWhitespace(occurrence.citation))) continue;
-      forms.add(normalizeWhitespace(occurrence.citation));
-      forms.add(normalizeWhitespace(occurrence.authoritySpan.text));
-    }
-    forms.delete("");
-    return [...forms];
-  };
-}
-
-function ingestLedger(draft: AuthoritiesDraft, ledger: AuthorityCitationLedger) {
-  if (ledger.schemaVersion !== "beaver.authority-ledger.v1") {
-    throw new AuthoritiesDomainError("Invalid citation ledger schema version.");
-  }
-  if (draft.import.kind !== "document" || !draft.import.snapshot ||
-      !sameSnapshot(draft.import.snapshot, ledger.document)) {
-    throw new AuthoritiesDomainError("Citation ledger does not match the imported document version.");
-  }
-  const authorities = Object.fromEntries(ledger.seeds.map((seed) =>
-    [seed.key, authorityFromSeed(seed)]));
-  if (Object.keys(authorities).length !== ledger.seeds.length) {
-    throw new AuthoritiesDomainError("Citation ledger has duplicate authority keys.");
-  }
-  const units = new Map<string, AuthoritiesReviewUnit>();
-  const occurrences: Record<string, AuthorityOccurrence> = {};
-  for (const item of ledger.occurrences) {
-    const authority = requireRecord(authorities, item.authorityKey, "ledger authority");
-    const { sourceTextSha256: _, ...fields } = item.unit;
-    const unit = units.get(item.unit.id) ?? { ...fields, occurrenceIds: [] };
-    if (units.has(item.unit.id) && !same({ ...unit, occurrenceIds: [] }, { ...fields, occurrenceIds: [] }))
-      throw new AuthoritiesDomainError(`Citation ledger changes unit ${item.unit.id}.`);
-    unit.occurrenceIds.push(item.id);
-    units.set(unit.id, unit);
-    occurrences[item.id] = {
-      id: item.id, unitId: unit.id, start: item.start, end: item.end, text: item.text,
-      ...ledgerSpans(item, authority.citation),
-      kind: item.displayedForm === "supra" || item.displayedForm === "ibid"
-        ? "reference" : authority.kind,
-      citation: authority.citation,
-      authorityId: item.authorityKey,
-      reference: item.displayedForm === "full" ? null : { kind: item.displayedForm, targetAuthorityId: item.authorityKey },
-      referenceKind: item.displayedForm === "full" ? undefined : item.displayedForm,
-      pinpoints: [...item.pinpoints], evidenceIds: [...item.evidenceIds],
-      sourceTextSha256: item.unit.sourceTextSha256,
-      localOrdinal: item.localOrdinal, reviewed: true,
-    };
-  }
-  draft.ledger = structuredClone(ledger);
-  const retained = new Set([draft.import.bindingRole,
-    ...authoritiesBookPdfs(draft).map(({ bindingRole }) => bindingRole)]);
-  draft.bindings = Object.fromEntries(Object.entries(draft.bindings)
-    .filter(([role]) => retained.has(role)));
-  draft.units = [...units.values()].sort((a, b) => a.ordinal - b.ordinal || a.id.localeCompare(b.id));
-  draft.occurrences = occurrences;
-  draft.authorities = authorities;
-  draft.authorityOrder = ledger.seeds.map(({ key }) => key);
-}
-
-function replaceOccurrences(
-  draft: AuthoritiesDraft,
-  ids: string[],
-  replacements: AuthorityOccurrence[],
-  allowExpansion = false,
-) {
-  const first = requireRecord(draft.occurrences, ids[0], "occurrence");
-  const unit = draft.units.find(({ id }) => id === first.unitId);
-  if (!unit || ids.some((id) => draft.occurrences[id]?.unitId !== unit.id)) {
-    throw new AuthoritiesDomainError("Occurrence edit must remain in one review unit.");
-  }
-  const positions = ids.map((id) => unit.occurrenceIds.indexOf(id));
-  if (positions.some((position) => position < 0) ||
-      positions.some((position, index) => index && position !== positions[0] + index)) {
-    throw new AuthoritiesDomainError("Occurrence edit requires adjacent review items.");
-  }
-  const min = Math.min(...ids.map((id) => draft.occurrences[id].start));
-  const max = Math.max(...ids.map((id) => draft.occurrences[id].end));
-  if (replacements.some((item) => item.unitId !== unit.id || !allowExpansion &&
-      (item.start < min || item.end > max))) {
-    throw new AuthoritiesDomainError("Replacement occurrences must stay inside the original span.");
-  }
-  for (const id of ids) delete draft.occurrences[id];
-  for (const item of replacements) draft.occurrences[item.id] = structuredClone(item);
-  unit.occurrenceIds.splice(positions[0], ids.length, ...replacements.map(({ id }) => id));
-}
-
-/**
- * A detection nothing points at any more: the scan's leavings once the user has
- * rejected or re-spanned the citation it came from. An authority an occurrence
- * still cites - directly or as the target of a supra or ibid - is in the
- * document, so it is never swept away.
- */
-export function unusedScanOnlyAuthority(draft: AuthoritiesDraft, id: string) {
-  const authority = draft.authorities[id];
-  return !!authority?.scanOnly &&
-    !attachedAuthoritySources(authority.source).some(({ origin }) => origin === "manual") &&
-    !authority.evidenceIds.length && !authority.displayName && !authority.excluded &&
-    !authority.locators.length &&
-    !Object.values(draft.occurrences).some(({ authorityId, reference }) =>
-      authorityId === id || reference?.targetAuthorityId === id);
-}
-
-function resolvedNameSpan(value: string, name: string) {
-  const tokens = (text: string) => [...text.matchAll(/[\p{L}\p{M}\p{N}_’'-]+\.?/gu)].map((match) => ({
-    value: match[0].normalize("NFKD").toLowerCase().replace(/\.$/u, ""),
-    start: match.index, end: match.index + match[0].length,
-  }));
-  const source = tokens(value), wanted = tokens(name).map(({ value: token }) => token);
-  for (let index = 0; wanted.length && index <= source.length - wanted.length; index += 1) {
-    if (wanted.every((token, offset) => source[index + offset].value === token)) {
-      return { start: source[index].start, end: source[index + wanted.length - 1].end };
-    }
-  }
-  return null;
-}
-
-function resolveAuthority(
-  draft: AuthoritiesDraft,
-  action: Extract<AuthoritiesAction, { type: "resolve-authority" }>,
-) {
-  requireRecord(draft.authorities, action.authorityId, "authority");
-  if (!action.citation.trim()) throw new AuthoritiesDomainError("Authority citation is required.");
-  const aliases = draft.authorityOrder.map((id) => draft.authorities[id]).filter((authority) =>
-    authority.id === action.authorityId || authority.sourceIdentity?.provider ===
-      action.source.provider && authority.sourceIdentity.stableSourceId ===
-      action.source.stableSourceId);
-  const survivor = aliases[0];
-  const aliasIds = new Set(aliases.map(({ id }) => id));
-  const attached = aliases.flatMap(({ source }) => attachedAuthoritySources(source));
-  const bilingual = attached.find(({ language }) => language === "bilingual");
-  const preserved = bilingual ? [bilingual] : (["en", "fr"] as const).flatMap((language) =>
-    attached.find((source) => source.language === language) ?? []);
-  const roles = attached.map(({ bindingRole }) => bindingRole);
-  survivor.citation = action.citation.trim();
-  survivor.name = action.name?.trim() || null;
-  survivor.displayName = aliases.find(({ displayName }) => displayName !== null)?.displayName ?? null;
-  survivor.excluded = aliases.every(({ excluded }) => excluded);
-  survivor.evidenceIds = uniqueSorted(aliases.flatMap(({ evidenceIds }) => evidenceIds));
-  survivor.locators = uniqueLocators(aliases.flatMap(({ locators }) => locators));
-  survivor.sourceIdentity = structuredClone(action.source);
-  delete survivor.sourceLookupFailure;
-  delete survivor.citedCase;
-  survivor.source = preserved.length
-    ? { kind: "attached", sources: structuredClone(preserved) } : { kind: "resolved" };
-  if (aliases.some((authority) => !authority.scanOnly)) delete survivor.scanOnly;
-  if (aliases.some((authority) => authority.userAdded)) survivor.userAdded = true;
-  for (const id of aliasIds) if (id !== survivor.id) delete draft.authorities[id];
-  draft.authorityOrder = draft.authorityOrder.filter((id) => id === survivor.id || !aliasIds.has(id));
-  const units = new Map(draft.units.map((unit) => [unit.id, unit]));
-  for (const occurrence of Object.values(draft.occurrences)) {
-    if (occurrence.authorityId && aliasIds.has(occurrence.authorityId)) {
-      occurrence.authorityId = survivor.id;
-    }
-    if (occurrence.reference && aliasIds.has(occurrence.reference.targetAuthorityId)) {
-      occurrence.reference.targetAuthorityId = survivor.id;
-    }
-    if (action.name && occurrence.kind === "case" && occurrence.authorityId === survivor.id) {
-      const unit = units.get(occurrence.unitId);
-      const local = unit?.text.slice(occurrence.start, occurrence.authoritySpan.end) ?? "";
-      const span = resolvedNameSpan(local, action.name);
-      const start = occurrence.start + (span?.start ?? 0);
-      if (unit && span && start < occurrence.authoritySpan.start) {
-        occurrence.authoritySpan = { start, end: occurrence.authoritySpan.end,
-          text: unit.text.slice(start, occurrence.authoritySpan.end) };
-        occurrence.start = Math.min(occurrence.start, start);
-        occurrence.text = unit.text.slice(occurrence.start, occurrence.end);
-      }
-    }
-  }
-  for (const role of roles) removeUnusedBinding(draft, role);
-}
-
-/** An authority's source decision once it has no PDF: resolved where it has a source identity. */
-const unattached = (authority: AuthorityIdentity): AuthoritySourceDecision =>
-  authority.sourceIdentity ? { kind: "resolved" } : { kind: "unresolved" };
-
-function clearAutomaticSources(draft: AuthoritiesDraft) {
-  for (const authority of Object.values(draft.authorities)) {
-    if (authority.source.kind === "pending-canlii") replaceSource(draft, authority, unattached(authority));
-    else if (authority.source.kind === "attached") {
-      const sources = authority.source.sources.filter(({ origin }) => origin === "manual");
-      if (sources.length !== authority.source.sources.length) replaceSource(draft, authority,
-        sources.length ? { kind: "attached", sources } : unattached(authority));
-    }
-  }
-}
-
-/** Carries a source identity or a source PDF: the user's resolution, not scan leavings. */
-const resolvedAuthority = (authority: AuthorityIdentity) => !!authority.sourceIdentity ||
-  attachedAuthoritySources(authority.source).length > 0;
-
-const occurrenceCarryKey = ({ unitId, sourceTextSha256, localOrdinal }: AuthorityOccurrence) =>
-  `${unitId}\0${sourceTextSha256}\0${localOrdinal}`;
-const ignoredOccurrenceKey = (item: AuthorityOccurrence) =>
-  sha256(`not-citation\0${occurrenceCarryKey(item)}`);
-/** Keeps a citation marked "Not a citation", and the authority it cited, for restoring. */
-const dismiss = (draft: AuthoritiesDraft, item: AuthorityOccurrence) => {
-  const authority = item.authorityId ? draft.authorities[item.authorityId] : undefined;
-  (draft.dismissedOccurrences ??= {})[item.id] = { occurrence: structuredClone(item),
-    authority: authority ? structuredClone(authority) : null };
-};
-
-function groupOccurrences(items: AuthorityOccurrence[]) {
-  const groups = new Map<string, AuthorityOccurrence[]>();
-  for (const item of items) {
-    const key = occurrenceCarryKey(item);
-    const group = groups.get(key);
-    if (group) group.push(item); else groups.set(key, [item]);
-  }
-  return groups;
-}
-
-function groupUnits(draft: AuthoritiesDraft) {
-  const groups = new Map<string, AuthoritiesReviewUnit[]>();
-  for (const unit of draft.units) {
-    const occurrences = unit.occurrenceIds.map((id) => draft.occurrences[id]);
-    const hashes = new Set(occurrences.map((item) => item?.sourceTextSha256));
-    const ordinals = new Set(occurrences.map((item) => item?.localOrdinal));
-    if (!occurrences.length || occurrences.some((item) => !item) || hashes.size !== 1 ||
-        ordinals.size !== occurrences.length) continue;
-    const key = `${unit.id}\0${unit.ordinal}\0${[...hashes][0]}`;
-    const group = groups.get(key);
-    if (group) group.push(unit); else groups.set(key, [unit]);
-  }
-  return groups;
-}
-
-function refresh(draft: AuthoritiesDraft, review: AuthoritiesFreshReview) {
-  const incoming = review.cover;
-  const cover = incoming ? {
-    courtFileNumber: draft.cover.courtFileNumber || incoming.courtFileNumber,
-    partyGroups: draft.cover.partyGroups.length ? draft.cover.partyGroups : incoming.partyGroups,
-    applicationUnder: draft.cover.applicationUnder || incoming.applicationUnder,
-    title: draft.cover.title || incoming.title,
-    ...(draft.cover.judicialCentre || incoming.judicialCentre
-      ? { judicialCentre: draft.cover.judicialCentre || incoming.judicialCentre } : {}),
-    ...(draft.cover.contact ?? incoming.contact ? { contact: draft.cover.contact ?? incoming.contact } : {}),
-  } : draft.cover;
-  const fresh: AuthoritiesDraft = { ...draft, ...structuredClone(review),
-    cover: structuredClone(cover), ledger: null,
-    discrepancyDecisions: { ...draft.discrepancyDecisions }, dismissedOccurrences: {} };
-  // "Not a citation" holds only while the user leaves that text alone. A citation
-  // put back over the same words - by hand, by a span correction, by a split -
-  // withdraws the decision, which is otherwise unreachable: its id is a digest of
-  // the detection's own ordinal, which no later gesture can name.
-  const restored = (item: AuthorityOccurrence) => Object.values(draft.occurrences).some(
-    (kept) => kept.unitId === item.unitId && kept.sourceTextSha256 === item.sourceTextSha256 &&
-      kept.start < item.end && item.start < kept.end);
-  for (const item of Object.values(fresh.occurrences)) {
-    const decision = ignoredOccurrenceKey(item);
-    if (draft.discrepancyDecisions[decision] !== "ignore") continue;
-    if (restored(item)) delete fresh.discrepancyDecisions[decision];
-    else { dismiss(fresh, item); replaceOccurrences(fresh, [item.id], []); }
-  }
-  for (const { bindingRole } of authoritiesBookPdfs(draft)) {
-    if (draft.bindings[bindingRole]) {
-      fresh.bindings[bindingRole] = structuredClone(draft.bindings[bindingRole]);
-    }
-  }
-  for (const id of draft.authorityOrder) {
-    const old = draft.authorities[id];
-    if (old.userAdded && !Object.values(fresh.authorities).some(({ key }) => key === old.key)) {
-      fresh.authorities[id] = structuredClone(old);
-      fresh.authorityOrder.push(id);
-    }
-  }
-  // Two entries for one citation key are one authority: the resolved one - the
-  // one carrying a source identity or a source PDF - is the survivor the fresh
-  // scan inherits from, never an unresolved twin listed beside it.
-  const byKey = (items: AuthorityIdentity[]) => {
-    const map = new Map<string, AuthorityIdentity>();
-    for (const item of items) {
-      const held = map.get(item.key);
-      if (!held || !resolvedAuthority(held) && resolvedAuthority(item)) map.set(item.key, item);
-    }
-    return map;
-  };
-  const oldByKey = byKey(Object.values(draft.authorities));
-  const freshByKey = byKey(Object.values(fresh.authorities));
-  const remap = new Map<string, string>();
-  for (const authority of Object.values(fresh.authorities)) {
-    const old = oldByKey.get(authority.key);
-    if (!old) continue;
-    remap.set(old.id, authority.id);
-    authority.displayName = old.displayName;
-    authority.excluded = old.excluded;
-    if (old.annotations) authority.annotations = structuredClone(old.annotations);
-    if (old.highlightExclusions?.length) {
-      authority.highlightExclusions = structuredClone(old.highlightExclusions);
-    }
-    if (old.userAdded) authority.userAdded = true;
-    if (!old.scanOnly) delete authority.scanOnly;
-    const changedIdentity = Boolean(authority.sourceIdentity) &&
-      !same(authority.sourceIdentity, old.sourceIdentity);
-    if (!changedIdentity) {
-      if (old.sourceVerificationUrl) authority.sourceVerificationUrl = old.sourceVerificationUrl;
-      if (old.sourceDownloadFailure) authority.sourceDownloadFailure = old.sourceDownloadFailure;
-      authority.evidenceIds = uniqueSorted([...old.evidenceIds, ...authority.evidenceIds]);
-      authority.locators = uniqueLocators([...old.locators, ...authority.locators]);
-      if (old.source.kind !== "unresolved") {
-        authority.name ??= old.name;
-        // The citation its source was found by goes with the source: the source is read by it.
-        authority.citation = old.citation;
-        authority.source = structuredClone(old.source);
-        authority.sourceIdentity = structuredClone(old.sourceIdentity);
-      }
-      attachedAuthoritySources(old.source).forEach(({ bindingRole }) => {
-        if (draft.bindings[bindingRole]) fresh.bindings[bindingRole] =
-          structuredClone(draft.bindings[bindingRole]);
-      });
-    }
-  }
-  fresh.authorityOrder = [...draft.authorityOrder
-    .map((id) => freshByKey.get(draft.authorities[id]?.key ?? "")?.id)
-    .filter((id): id is string => Boolean(id)),
-    ...review.authorityOrder.filter((id) =>
-      !draft.authorityOrder.some((oldId) => draft.authorities[oldId]?.key === fresh.authorities[id]?.key)),
-  ];
-  const carriedUnits = new Set<string>();
-  const oldUnits = groupUnits(draft);
-  for (const [key, units] of groupUnits(fresh)) {
-    const oldMatches = oldUnits.get(key);
-    if (units.length !== 1 || oldMatches?.length !== 1) continue;
-    const unit = units[0], oldUnit = oldMatches[0];
-    const replacements = oldUnit.occurrenceIds.map((id) => {
-      const item = structuredClone(draft.occurrences[id]);
-      const authorityId = item.authorityId ? remap.get(item.authorityId) ?? null : null;
-      const targetAuthorityId = item.reference
-        ? remap.get(item.reference.targetAuthorityId) ?? null : null;
-      return item.authorityId && !authorityId || item.reference && !targetAuthorityId
-        ? null : { ...item, unitId: unit.id, authorityId,
-          reference: item.reference && targetAuthorityId
-            ? { ...item.reference, targetAuthorityId } : null };
-    });
-    const currentIds = new Set(unit.occurrenceIds);
-    if (replacements.some((item) => !item || fresh.occurrences[item.id] &&
-        !currentIds.has(item.id))) continue;
-    for (const id of unit.occurrenceIds) delete fresh.occurrences[id];
-    unit.occurrenceIds = replacements.map((item) => item!.id);
-    for (const item of replacements) fresh.occurrences[item!.id] = item!;
-    carriedUnits.add(unit.id);
-  }
-  const oldGroups = groupOccurrences(Object.values(draft.occurrences));
-  const newGroups = groupOccurrences(Object.values(fresh.occurrences));
-  for (const [key, items] of newGroups) {
-    if (carriedUnits.has(items[0].unitId)) continue;
-    const oldItems = oldGroups.get(key);
-    if (items.length !== 1 || oldItems?.length !== 1) continue;
-    const old = oldItems[0];
-    const target = old.authorityId ? remap.get(old.authorityId) : undefined;
-    if (old.authorityId && !target) continue;
-    items[0].reviewed = old.reviewed;
-    items[0].authorityId = target ?? null;
-    items[0].reference = old.reference && target
-      ? { kind: old.reference.kind, targetAuthorityId: target } : null;
-  }
-  // A re-scan sweeps up its own leavings, never the user's resolutions: rejecting
-  // a citation is a decision they make, not something a refresh makes for them.
-  for (const id of fresh.authorityOrder) {
-    if (unusedScanOnlyAuthority(fresh, id) && !resolvedAuthority(fresh.authorities[id])) {
-      delete fresh.authorities[id];
-    }
-  }
-  fresh.authorityOrder = fresh.authorityOrder.filter((id) => fresh.authorities[id]);
-  const usedBindings = new Set<string>(fresh.import.kind === "document"
-    ? [fresh.import.bindingRole] : []);
-  for (const authority of Object.values(fresh.authorities)) {
-    attachedAuthoritySources(authority.source).forEach(({ bindingRole }) =>
-      usedBindings.add(bindingRole));
-  }
-  for (const { bindingRole } of authoritiesBookPdfs(fresh)) usedBindings.add(bindingRole);
-  fresh.bindings = Object.fromEntries(Object.entries(fresh.bindings)
-    .filter(([role]) => usedBindings.has(role)));
-  Object.assign(draft, fresh);
-}
-
 export function reduceAuthoritiesDraft(
   current: AuthoritiesDraft,
   action: AuthoritiesAction,
@@ -829,627 +335,123 @@ export function reduceAuthoritiesDraft(
  *  state the previous one left, exactly as successive reduceAuthoritiesDraft calls would. */
 export function authoritiesDraftEditor(current: AuthoritiesDraft) {
   const draft = structuredClone(current);
+  let needsFullValidation = false;
   return {
     draft,
-    apply: (action: AuthoritiesAction) => applyAuthoritiesAction(draft, action),
+    apply: (action: AuthoritiesAction) => {
+      if (action.type === "ingest-ledger" || action.type === "refresh") needsFullValidation = true;
+      applyAuthoritiesAction(draft, action);
+    },
     result() {
-      const errors = validateAuthoritiesDraft(draft);
-      if (errors.length) throw new AuthoritiesDomainError(errors[0]);
+      if (needsFullValidation) {
+        const errors = validateAuthoritiesDraft(draft);
+        if (errors.length) throw new AuthoritiesDomainError(errors[0]);
+      }
       return draft;
     },
   };
 }
 
-function applyAuthoritiesAction(draft: AuthoritiesDraft, action: AuthoritiesAction) {
-  switch (action.type) {
-    case "ingest-ledger": ingestLedger(draft, action.ledger); break;
-    case "add-seed": {
-      const authority = authorityFromSeed(action.seed);
-      if (draft.authorities[authority.id]) throw new AuthoritiesDomainError("Authority already exists.");
-      draft.authorities[authority.id] = authority;
-      draft.authorityOrder.push(authority.id);
-      break;
-    }
-    case "add-authority": {
-      if (draft.authorities[action.authority.id]) throw new AuthoritiesDomainError("Authority already exists.");
-      draft.authorities[action.authority.id] = structuredClone(action.authority);
-      draft.authorityOrder.push(action.authority.id);
-      break;
-    }
-    case "set-stage":
-      draft.stage = action.stage;
-      break;
-    case "move-authority": {
-      // A move is made in the order the user sees, and from then on that order is theirs: the
-      // book's order is written down, and kept as arranged, where the court leaves it free.
-      draft.authorityOrder = authorityProcedure(draft).map(({ id }) => id);
-      if (!authoritiesProfile(draft.settings.profileId).locked?.settings?.tableOrder)
-        draft.settings.tableOrder = "custom";
-      const from = draft.authorityOrder.indexOf(action.authorityId);
-      if (from < 0 || action.toIndex >= draft.authorityOrder.length)
-        throw new AuthoritiesDomainError("Choose an existing authority slot.");
-      draft.authorityOrder.splice(from, 1);
-      draft.authorityOrder.splice(action.toIndex, 0, action.authorityId);
-      break;
-    }
-    case "remove-authority":
-      if (Object.values(draft.occurrences).some(({ authorityId }) => authorityId === action.authorityId)) {
-        throw new AuthoritiesDomainError("Relink occurrences before removing their authority.");
-      }
-      {
-      const removed = requireRecord(draft.authorities, action.authorityId, "authority");
-      delete draft.authorities[action.authorityId];
-      draft.authorityOrder = draft.authorityOrder.filter((id) => id !== action.authorityId);
-      attachedAuthoritySources(removed.source).forEach(({ bindingRole }) =>
-        removeUnusedBinding(draft, bindingRole));
-      }
-      break;
-    case "exclude-authority":
-      requireRecord(draft.authorities, action.authorityId, "authority").excluded = action.excluded;
-      break;
-    case "set-authority-excerpt":
-      requireRecord(draft.authorities, action.authorityId, "authority").excerpt = action.excerpt;
-      break;
-    case "set-annotations": {
-      const seen = new Set<string>();
-      for (const entry of action.entries) {
-        const authority = requireRecord(draft.authorities, entry.authorityId, "authority");
-        const source = attachedAuthoritySources(authority.source).find(item => item.bindingRole === entry.bindingRole);
-        const key = `${entry.authorityId}\0${entry.bindingRole}`;
-        if (!source || seen.has(key)) throw new AuthoritiesDomainError("Annotation source is no longer attached.");
-        seen.add(key);
-        if (entry.annotations.sourceSha256 !== source.sourceSha256)
-          throw new AuthoritiesDomainError("This PDF changed. Reopen it before saving highlights.");
-        authority.annotations = { ...authority.annotations, [source.bindingRole]: entry.annotations };
-      }
-      break;
-    }
-    case "set-highlight-exclusion": {
-      const authority = requireRecord(draft.authorities, action.authorityId, "authority");
-      const { kind, label } = action.locator;
-      const key = `${kind}\0${label}`;
-      const current = authority.highlightExclusions ?? [];
-      const filtered = current.filter((item) => `${item.kind}\0${item.label}` !== key);
-      if (action.excluded) filtered.push({ kind, label });
-      if (filtered.length) authority.highlightExclusions = filtered
-        .sort((left, right) => left.kind.localeCompare(right.kind) ||
-          left.label.localeCompare(right.label));
-      else delete authority.highlightExclusions;
-      break;
-    }
-    case "edit-authority": {
-      const authority = requireRecord(draft.authorities, action.authorityId, "authority");
-      if (draft.import.kind !== "manual" && !authority.userAdded) {
-        throw new AuthoritiesDomainError("Only a manual authority can be edited directly.");
-      }
-      const citation = action.citation.trim();
-      if (citation !== authority.citation) {
-        delete authority.sourceVerificationUrl; delete authority.sourceDownloadFailure;
-        delete authority.sourceLookupFailure;
-      }
-      if (authority.source.kind === "pending-canlii" && citation !== authority.citation)
-        replaceSource(draft, authority, unattached(authority));
-      authority.kind = action.kind;
-      authority.citation = citation;
-      authority.name = action.name?.trim() || null;
-      authority.displayName = null;
-      break;
-    }
-    // A citation A2AJ holds another case at: the case the brief names is meant, its citation taken and
-    // its source looked up afresh, or the citation is right and the authority takes that case's name.
-    case "use-named-case":
-    case "keep-cited-case": {
-      const authority = requireRecord(draft.authorities, action.authorityId, "authority");
-      const cited = authority.citedCase;
-      if (!cited) throw new AuthoritiesDomainError("This authority's citation names no other case.");
-      if (action.type === "use-named-case") {
-        const named = cited.named;
-        if (!named) throw new AuthoritiesDomainError("No case was found for the name the brief gives.");
-        authority.citation = named.citation;
-        authority.sourceIdentity = null;
-        if (authority.source.kind !== "attached") replaceSource(draft, authority, { kind: "unresolved" });
-        delete authority.sourceVerificationUrl; delete authority.sourceDownloadFailure;
-      } else authority.name = cited.name;
-      delete authority.sourceLookupFailure; delete authority.citedCase;
-      break;
-    }
-    case "rename-authority":
-      requireRecord(draft.authorities, action.authorityId, "authority").displayName =
-        action.displayName?.trim() || null;
-      break;
-    case "set-authority-link": {
-      const authority = requireRecord(draft.authorities, action.authorityId, "authority"), url = action.url?.trim() || null;
-      if (url !== null && !isObservedSourceUrl(url)) throw new AuthoritiesDomainError("A source link must be a web address.");
-      if (url === null) delete authority.sourceUrl;
-      else authority.sourceUrl = url;
-      break;
-    }
-    case "add-occurrence": {
-      const item = structuredClone(action.occurrence);
-      const unit = draft.units.find(({ id }) => id === item.unitId);
-      if (!unit) throw new AuthoritiesDomainError(`Unknown unit: ${item.unitId}`);
-      if (draft.occurrences[item.id]) throw new AuthoritiesDomainError("This citation is already on the review list.");
-      if (item.start < 0 || item.end <= item.start || item.end > unit.text.length ||
-          unit.occurrenceIds.some((id) => draft.occurrences[id] &&
-            item.start < draft.occurrences[id].end && draft.occurrences[id].start < item.end)) {
-        throw new AuthoritiesDomainError("A new citation must cover free text inside its review unit.");
-      }
-      const after = unit.occurrenceIds.findIndex((id) => draft.occurrences[id]?.start >= item.end);
-      draft.occurrences[item.id] = item;
-      unit.occurrenceIds.splice(after < 0 ? unit.occurrenceIds.length : after, 0, item.id);
-      break;
-    }
-    case "split-occurrence":
-      replaceOccurrences(draft, [action.occurrenceId], action.replacements); break;
-    case "merge-occurrences": {
-      const items = action.occurrenceIds.map((id) =>
-        requireRecord(draft.occurrences, id, "occurrence"));
-      if (action.replacement.start !== items[0].start ||
-          action.replacement.end !== items[1].end) {
-        throw new AuthoritiesDomainError("Merged occurrence must cover both original spans.");
-      }
-      replaceOccurrences(draft, action.occurrenceIds, [action.replacement]); break;
-    }
-    case "replace-occurrences": {
-      const unit = draft.units.find(({ id }) =>
-        id === requireRecord(draft.occurrences, action.occurrenceIds[0] ?? "", "occurrence").unitId)!;
-      const ids = [...new Set(action.occurrenceIds)].sort((left, right) =>
-        unit.occurrenceIds.indexOf(left) - unit.occurrenceIds.indexOf(right));
-      replaceOccurrences(draft, ids, [...action.replacements].sort((left, right) =>
-        left.start - right.start), true);
-      break;
-    }
-    case "remove-occurrence": {
-      const occurrence = requireRecord(draft.occurrences, action.occurrenceId, "occurrence");
-      draft.discrepancyDecisions[ignoredOccurrenceKey(occurrence)] = "ignore";
-      dismiss(draft, occurrence);
-      replaceOccurrences(draft, [action.occurrenceId], []);
-      break;
-    }
-    case "restore-occurrence": {
-      const saved = draft.dismissedOccurrences?.[action.occurrenceId];
-      if (!saved) throw new AuthoritiesDomainError("This citation cannot be restored.");
-      const item = structuredClone(saved.occurrence);
-      const unit = draft.units.find(({ id }) => id === item.unitId);
-      // Offsets only mean the same words while the text around them is unchanged.
-      if (!unit || unit.occurrenceIds.some((id) => draft.occurrences[id] &&
-          draft.occurrences[id].sourceTextSha256 !== item.sourceTextSha256) ||
-          unit.text.slice(item.start, item.end) !== item.text ||
-          unit.occurrenceIds.some((id) => draft.occurrences[id] &&
-            item.start < draft.occurrences[id].end && draft.occurrences[id].start < item.end)) {
-        throw new AuthoritiesDomainError("The text around this citation has changed. Mark it again.");
-      }
-      if (saved.authority && !draft.authorities[saved.authority.id]) {
-        draft.authorities[saved.authority.id] = structuredClone(saved.authority);
-        draft.authorityOrder.push(saved.authority.id);
-      }
-      if (item.authorityId && !draft.authorities[item.authorityId]) item.authorityId = null;
-      const after = unit.occurrenceIds.findIndex((id) => draft.occurrences[id]?.start >= item.end);
-      draft.occurrences[item.id] = item;
-      unit.occurrenceIds.splice(after < 0 ? unit.occurrenceIds.length : after, 0, item.id);
-      delete draft.discrepancyDecisions[ignoredOccurrenceKey(item)];
-      delete draft.dismissedOccurrences![item.id];
-      break;
-    }
-    case "relink-occurrence": {
-      const occurrence = requireRecord(draft.occurrences, action.occurrenceId, "occurrence");
-      if (action.authorityId) requireRecord(draft.authorities, action.authorityId, "authority");
-      occurrence.authorityId = action.authorityId;
-      // The engine's resolution (its origin and named citations) was of the authority the user replaced.
-      if (occurrence.reference) occurrence.reference = action.authorityId
-        ? { kind: occurrence.reference.kind, targetAuthorityId: action.authorityId } : null;
-      occurrence.reviewed = true;
-      break;
-    }
-    case "set-reviewed":
-      requireRecord(draft.occurrences, action.occurrenceId, "occurrence").reviewed = action.reviewed;
-      break;
-    case "set-occurrence-links": {
-      // All or nothing: every citation must exist and every link be a web address.
-      const targets = action.links.map(({ occurrenceId, url }) => {
-        if (url !== null && !isObservedSourceUrl(url)) throw new AuthoritiesDomainError("A citation link must be a web address.");
-        return { occurrence: requireRecord(draft.occurrences, occurrenceId, "occurrence"), url };
-      });
-      for (const { occurrence, url } of targets) {
-        if (url === null) delete occurrence.link;
-        else occurrence.link = url;
-      }
-      break;
-    }
-    case "set-reference": {
-      const occurrence = requireRecord(draft.occurrences, action.occurrenceId, "occurrence");
-      if (action.reference && occurrence.referenceKind &&
-          action.reference.kind !== occurrence.referenceKind) {
-        throw new AuthoritiesDomainError("Reference kind does not match the parsed citation.");
-      }
-      if (action.reference) requireRecord(draft.authorities,
-        action.reference.targetAuthorityId, "authority");
-      occurrence.reference = structuredClone(action.reference);
-      if (action.reference) occurrence.referenceKind = action.reference.kind;
-      occurrence.authorityId = action.reference?.targetAuthorityId ?? null;
-      occurrence.kind = "reference";
-      occurrence.reviewed = true;
-      break;
-    }
-    case "resolve-authority": {
-      resolveAuthority(draft, action);
-      break;
-    }
-    case "attach-source": {
-      if (!action.bindingRole) throw new AuthoritiesDomainError("Attachment binding role is required.");
-      const authority = requireRecord(draft.authorities, action.authorityId, "authority");
-      // A PDF the user gives ends the publisher's story; one prepared automatically keeps it.
-      if ((action.origin ?? "manual") === "manual") {
-        delete authority.sourceVerificationUrl; delete authority.sourceDownloadFailure;
-      }
-      delete authority.sourceLookupFailure;
-      attachAuthoritySource(draft, authority, {
-        bindingRole: action.bindingRole, filename: action.filename,
-        sourceSha256: action.sourceSha256, sourceUrl: action.sourceUrl,
-        origin: action.origin ?? "manual", language: action.language,
-        ...(action.pageCount && { pageCount: action.pageCount }),
-        ...(action.pageLabels && { pageLabels: action.pageLabels }),
-        ...(action.pagesNeedingOcr && { pagesNeedingOcr: action.pagesNeedingOcr }),
-      }, action.binding);
-      break;
-    }
-    case "clear-authority-source": {
-      const authority = requireRecord(draft.authorities, action.authorityId, "authority");
-      replaceSource(draft, authority, unattached(authority));
-      break;
-    }
-    case "set-source-verification": {
-      const authority = requireRecord(draft.authorities, action.authorityId, "authority");
-      if (action.pageUrl) authority.sourceVerificationUrl = action.pageUrl;
-      else delete authority.sourceVerificationUrl;
-      if (action.pageUrl && action.reason) authority.sourceDownloadFailure = action.reason;
-      else delete authority.sourceDownloadFailure;
-      break;
-    }
-    case "set-cited-case": {
-      const authority = requireRecord(draft.authorities, action.authorityId, "authority");
-      if (action.citedCase) authority.citedCase = structuredClone(action.citedCase);
-      else delete authority.citedCase;
-      break;
-    }
-    case "set-source-lookup-failure": {
-      const authority = requireRecord(draft.authorities, action.authorityId, "authority");
-      if (action.failure) authority.sourceLookupFailure = structuredClone(action.failure);
-      else delete authority.sourceLookupFailure;
-      break;
-    }
-    case "begin-canlii-handoff": {
-      const authority = requireRecord(draft.authorities, action.authorityId, "authority");
-      const pdfUrl = buildCanliiPdfUrl(action.pageUrl);
-      if (!pdfUrl) throw new AuthoritiesDomainError("CanLII page URL is not canonical.");
-      replaceSource(draft, authority, { kind: "pending-canlii", authorityKey: authority.key,
-        pageUrl: pdfUrl.replace(/\.pdf$/u, ".html"), pdfUrl });
-      break;
-    }
-    case "set-book-part": {
-      const previous = draft.bookParts[action.slot];
-      const pdf = { ...structuredClone(action.pdf),
-        bindingRole: action.pdf.bindingRole.trim(), filename: action.pdf.filename.trim() };
-      draft.bindings[pdf.bindingRole] = structuredClone(action.binding);
-      draft.bookParts[action.slot] = pdf;
-      removeUnusedBinding(draft, previous?.bindingRole);
-      break;
-    }
-    case "clear-book-part": {
-      const previous = draft.bookParts[action.slot];
-      draft.bookParts[action.slot] = null;
-      removeUnusedBinding(draft, previous?.bindingRole);
-      break;
-    }
-    case "set-book-supplement": {
-      const items = draft.bookParts.supplements;
-      const index = items.findIndex(({ id }) => id === action.supplement.id);
-      const previous = index < 0 ? null : items[index];
-      const supplement = { ...structuredClone(action.supplement),
-        id: action.supplement.id.trim(), bindingRole: action.supplement.bindingRole.trim(),
-        filename: action.supplement.filename.trim() };
-      draft.bindings[supplement.bindingRole] = structuredClone(action.binding);
-      if (index < 0) items.push(supplement); else items[index] = supplement;
-      removeUnusedBinding(draft, previous?.bindingRole);
-      break;
-    }
-    case "remove-book-supplement": {
-      const index = draft.bookParts.supplements.findIndex(({ id }) => id === action.id);
-      if (index < 0) throw new AuthoritiesDomainError(`Unknown supplement: ${action.id}`);
-      const [removed] = draft.bookParts.supplements.splice(index, 1);
-      removeUnusedBinding(draft, removed.bindingRole);
-      break;
-    }
-    case "set-cover":
-      draft.cover = structuredClone(action.cover);
-      break;
-    case "set-profile": {
-      const profile = authoritiesProfile(action.profileId);
-      if (draft.import.kind === "manual" && profile.locked?.outputMode === "table") {
-        throw new AuthoritiesDomainError("That court profile requires a filing document.");
-      }
-      // A setting still at the outgoing court's default was never chosen, so it takes the new court's;
-      // any other is the user's and stays, unless the new court locks it or does not offer it.
-      const previous = authoritiesProfile(draft.settings.profileId);
-      const defaults: Partial<AuthoritiesBuildSettings> = previous.defaults.settings;
-      const unchosen = (key: string, value: unknown) => Object.hasOwn(defaults, key) &&
-        JSON.stringify(defaults[key as keyof AuthoritiesBuildSettings]) === JSON.stringify(value);
-      const chosen = Object.entries(draft.settings).filter(([key, value]) => key !== "profileId" &&
-        !unchosen(key, value) && (key !== "filingMedium" && key !== "bookRole" ||
-          !!profile.options?.[key]?.some((option) => option.value === value)));
-      const settings: AuthoritiesSettings = { profileId: action.profileId,
-        ...structuredClone(profile.defaults.settings), ...structuredClone(Object.fromEntries(chosen)),
-        ...structuredClone(profile.locked?.settings ?? {}) };
-      if (profile.requirements?.markedPassages && settings.passageMarking === "none")
-        settings.passageMarking = profile.defaults.settings.passageMarking;
-      const sourceModeChanged = settings.sourceMode !== draft.settings.sourceMode;
-      draft.outputMode = draft.import.kind === "manual" ? "book" : profile.locked?.outputMode ??
-        (draft.outputMode === previous.defaults.outputMode ? profile.defaults.outputMode : draft.outputMode);
-      draft.settings = settings;
-      draft.cover = courtCover(draft.cover, previous.id, profile.id);
-      if (draft.import.kind === "document" && draft.import.fileType === "pdf" &&
-          draft.insertIntoDocument === !!previous.requirements?.documentOutputDefault)
-        draft.insertIntoDocument = !!profile.requirements?.documentOutputDefault;
-      if (sourceModeChanged) clearAutomaticSources(draft);
-      break;
-    }
-    case "set-settings": {
-      const locked = authoritiesProfile(draft.settings.profileId).locked?.settings ?? {};
-      if (Object.entries(action.settings).some(([key, value]) =>
-        key in locked && locked[key as keyof AuthoritiesBuildSettings] !== value)) {
-        throw new AuthoritiesDomainError("That court profile fixes this output setting.");
-      }
-      const sourceModeChanged = action.settings.sourceMode !== undefined &&
-        action.settings.sourceMode !== draft.settings.sourceMode;
-      draft.settings = { ...draft.settings, ...structuredClone(action.settings) };
-      if (sourceModeChanged) clearAutomaticSources(draft);
-      break;
-    }
-    case "set-output-mode": {
-      if (draft.import.kind === "manual" && action.outputMode !== "book") {
-        throw new AuthoritiesDomainError("Manual PDF drafts produce a Book of Authorities.");
-      }
-      const locked = authoritiesProfile(draft.settings.profileId).locked?.outputMode;
-      if (locked && action.outputMode !== locked) {
-        throw new AuthoritiesDomainError("That court profile fixes the output type.");
-      }
-      draft.outputMode = action.outputMode;
-      break;
-    }
-    case "set-document-output": {
-      draft.insertIntoDocument = action.enabled;
-      break;
-    }
-    case "resolve-discrepancy":
-      (draft.discrepancyDecisions ??= {})[action.id] = action.action;
-      if (action.correction) (draft.discrepancyCorrections ??= {})[action.id] = structuredClone(action.correction);
-      break;
-    case "reopen-discrepancy": {
-      const corrected = draft.discrepancyCorrections?.[action.id];
-      delete draft.discrepancyDecisions[action.id];
-      if (draft.discrepancyCorrections) delete draft.discrepancyCorrections[action.id];
-      const before = corrected?.authority, authority = before && draft.authorities[before.id];
-      if (authority) {
-        authority.citation = before.citation;
-        authority.name = before.name;
-        authority.citedCase = structuredClone(before.citedCase);
-        authority.sourceIdentity = null;
-        if (authority.source.kind !== "attached") replaceSource(draft, authority, { kind: "unresolved" });
-      }
-      break;
-    }
-    case "refresh": refresh(draft, action.review); break;
-  }
-  if (["clear-authority-source", "add-authority", "remove-authority",
-    "edit-authority", "begin-canlii-handoff"].includes(action.type) && draft.stage !== "citations")
-    draft.stage = "sources";
-  if (action.type === "refresh") draft.stage = draft.import.kind === "manual" ? "sources" : "citations";
-  if (draft.import.kind === "document" && ["add-occurrence", "split-occurrence", "merge-occurrences", "replace-occurrences", "remove-occurrence", "restore-occurrence",
-    "relink-occurrence", "set-reference"].includes(action.type)) draft.stage = "citations";
-}
-
+const hasDuplicates = (items: string[]) => new Set(items).size !== items.length;
+/** What the draft's schema cannot say: its settings against its court, and how its parts refer to one another. */
 export function validateAuthoritiesDraft(draft: AuthoritiesDraft): string[] {
   const errors: string[] = [];
-  if (!buildSettings(draft.settings)) errors.push("Invalid Authorities settings.");
-  if (!authoritiesCover(draft.cover)) errors.push("Invalid Authorities cover.");
+  const check = (ok: boolean, message: string) => { if (!ok) errors.push(message); };
+  check(buildSettings(draft.settings), "Invalid Authorities settings.");
   const profile = AUTHORITIES_PROFILES.get(draft.settings?.profileId as AuthoritiesProfileId);
-  if (profile?.locked?.outputMode && draft.outputMode !== profile.locked.outputMode) {
-    errors.push("Output mode conflicts with the court profile.");
+  check(!profile?.locked?.outputMode || draft.outputMode === profile.locked.outputMode, "Output mode conflicts with the court profile.");
+  check(!profile?.locked?.settings || !Object.entries(profile.locked.settings).some(
+    ([key, value]) => draft.settings[key as keyof AuthoritiesBuildSettings] !== value), "Output settings conflict with the court profile.");
+  check(!draft.insertIntoDocument || draft.import.kind === "document", "Filing output requires an imported document.");
+  check(draft.settings.citationSuffix !== "custom" || !!draft.settings.citationSuffixLabel?.trim(), "Type the words before the tab number.");
+  check(!draft.settings.finalPdf || draft.import.kind === "document", "Final PDF export requires an imported document.");
+  check(draft.import.kind !== "document" || !!draft.bindings[draft.import.bindingRole], "Imported document binding is missing.");
+  const usedBindings = new Set<string>(draft.import.kind === "document" ? [draft.import.bindingRole] : []);
+  const claim = (role: string, missingMessage: string) => {
+    check(!!draft.bindings[role], missingMessage);
+    check(!usedBindings.has(role), `Binding is assigned more than once: ${role}`);
+    usedBindings.add(role);
+  };
+  for (const [slot, label] of [["cover", "the custom cover"], ["index", "the custom index"], ["brief", "the brief PDF"]] as const) {
+    const part = draft.bookParts[slot];
+    if (part) claim(part.bindingRole, `Binding is missing for ${label}.`);
   }
-  if (profile?.locked?.settings && Object.entries(profile.locked.settings).some(
-    ([key, value]) => draft.settings[key as keyof AuthoritiesBuildSettings] !== value)) {
-    errors.push("Output settings conflict with the court profile.");
-  }
-  if (typeof draft.insertIntoDocument !== "boolean" || draft.insertIntoDocument &&
-      draft.import.kind !== "document") {
-    errors.push("Filing output requires an imported document.");
-  }
-  if (draft.settings.citationSuffix === "custom" && !draft.settings.citationSuffixLabel?.trim()) {
-    errors.push("Type the words before the tab number.");
-  }
-  if (draft.settings.finalPdf && draft.import.kind !== "document") {
-    errors.push("Final PDF export requires an imported document.");
-  }
-  if (draft.import.kind === "document" && !draft.bindings[draft.import.bindingRole]) {
-    errors.push("Imported document binding is missing.");
-  }
-  const usedBindings = new Set<string>(draft.import.kind === "document"
-    ? [draft.import.bindingRole] : []);
-  if (!bookParts(draft.bookParts)) {
-    errors.push("Invalid book parts.");
-  } else {
-    const claim = (pdf: AuthoritiesBoundPdf, label: string) => {
-      if (!draft.bindings[pdf.bindingRole]) errors.push(`Binding is missing for ${label}.`);
-      if (usedBindings.has(pdf.bindingRole)) {
-        errors.push(`Binding is assigned more than once: ${pdf.bindingRole}`);
-      }
-      usedBindings.add(pdf.bindingRole);
-    };
-    if (draft.bookParts.cover) claim(draft.bookParts.cover, "the custom cover");
-    if (draft.bookParts.index) claim(draft.bookParts.index, "the custom index");
-    if (draft.bookParts.brief) claim(draft.bookParts.brief, "the brief PDF");
-    const ids = new Set<string>();
-    for (const supplement of draft.bookParts.supplements) {
-      if (ids.has(supplement.id)) errors.push(`Duplicate supplement: ${supplement.id}`);
-      ids.add(supplement.id);
-      claim(supplement, `supplement ${supplement.id}`);
-    }
-  }
-  const authorityIds = Object.keys(draft.authorities);
-  if (!same([...draft.authorityOrder].sort(), [...authorityIds].sort())) {
-    errors.push("Authority order must contain every authority exactly once.");
-  }
+  check(same([...draft.authorityOrder].sort(), Object.keys(draft.authorities).sort()), "Authority order must contain every authority exactly once.");
   const keys = new Set<string>();
   for (const [id, authority] of Object.entries(draft.authorities)) {
-    if (id !== authority.id || !authority.key || keys.has(authority.key) ||
-        !["case", "legislation", "commentary", "other"].includes(authority.kind) ||
-        !authority.citation?.trim()) {
-      errors.push(`Invalid or duplicate authority identity: ${id}`);
-    }
-    if (!Array.isArray(authority.evidenceIds) ||
-        authority.evidenceIds.some((value) => !value?.trim()) ||
-        new Set(authority.evidenceIds).size !== authority.evidenceIds.length ||
-        !Array.isArray(authority.locators) || authority.locators.some((locator) =>
-          !locator || !locator.kind?.trim() || !locator.label?.trim()) ||
-        new Set(authority.locators.map(({ kind, label }) => `${kind}\0${label}`)).size !==
-          authority.locators.length) {
-      errors.push(`Invalid evidence receipts for authority: ${id}`);
-    }
-    if (authority.highlightExclusions !== undefined && (!Array.isArray(
-        authority.highlightExclusions) || authority.highlightExclusions.length > 500 ||
-        authority.highlightExclusions.some((item) => !item || !item.kind?.trim() ||
-          !item.label?.trim()) ||
-        new Set(authority.highlightExclusions.map(({ kind, label }) =>
-          `${kind}\0${label}`)).size !== authority.highlightExclusions.length)) {
-      errors.push(`Invalid highlight exclusions for authority: ${id}`);
-    }
-    if (authority.annotations !== undefined) {
-      try {
-        const values = jsonRecord(authority.annotations);
-        if (!values || Object.keys(values).length > 100) throw new Error();
-        for (const [role, value] of Object.entries(values)) {
-          if (!role.trim() || role.length > 300) throw new Error();
-          decodeAnnotationSet(value);
-        }
-      } catch { errors.push(`Invalid annotations for authority: ${id}`); }
-    }
-    keys.add(authority.key);
-    if (!sourceDecision(authority.source)) {
-      errors.push(`Invalid attached source metadata for authority: ${id}`);
-      continue;
-    }
-    const identity = authority.sourceIdentity;
-    if (identity !== null && (!identity || !identity.provider?.trim() ||
-        !identity.stableSourceId?.trim() || !exactSourceHash(identity.sourceSha256) ||
-        !(identity.version === null || typeof identity.version === "string") ||
-        !(identity.externalUrl === null || typeof identity.externalUrl === "string"))) {
-      errors.push(`Invalid grounded source identity for authority: ${id}`);
-    }
-    if (authority.source.kind === "resolved" && !identity) {
-      errors.push(`Resolved source identity is missing for authority: ${id}`);
-    }
-    if (authority.source.kind === "unresolved" && identity) {
-      errors.push(`Unresolved authority has a grounded source identity: ${id}`);
-    }
-    if (authority.source.kind === "pending-canlii" &&
-        (authority.source.authorityKey !== authority.key ||
-         buildCanliiPdfUrl(authority.source.pageUrl) !== authority.source.pdfUrl)) {
-      errors.push(`Invalid CanLII handoff for authority: ${id}`);
-    }
-    if (authority.source.kind === "attached") {
-      for (const source of authority.source.sources) {
-        if (!draft.bindings[source.bindingRole])
-          errors.push(`Attached source binding is missing for authority: ${id}`);
-        if (!/^[a-f0-9]{64}$/u.test(source.sourceSha256))
-          errors.push(`Attached source hash is invalid for authority: ${id}`);
-        if (usedBindings.has(source.bindingRole))
-          errors.push(`Binding is assigned more than once: ${source.bindingRole}`);
-        usedBindings.add(source.bindingRole);
+    check(id === authority.id && !!authority.key && !keys.has(authority.key) && !!authority.citation.trim(),
+      `Invalid or duplicate authority identity: ${id}`);
+    check(!hasDuplicates(authority.evidenceIds) && !hasDuplicates(authority.locators.map(({ kind, label }) => `${kind}\0${label}`)),
+      `Invalid evidence receipts for authority: ${id}`);
+    check(!authority.highlightExclusions || !hasDuplicates(authority.highlightExclusions.map(({ kind, label }) => `${kind}\0${label}`)),
+      `Invalid highlight exclusions for authority: ${id}`);
+    if (authority.annotations !== undefined) try {
+      const values = jsonRecord(authority.annotations);
+      if (!values || Object.keys(values).length > 100) throw new Error();
+      for (const [role, value] of Object.entries(values)) {
+        if (!role.trim() || role.length > 300) throw new Error();
+        decodeAnnotationSet(value);
       }
-    }
+    } catch { errors.push(`Invalid annotations for authority: ${id}`); }
+    keys.add(authority.key);
+    const identity = authority.sourceIdentity;
+    check(authority.source.kind !== "resolved" || !!identity, `Resolved source identity is missing for authority: ${id}`);
+    check(authority.source.kind !== "unresolved" || !identity, `Unresolved authority has a grounded source identity: ${id}`);
+    check(authority.source.kind !== "pending-canlii" || authority.source.authorityKey === authority.key, `Invalid CanLII handoff for authority: ${id}`);
+    if (authority.source.kind === "attached")
+      for (const source of authority.source.sources) claim(source.bindingRole, `Attached source binding is missing for authority: ${id}`);
   }
-  for (const role of Object.keys(draft.bindings)) {
-    if (!usedBindings.has(role)) errors.push(`Unused binding: ${role}`);
-  }
-  const seenUnits = new Set<string>();
-  const seenOccurrences = new Set<string>();
+  for (const role of Object.keys(draft.bindings)) check(usedBindings.has(role), `Unused binding: ${role}`);
+  const seenUnits = new Set<string>(), seenOccurrences = new Set<string>();
   for (const unit of draft.units) {
-    if (!unit.id || seenUnits.has(unit.id)) errors.push(`Duplicate review unit: ${unit.id}`);
+    check(!!unit.id && !seenUnits.has(unit.id), `Duplicate review unit: ${unit.id}`);
     seenUnits.add(unit.id);
-    if (!Array.isArray(unit.pageNumbers) || unit.pageNumbers.some((page) =>
-      !Number.isSafeInteger(page) || page < 1) ||
-      new Set(unit.pageNumbers).size !== unit.pageNumbers.length) {
-      errors.push(`Invalid review-unit pages: ${unit.id}`);
-    }
-    if (unit.footnoteRefs.some(([footnoteId, offset]) =>
-      !Number.isInteger(footnoteId) || !Number.isInteger(offset) ||
-      footnoteId < 0 || offset < 0 || offset > unit.text.length)) {
-      errors.push(`Invalid footnote reference anchor: ${unit.id}`);
-    }
+    check(!unit.pageNumbers.some((page) => page < 1) && !hasDuplicates(unit.pageNumbers.map(String)), `Invalid review-unit pages: ${unit.id}`);
+    check(!unit.footnoteRefs.some(([footnoteId, offset]) => footnoteId < 0 || offset < 0 || offset > unit.text.length),
+      `Invalid footnote reference anchor: ${unit.id}`);
     if (unit.source) {
       const source = unit.source;
       let prior = 0;
       const invalid = source.mappings.some((mapping, index) => {
         const range = source.ranges[index];
-        const invalid = mapping.start < prior || mapping.end <= mapping.start || mapping.end > unit.text.length ||
+        const badMapping = mapping.start < prior || mapping.end <= mapping.start || mapping.end > unit.text.length ||
           mapping.sourceStart < 0 || mapping.sourceEnd - mapping.sourceStart !== mapping.end - mapping.start ||
           !source.lineIds.includes(mapping.lineId) || range?.start !== mapping.sourceStart || range?.end !== mapping.sourceEnd;
         prior = mapping.end;
-        return invalid;
+        return badMapping;
       });
-      if (invalid || source.ranges.length !== source.mappings.length || !source.documentId || !source.textSha256) {
-        errors.push("Invalid review-unit source mapping: " + unit.id);
-      }
+      check(!invalid && source.ranges.length === source.mappings.length && !!source.documentId && !!source.textSha256,
+        `Invalid review-unit source mapping: ${unit.id}`);
     }
     let end = -1;
     for (const id of unit.occurrenceIds) {
       const occurrence = draft.occurrences[id];
-      if (!occurrence || seenOccurrences.has(id) || occurrence.id !== id ||
-          occurrence.unitId !== unit.id) {
-        errors.push(`Invalid occurrence membership: ${id}`);
-        continue;
+      if (!occurrence || seenOccurrences.has(id) || occurrence.id !== id || occurrence.unitId !== unit.id) {
+        errors.push(`Invalid occurrence membership: ${id}`); continue;
       }
       seenOccurrences.add(id);
-      if (!Number.isInteger(occurrence.start) || !Number.isInteger(occurrence.end) ||
-          occurrence.start < end || occurrence.start < 0 || occurrence.end <= occurrence.start ||
-          occurrence.text !== unit.text.slice(occurrence.start, occurrence.end)) {
-        errors.push(`Invalid occurrence span: ${id}`);
-      }
-      // A pinpoint may lie anywhere in its citation's unit, inside the citation's range or not.
+      check(occurrence.start >= end && occurrence.start >= 0 && occurrence.end > occurrence.start &&
+        occurrence.text === unit.text.slice(occurrence.start, occurrence.end), `Invalid occurrence span: ${id}`);
       const inUnit = ({ start, end }: { start?: number; end?: number }) => Number.isInteger(start) &&
         Number.isInteger(end) && start! >= 0 && end! > start! && start! < unit.text.length;
       const pinned = [...(occurrence.pinpointSpan ? [occurrence.pinpointSpan] : []),
         ...(occurrence.pinpointPhrase ? [occurrence.pinpointPhrase] : [])];
-      if ([occurrence.authoritySpan, occurrence.coreSpan].some((span) => !span || !inUnit(span) ||
-          span.start < occurrence.start || span.end > occurrence.end) ||
-          [occurrence.authoritySpan, occurrence.coreSpan, ...pinned].some((span) => !inUnit(span) ||
-            span.text !== unit.text.slice(span.start, span.end)) ||
-          occurrence.pinpoints.some((item) => (item.start !== undefined || item.end !== undefined) && !inUnit(item)) ||
-          occurrence.coreSpan.start < occurrence.authoritySpan.start ||
-          occurrence.coreSpan.end > occurrence.authoritySpan.end) {
-        errors.push(`Invalid reviewed citation boundaries: ${id}`);
-      }
+      check(![occurrence.authoritySpan, occurrence.coreSpan].some((span) => !span || !inUnit(span) ||
+        span.start < occurrence.start || span.end > occurrence.end) &&
+        ![occurrence.authoritySpan, occurrence.coreSpan, ...pinned].some((span) => !inUnit(span) ||
+          span.text !== unit.text.slice(span.start, span.end)) &&
+        !occurrence.pinpoints.some((item) => (item.start !== undefined || item.end !== undefined) && !inUnit(item)) &&
+        occurrence.coreSpan.start >= occurrence.authoritySpan.start && occurrence.coreSpan.end <= occurrence.authoritySpan.end,
+      `Invalid reviewed citation boundaries: ${id}`);
       end = occurrence.end;
-      if (occurrence.authorityId && !draft.authorities[occurrence.authorityId]) {
-        errors.push(`Unknown authority on occurrence: ${id}`);
-      }
-      if (occurrence.reference &&
-          (occurrence.reference.targetAuthorityId !== occurrence.authorityId ||
-           !draft.authorities[occurrence.reference.targetAuthorityId])) {
-        errors.push(`Invalid reference target: ${id}`);
-      }
-      if (!occurrence.sourceTextSha256 || !Number.isInteger(occurrence.localOrdinal) ||
-          occurrence.localOrdinal < 0) {
-        errors.push(`Invalid carry-forward identity: ${id}`);
-      }
+      check(!occurrence.authorityId || !!draft.authorities[occurrence.authorityId], `Unknown authority on occurrence: ${id}`);
+      check(!occurrence.reference || (occurrence.reference.targetAuthorityId === occurrence.authorityId &&
+        !!draft.authorities[occurrence.reference.targetAuthorityId]), `Invalid reference target: ${id}`);
+      check(!!occurrence.sourceTextSha256 && occurrence.localOrdinal >= 0, `Invalid carry-forward identity: ${id}`);
     }
   }
-  for (const id of Object.keys(draft.occurrences)) {
-    if (!seenOccurrences.has(id)) errors.push(`Occurrence is outside a review unit: ${id}`);
-  }
-  if (draft.ledger && (draft.import.kind !== "document" || !draft.import.snapshot ||
-      !sameSnapshot(draft.ledger.document, draft.import.snapshot))) {
-    errors.push("Citation ledger is not bound to the imported version.");
-  }
+  for (const id of Object.keys(draft.occurrences)) check(seenOccurrences.has(id), `Occurrence is outside a review unit: ${id}`);
+  check(!draft.ledger || (draft.import.kind === "document" && !!draft.import.snapshot &&
+    sameSnapshot(draft.ledger.document, draft.import.snapshot)), "Citation ledger is not bound to the imported version.");
   return errors;
 }

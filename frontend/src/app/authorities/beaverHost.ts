@@ -7,9 +7,8 @@ import {
   buildAuthorities,
   createAuthorities,
   refreshAuthorities,
-  prepareAuthoritiesSources,
+  gatherAuthoritiesSources, applyGatheredAuthorities,
   prepareAuthoritiesAnnotations,
-  readAuthoritiesPinpoints,
   authoritiesSourceOcr,
   authoritiesWordToPdf,
   authoritiesBookFront,
@@ -28,13 +27,14 @@ import {
   listWorkProducts,
   updateWorkProduct,
 } from "@/app/lib/api/workProducts";
-import { directoryResource, downloadDocument, getDocument, readDocumentFile, getDocumentPdfQuotes, getDocumentPdfTextLayer } from "@/app/lib/api/documents";
+import { downloadDocument, getDocument, readDocumentFile, getDocumentPdfQuotes, getDocumentPdfTextLayer } from "@/app/lib/api/documents";
 import { pdfProgress, waitForPdfPreparation } from "@/app/lib/pdfPreparation";
 import type { WorkProductStore } from "@/app/lib/workProducts";
 import { watchedFolder } from "@/app/lib/standaloneWorkProducts";
 import { getUserProfile, updateUserProfile } from "@/app/lib/api/account";
-import type { AuthoritiesHost, AuthoritiesSourceIssue } from "./host";
+import { draftChanges, gatheredSaves, renameDraft, type AuthoritiesHost, type AuthoritiesSourceIssue } from "./host";
 
+const changes = draftChanges();
 const drafts: WorkProductStore = {
   list: listWorkProducts, get: getWorkProduct, create: createWorkProduct,
   listMetadata: listWorkProductMetadata,
@@ -65,25 +65,24 @@ async function prepareSourcePdfs(draft: Parameters<AuthoritiesHost["build"]>[0],
     }
 }
 
-/** The document an attached source's role is bound to, as the document routes take it: its version (none for the
- *  latest, which the route resolves) and the source's hash, which the route checks in the same request. */
-function attachedDocument(draft: Parameters<NonNullable<AuthoritiesHost["readSource"]>>[0], role: string) {
+/** The document and attached source an authority role is bound to. */
+function boundSource(draft: Parameters<NonNullable<AuthoritiesHost["readSource"]>>[0], role: string) {
   const binding = draft.state.bindings[role];
-  if (binding?.kind !== "document") throw new Error("This source is unavailable.");
   const source = Object.values(draft.state.authorities).flatMap(authority => authority.source.kind === "attached"
-    ? authority.source.sources : []).find(source => source.bindingRole === role);
-  if (!source) throw new Error("This source is unavailable.");
+    ? authority.source.sources : []).find(item => item.bindingRole === role);
+  if (binding?.kind !== "document" || !source) throw new Error("This source is unavailable.");
+  return { binding, source };
+}
+function attachedDocument(draft: Parameters<NonNullable<AuthoritiesHost["readSource"]>>[0], role: string) {
+  const { binding, source } = boundSource(draft, role);
   return { documentId: binding.documentId, versionId: binding.version === "latest" ? undefined : binding.version.versionId,
     sourceSha256: source.sourceSha256 };
 }
 async function sourceVersion(draft: Parameters<NonNullable<AuthoritiesHost["readSource"]>>[0], role: string) {
-  const binding = draft.state.bindings[role];
-  if (binding?.kind !== "document") throw new Error("This source is unavailable.");
+  const { binding, source } = boundSource(draft, role);
   if (binding.version !== "latest") return { documentId: binding.documentId, versionId: binding.version.versionId };
   const metadata = await getDocument(binding.documentId);
-  const source = Object.values(draft.state.authorities).flatMap(authority => authority.source.kind === "attached"
-    ? authority.source.sources : []).find(source => source.bindingRole === role);
-  if (!metadata.current_version_id || source && metadata.source_sha256 !== source.sourceSha256)
+  if (!metadata.current_version_id || metadata.source_sha256 !== source.sourceSha256)
     throw new Error("This PDF changed. Relink the source before editing highlights.");
   return { documentId: binding.documentId, versionId: metadata.current_version_id };
 }
@@ -112,22 +111,28 @@ export const beaverAuthoritiesHost: AuthoritiesHost = {
         : source;
     return createAuthorities({ source: imported, title, projectId, settings });
   },
-  act: actOnAuthorities, refresh: refreshAuthorities, review: reviewAuthorities,
-  resolveDiscrepancy: resolveAuthoritiesDiscrepancy,
-  prepareSources: (draft, signal, authorityId, progress) =>
-    prepareAuthoritiesSources(draft.id, draft.revision, signal, authorityId, progress),
-  relinkSource: refreshAuthoritiesInput,
-  attach: (id, authorityId, revision, selected, language = "en") =>
-    attachAuthorityPdf(id, authorityId, revision, selected.file, language, selected.autoFetched),
-  attachBookPdf: (id, revision, slot, selected, supplementId) =>
-    attachAuthoritiesBookPdf(id, revision, slot, selected.file, supplementId),
+  act: (id, action) => changes(id, () => actOnAuthorities(id, action)),
+  rename: renameDraft(changes, drafts),
+  refresh: (id) => changes(id, () => refreshAuthorities(id)),
+  review: reviewAuthorities,
+  resolveDiscrepancy: (id, input) => changes(id, () => resolveAuthoritiesDiscrepancy(id, input)),
+  async prepareSources(id, options = {}) {
+    const saves = gatheredSaves((actions) => changes(id, () => applyGatheredAuthorities(id, actions)), options);
+    await gatherAuthoritiesSources(id, options.signal, options.authorityId, options.progress,
+      (step) => saves.step(step.actions, step.found));
+    await saves.done();
+    return changes(id, () => getWorkProduct(id));
+  },
+  relinkSource: (id, role) => changes(id, () => refreshAuthoritiesInput(id, role)),
+  attach: (id, authorityId, selected, language = "en") =>
+    changes(id, () => attachAuthorityPdf(id, authorityId, selected.file, language, selected.autoFetched)),
+  attachBookPdf: (id, slot, selected) => changes(id, () => attachAuthoritiesBookPdf(id, slot, selected.file)),
   pdfAuthority: async (product, file) => (await authoritiesPdfAuthority(product.id, file)).authorityId,
   watchedFolder,
-  readPinpoints: readAuthoritiesPinpoints,
-  attachLibraryPdf(id, revision, document, target) {
-    if (!document.current_version_id) throw new Error("The selected Library file is unavailable.");
-    return attachAuthoritiesLibraryPdf(id, revision, document.id,
-      document.current_version_id, target);
+  attachLibraryPdf(id, document, target) {
+    const versionId = document.current_version_id;
+    if (!versionId) throw new Error("The selected Library file is unavailable.");
+    return changes(id, () => attachAuthoritiesLibraryPdf(id, document.id, versionId, target));
   },
   async readSource(draft, role, signal) {
     const resolved = await sourceVersion(draft, role);
@@ -149,21 +154,14 @@ export const beaverAuthoritiesHost: AuthoritiesHost = {
     start: (id, roles, pages) => authoritiesSourceOcr(id, roles, false, pages),
     cancel: (id, roles) => authoritiesSourceOcr(id, roles, true) },
   bookFront: authoritiesBookFront,
-  async build(draft, progress, signal) {
+  // In the draft's turn: its outputs are saved with the draft they were built from.
+  build: (draft, progress, signal) => changes(draft.id, async () => {
     await prepareSourcePdfs(draft, progress, signal);
     progress?.("Building outputs");
-    return buildAuthorities(draft.id, draft.revision, signal, progress);
-  },
+    return buildAuthorities(draft.id, signal, progress);
+  }),
   download: (documentId, versionId) =>
     downloadDocument(documentId, versionId).then(({ blob }) => blob),
-  async searchLibrary(query, context, signal) {
-    const library = directoryResource(context?.projectId
-      ? { projectId: context.projectId } : { library: "files" });
-    const page = await library.list({ q: query.trim(), limit: 30 }, signal);
-    const formats = context?.formats ?? ["pdf", "docx"];
-    return page.items.flatMap((item) => item.kind === "document" ? [item.document] : [])
-      .filter((item) => formats.includes(item.file_type?.toLowerCase() as "pdf" | "docx"));
-  },
   async inspectDraft(draft) {
     const resolved = await getWorkProductResolution(draft.id);
     // A "changed" input only means the last build read an older Library version; the next

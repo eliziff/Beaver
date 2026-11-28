@@ -5,7 +5,7 @@ import { bad, choice, decodeAuthoritiesDiscrepancyAction,
   decodeAuthoritiesInitialSettings, decodeAuthoritiesUserAction, integer, object,
   text } from "../lib/authoritiesActionContract";
 import { asyncRoute } from "../lib/asyncRoute";
-import { applyAuthoritiesUserAction, readPinpoints } from "../lib/authoritiesActions";
+import { applyAuthoritiesUserAction } from "../lib/authoritiesActions";
 import { excerptPageCounts } from "../lib/authoritiesBuild";
 import { authoritiesBookFrontPdf } from "../lib/authoritiesBookCore";
 import { decodeAuthoritiesDraft } from "../lib/authoritiesDomain";
@@ -19,9 +19,7 @@ function digest(value: unknown) {
   const result = text(value, 64).toLowerCase();
   return /^[a-f0-9]{64}$/u.test(result) ? result : bad();
 }
-function revision(value: unknown, multipart = false) {
-  return integer(multipart && typeof value === "string" ? Number(value) : value, 1);
-}
+
 
 function frontActions(value: unknown) {
   const actions = object(value).actions;
@@ -55,19 +53,17 @@ function libraryPdf(value: unknown): Parameters<
   AuthoritiesWorkspaceApplication["attachLibraryPdf"]
 >[2] {
   const item = object(value), target = object(item.target);
-  if (Object.keys(item).sort().join(",") !== "documentId,revision,target,versionId") return bad();
-  const common = { revision: revision(item.revision), documentId: text(item.documentId),
-    versionId: text(item.versionId) };
+  if (Object.keys(item).sort().join(",") !== "documentId,target,versionId") return bad();
+  const common = { documentId: text(item.documentId), versionId: text(item.versionId) };
   if (target.kind === "authority" &&
       Object.keys(target).sort().join(",") === "authorityId,kind,language") {
     return { ...common, target: { kind: "authority", authorityId: text(target.authorityId),
       language: choice(target.language, ["en", "fr", "bilingual"] as const) } };
   }
   const keys = Object.keys(target).sort().join(",");
-  if (target.kind !== "book" || !["kind,slot", "kind,slot,supplementId"].includes(keys)) return bad();
+  if (target.kind !== "book" || keys !== "kind,slot") return bad();
   return { ...common, target: { kind: "book",
-    slot: choice(target.slot, AUTHORITIES_BOOK_SLOTS),
-    ...(target.supplementId === undefined ? {} : { supplementId: text(target.supplementId) }) } };
+    slot: choice(target.slot, AUTHORITIES_BOOK_SLOTS) } };
 }
 
 export function createAuthoritiesRouter(application: AuthoritiesWorkspaceApplication) {
@@ -80,10 +76,6 @@ export function createAuthoritiesRouter(application: AuthoritiesWorkspaceApplica
     res.type("application/pdf").send(await authoritiesBookFrontPdf(
       decodeAuthoritiesDraft({ ...object(body.draft), ledger: object(body.draft).ledger ?? null }) ?? bad(),
       frontActions(body), text(body.title, 300)));
-  }));
-  router.post("/pinpoints", asyncRoute(async (req, res) => {
-    const body = object(req.body);
-    res.json(readPinpoints(body.text, body.start, body.end));
   }));
   router.get("/", asyncRoute(async (req, res) => {
     const limit = req.query.limit === undefined ? undefined : integer(Number(req.query.limit), 1);
@@ -116,8 +108,7 @@ export function createAuthoritiesRouter(application: AuthoritiesWorkspaceApplica
   }));
   router.post("/:id/actions", asyncRoute(async (req, res) => {
     const body = object(req.body);
-    res.json(await application.act(applicationScope(res), text(req.params.id),
-      revision(body.revision), decodeAuthoritiesUserAction(body.action)));
+    res.json(await application.act(applicationScope(res), text(req.params.id), decodeAuthoritiesUserAction(body.action)));
   }));
   // The book's cover and first index page with the changes not yet made to the draft.
   router.post("/:id/book-front", asyncRoute(async (req, res) => {
@@ -130,25 +121,27 @@ export function createAuthoritiesRouter(application: AuthoritiesWorkspaceApplica
       await excerptPageCounts(state, application.sourceText(applicationScope(res), state))));
   }));
   router.post("/:id/refresh", asyncRoute(async (req, res) => {
-    res.json(await application.refresh(applicationScope(res), text(req.params.id),
-      revision(object(req.body).revision)));
+    res.json(await application.refresh(applicationScope(res), text(req.params.id)));
   }));
-  router.post("/:id/sources", followedRoute(async (req, res, progress) => {
+  // Each of gathering's steps goes to the page as it is made, which saves it (`/gathered`).
+  router.post("/:id/sources", followedRoute(async (req, res, progress, event) => {
     const preparation = new AbortController(); res.once("close", () => preparation.abort());
-    res.json(await application.prepareSources(applicationScope(res), text(req.params.id),
-      revision(object(req.body).revision), preparation.signal,
-      req.body?.authorityId === undefined ? undefined : text(req.body.authorityId, 200), progress));
+    res.json(await application.prepareSources(applicationScope(res), text(req.params.id), preparation.signal,
+      req.body?.authorityId === undefined ? undefined : text(req.body.authorityId, 200), progress, event));
+  }));
+  router.post("/:id/gathered", asyncRoute(async (req, res) => {
+    const body = object(req.body);
+    if (!Array.isArray(body.actions) || body.actions.length > 1_000) reject(400, "Invalid actions");
+    res.json(await application.applyGathered(applicationScope(res), text(req.params.id),
+      body.actions as Parameters<AuthoritiesWorkspaceApplication["applyGathered"]>[2]));
   }));
   router.post("/:id/inputs/:role/refresh", asyncRoute(async (req, res) => {
-    res.json(await application.refreshInput(applicationScope(res), text(req.params.id), {
-      revision: revision(object(req.body).revision), role: text(req.params.role, 200),
-    }));
+    res.json(await application.refreshInput(applicationScope(res), text(req.params.id), { role: text(req.params.role, 200) }));
   }));
   router.post("/:id/attachments/:authorityId", singleFileUpload("file"),
     asyncRoute(async (req, res) => {
       const file = requiredFile(req);
       res.json(await application.attachPdf(applicationScope(res), text(req.params.id), {
-        revision: revision(req.body?.revision, true),
         authorityId: text(req.params.authorityId), file: uploadedDocument(file),
         language: choice(req.body?.language, ["en", "fr", "bilingual"] as const),
         autoFetched: req.body?.auto_fetched === "true",
@@ -166,10 +159,7 @@ export function createAuthoritiesRouter(application: AuthoritiesWorkspaceApplica
     asyncRoute(async (req, res) => {
       const file = requiredFile(req);
       res.json(await application.attachBookPdf(applicationScope(res), text(req.params.id), {
-        revision: revision(req.body?.revision, true),
         slot: choice(req.params.slot, AUTHORITIES_BOOK_SLOTS),
-        supplementId: typeof req.body?.supplement_id === "string"
-          ? text(req.body.supplement_id) : undefined,
         file: uploadedDocument(file),
       }));
     }));
@@ -193,8 +183,7 @@ export function createAuthoritiesRouter(application: AuthoritiesWorkspaceApplica
   router.post("/:id/build", followedRoute(async (req, res, progress) => {
     const build = new AbortController();
     res.once("close", () => build.abort());
-    res.json(await application.build(applicationScope(res), text(req.params.id),
-      revision(object(req.body).revision), build.signal, progress));
+    res.json(await application.build(applicationScope(res), text(req.params.id), build.signal, progress));
   }));
   return router;
 }

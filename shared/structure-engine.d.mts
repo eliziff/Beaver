@@ -1,5 +1,4 @@
 export type StructureEngineTransport = {
-  prepare?(): Promise<void>;
   call(request: Uint8Array): Uint8Array;
   callAsync?(request: Uint8Array, progress?: (done: number, total: number) => void): Promise<Uint8Array>;
   restart?(): string;
@@ -9,5 +8,5 @@ export function abandonable<T>(pending: Promise<T>, signal?: AbortSignal): Promi
 export function structureEngineAddon(transport: StructureEngineTransport, host?: {
   toBuffer?: (bytes: Uint8Array) => Uint8Array;
   recognizePdf?: (...args: unknown[]) => Promise<unknown>;
-  parser?: unknown;
+  cache?: unknown;
 }): Record<string, unknown>;

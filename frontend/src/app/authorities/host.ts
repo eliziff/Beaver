@@ -11,17 +11,17 @@ import type { PdfRecognizedText } from "@/app/lib/api/documents";
 /** `autoFetched`: found by auto-fetch rather than chosen, so its citation is checked before it is attached. */
 export type AuthoritiesFile = { file: File; input?: WorkProductInput; autoFetched?: boolean };
 /** What the picker offers: a PDF or Word document ("source"), a PDF, or a Word document. */
-export type AuthoritiesFilePick = { multiple: boolean; accept: "source" | "pdf" | "docx" };
+type AuthoritiesFilePick = { multiple: boolean; accept: "source" | "pdf" | "docx" };
 export type { AuthoritiesBookSlot } from "../../../../shared/authorities-sources.mjs";
 import type { AuthoritiesBookSlot } from "../../../../shared/authorities-sources.mjs";
 export type AuthoritiesLibraryPdfTarget =
   | { kind: "authority"; authorityId: string; language: AuthoritySourceLanguage }
-  | { kind: "book"; slot: AuthoritiesBookSlot; supplementId?: string };
+  | { kind: "book"; slot: AuthoritiesBookSlot };
 export type AuthoritiesSourceIssue =
   | { status: "changed" }
   | { status: "missing"; reason: "deleted" | "permission" | "unavailable" };
 /** Durable recognition of scanned source PDFs: start (cited pages first), stop, and watch. */
-export type AuthoritiesOcrPort = {
+type AuthoritiesOcrPort = {
   start(id: string, roles: string[], pages?: number[], scannedPages?: Record<string, number[]>): Promise<Array<{ role: string; documentId?: string; done?: boolean }>>;
   cancel(id: string, roles: string[]): Promise<unknown>;
   progress(documentIds: string[]): Promise<PdfProgress[]>;
@@ -30,10 +30,10 @@ export type AuthoritiesOcrPort = {
 export type AuthoritiesLocalStore = "a2aj" | "journals" | "journals-search" | (string & {});
 /** A store's file served by the program that serves the page, read in place by ranged requests. */
 export type AuthoritiesServedFile = { url: string; size: number; lastModified: number };
-export type AuthoritiesDraftInspection = {
+type AuthoritiesDraftInspection = {
   sourceIssues: Record<string, AuthoritiesSourceIssue>;
 };
-export type AuthoritiesCreate = {
+type AuthoritiesCreate = {
   source: { kind: "manual" } | { kind: "document"; document: Document } |
     { kind: "file"; selected: AuthoritiesFile };
   title: string;
@@ -41,6 +41,45 @@ export type AuthoritiesCreate = {
   settings?: Partial<AuthoritiesBuildSettings> & { profileId?: AuthoritiesProfileId;
     outputMode?: AuthoritiesOutputMode; insertIntoDocument?: boolean };
 };
+export type GatheringOptions = { signal?: AbortSignal; authorityId?: string; progress?: (message: string) => void;
+  /** Each draft gathering saves, as it saves it: its rows fill as the sources arrive. */
+  saved?: (product: AuthoritiesProduct) => void;
+  /** Every source found or not, once what was found is saved. */
+  found?: () => void };
+
+/** Each draft's changes, made one at a time in the order asked, each on the draft the last one saved. */
+export function draftChanges() {
+  const last = new Map<string, Promise<unknown>>();
+  return <T>(id: string, change: () => Promise<T>): Promise<T> => {
+    const next = (last.get(id) ?? Promise.resolve()).then(change);
+    last.set(id, next.catch(() => undefined));
+    return next;
+  };
+}
+
+export const renameDraft = (changes: ReturnType<typeof draftChanges>, drafts: WorkProductStore): AuthoritiesHost["rename"] =>
+  (id, title) => changes(id, async () =>
+    drafts.update(id, { revision: (await drafts.get(id)).revision, title })) as Promise<AuthoritiesProduct>;
+
+/** Gathering's steps saved as they come; the steps that arrive during a save are saved together by the next. A
+ *  gathering stopped saves nothing more. */
+export function gatheredSaves(save: (actions: unknown[]) => Promise<AuthoritiesProduct>, options: GatheringOptions) {
+  const waiting: unknown[] = [];
+  let saving = Promise.resolve();
+  return {
+    step(actions: unknown[], found?: boolean) {
+      const first = !waiting.length;
+      waiting.push(...actions);
+      if (first && waiting.length) saving = saving.then(async () => {
+        for (const taken = waiting.splice(0); taken.length && !options.signal?.aborted;)
+          options.saved?.(await save(taken.splice(0, 1000)));
+      });
+      if (found) saving = saving.then(() => options.found?.());
+    },
+    done: () => saving,
+  };
+}
+
 export interface AuthoritiesHost {
   prepareAnnotations?: typeof import("./annotationPreparation").prepareAnnotations;
   mode?: "beaver" | "standalone";
@@ -49,27 +88,19 @@ export interface AuthoritiesHost {
   wordToPdf?(): Promise<boolean>;
   drafts: WorkProductStore;
   create(input: AuthoritiesCreate): Promise<AuthoritiesProduct>;
-  act(id: string, revision: number, action: AuthoritiesAction): Promise<AuthoritiesProduct>;
+  // Every change below is made on the draft as it is saved, after the changes asked before it.
+  act(id: string, action: AuthoritiesAction): Promise<AuthoritiesProduct>;
   /** Reads the draft's document again, keeping what was decided on it; `selected`, where given, is the document as it
    *  is now (Word's open document), in place of the file the draft is bound to. */
-  refresh(id: string, revision: number, selected?: AuthoritiesFile): Promise<AuthoritiesProduct>;
-  /** `progress` hears which authority is being looked up or fetched, as it happens. `apply`, where the host can stream
-   *  (`applyGathered`): each of gathering's steps as it is made, which the caller saves as it comes; the product is then
-   *  the last one it saved. */
-  prepareSources(product: AuthoritiesProduct, signal?: AbortSignal,
-    authorityId?: string, progress?: (message: string) => void,
-    apply?: (actions: unknown[]) => Promise<AuthoritiesProduct>,
-    /** With `apply`: every source found or not, its steps applied; page maps may still follow. */
-    found?: () => void): Promise<AuthoritiesProduct>;
-  /** Gathering's steps (`prepareSources`' `apply`) applied to the draft as it is now, which keeps its step. */
-  applyGathered?(id: string, revision: number, actions: unknown[]): Promise<AuthoritiesProduct>;
+  refresh(id: string, selected?: AuthoritiesFile): Promise<AuthoritiesProduct>;
+  /** The draft's sources looked up and fetched, saved as they arrive: the draft as gathering left it. */
+  prepareSources(id: string, options?: GatheringOptions): Promise<AuthoritiesProduct>;
   /** A reopened draft with each decision rebuilt from text, because its publisher blocked the original,
    *  given the original this browser has kept since; only the browser's store is read. */
-  keptOriginals?(product: AuthoritiesProduct): Promise<AuthoritiesProduct>;
+  keptOriginals?(id: string): Promise<AuthoritiesProduct>;
   review?(id: string, signal?: AbortSignal): Promise<AuthoritiesDiscrepancy[]>;
-  resolveDiscrepancy?(id: string, input: { id: string; action: AuthoritiesDiscrepancyRequest;
-    revision: number }): Promise<AuthoritiesProduct>;
-  attach(id: string, authorityId: string, revision: number,
+  resolveDiscrepancy?(id: string, input: { id: string; action: AuthoritiesDiscrepancyRequest }): Promise<AuthoritiesProduct>;
+  attach(id: string, authorityId: string,
     selected: AuthoritiesFile, language?: AuthoritySourceLanguage): Promise<AuthoritiesProduct>;
   /** The authority still without a PDF that a PDF from the watched folder is, if exactly one. */
   pdfAuthority?(product: AuthoritiesProduct, file: File): Promise<string | null>;
@@ -97,24 +128,19 @@ export interface AuthoritiesHost {
    *  such as allCitations, quoteContext, quotations or excludedProviders). */
   checkQuotes?(product: AuthoritiesProduct, progress?: (message: string) => void, signal?: AbortSignal,
     options?: Record<string, unknown>): Promise<unknown>;
-  searchLibrary?(query: string, context?: { projectId?: string | null;
-    formats?: Array<"pdf" | "docx"> },
-    signal?: AbortSignal): Promise<Document[]>;
   pickFiles?(options: AuthoritiesFilePick): Promise<AuthoritiesFile[]>;
   inspectDraft(draft: AuthoritiesProduct): Promise<AuthoritiesDraftInspection>;
-  relinkSource?(id: string, role: string, revision: number): Promise<AuthoritiesProduct>;
+  relinkSource?(id: string, role: string): Promise<AuthoritiesProduct>;
   /** Call from a click: the browser only asks for file access during a user gesture. */
   requestSourceAccess?(draft: AuthoritiesProduct): Promise<boolean>;
-  attachBookPdf?(id: string, revision: number, slot: AuthoritiesBookSlot,
-    selected: AuthoritiesFile, supplementId?: string): Promise<AuthoritiesProduct>;
-  attachLibraryPdf?(id: string, revision: number, document: Document,
-    target: AuthoritiesLibraryPdfTarget): Promise<AuthoritiesProduct>;
+  attachBookPdf?(id: string, slot: AuthoritiesBookSlot, selected: AuthoritiesFile): Promise<AuthoritiesProduct>;
+  attachLibraryPdf?(id: string, document: Document, target: AuthoritiesLibraryPdfTarget): Promise<AuthoritiesProduct>;
+  /** The draft's title changed. */
+  rename(id: string, title: string): Promise<AuthoritiesProduct>;
   readSource?(draft: AuthoritiesProduct, role: string, signal?: AbortSignal): Promise<Blob>;
   readSourceText?(draft: AuthoritiesProduct, role: string, signal?: AbortSignal, pages?: number[]): Promise<PdfRecognizedText>;
   /** Where each quotation stands in a source PDF as the engine reads it: its page (from 1) and rectangles, or null. */
   sourceQuotes?(draft: AuthoritiesProduct, role: string, quotes: string[], signal?: AbortSignal): Promise<Array<number | null>>;
-  /** The pinpoints a selection of a unit's text holds, with their kinds, as a save would read them. */
-  readPinpoints?(text: string, start: number, end: number): Promise<Array<{ kind: string; start: number; end: number }>>;
   sourceOcr?: AuthoritiesOcrPort;
   outputFolder?: OutputFolderPort;
   /** Deletes all the page keeps in this browser (clearStandaloneData). */

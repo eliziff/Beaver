@@ -5,7 +5,7 @@
 import { reject } from "../applicationError";
 import { attachedAuthoritySources, type AuthoritiesDraft } from "../authoritiesDomain";
 import { openDocument } from "../sourceDocument";
-import { instrumentReading } from "../authorityPdfText";
+import { AUTHORITY_PDF, instrumentReading } from "../authorityPdfText";
 import { sha256 } from "../hash";
 import { legalSourceOperations } from "../legalSourceApplication";
 import { FOREIGN_CASE_PROVIDERS, type LegalSourcePassageRequest, type LegalSourceReference,
@@ -39,7 +39,7 @@ export async function attachedSourceDocuments(draft: AuthoritiesDraft, files: Re
     if (pdf.origin === "reconstructed") continue;
     attached.set(authority.id, { document: await openDocument({ documentId: `standalone-authority:${digest}`,
       versionId: digest, sourceSha256: digest, fileType: "pdf", readBytes: () => bytes },
-      { signal, instrument: instrumentReading(authority) }),
+      { signal, ...AUTHORITY_PDF, instrument: instrumentReading(authority) }),
     source: { provider: "attached", id: digest, kind: authority.kind === "legislation" ? "legislation" : "case",
       citation: authority.citation, title: authority.displayName ?? authority.name, url: pdf.sourceUrl } });
   }

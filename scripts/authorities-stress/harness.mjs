@@ -206,6 +206,9 @@ export async function openApp(record, { browser, html, serve, mode = "file", net
 
   const page = await context.newPage();
   page.setDefaultTimeout(60_000);
+  // The missing-PDF help opens on its own once sources are gathered; whatever it covers closes it first.
+  await page.addLocatorHandler(page.getByRole("dialog", { name: "Some sources need adding" }),
+    (dialog) => dialog.getByRole("button", { name: "Got it", exact: true }).click());
   const errors = [];
   // Each error with where it was thrown, so a failure says where to look.
   page.on("pageerror", (error) => errors.push(`${error.message} ${(error.stack ?? "").split("\n").slice(1, 4)

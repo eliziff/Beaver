@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useState, type ReactNode } from "react";
 import { FolderSearch, Plus, Scale, Upload, X } from "lucide-react";
 import { Modal } from "@/app/components/modals/Modal";
 import { ModalSelect } from "@/app/components/modals/ModalSelect";
@@ -6,23 +6,24 @@ import { ChoiceModalButton } from "@/app/components/modals/ChoiceModalButton";
 import { CourtChoiceModal } from "@/app/components/modals/CourtChoiceModal";
 import { Button } from "@/app/components/ui/button";
 import { Input } from "@/app/components/ui/input";
-import { cn, errorMessage } from "@/app/lib/utils";
-import { getPdfJs, openPdfDocument, PDF_DOCUMENT_OPTIONS } from "@/app/lib/pdfJs";
-import { FileCard, OptionCard, OptionCards } from "./OptionCards";
+import { cn } from "@/app/lib/utils";
+import { FileCard, OptionCard, OptionCards, type CardOption } from "./OptionCards";
 import { FileInputButton } from "./FileInputButton";
 import { AUTHORITIES_PROFILES, authoritiesProfile } from "./profiles";
+import { YELLOW } from "./AuthoritiesHighlightEditor";
 import type { AuthoritiesFile, AuthoritiesHost } from "./host";
 import { canonicalJson } from "../../../../shared/canonical-json.mjs";
-import type { AuthoritiesAction, AuthoritiesCover, AuthoritiesDraft, AuthoritiesProduct, AuthoritiesProfileId } from "./types";
-import previewState from "./previewBook.json";
+import { excerptContext, federalPaperBook, STATUTE_EXCERPT_PAGES } from "../../../../shared/authorities-sources.mjs";
+import type { AuthoritiesAction, AuthoritiesBuildSettings, AuthoritiesCover, AuthoritiesProduct,
+  AuthoritiesProfileId } from "./types";
 import { courtChange, courtState } from "./courtChange";
+import { FrontPreview, PagesPreview, Preview, PREVIEW_KEYS, previewActions, type FrontSlot } from "./FrontPreview";
+import { changedSettings } from "./workspaceHelpers";
 
 export type Settings = AuthoritiesProduct["state"]["settings"];
-/** The settings the cover and the index are drawn from. */
-export const FRONT_KEYS = ["filingMedium", "bookRole", "indexShows", "indexLinks", "bookmarks", "tabPages", "rightHandStarts", "grouping",
-  "tableOrder"] as const;
-/** The settings the cover and the index are drawn from: the bookmarks change neither. */
-export const PREVIEW_KEYS = FRONT_KEYS.filter((key) => key !== "bookmarks");
+/** The settings each authority's pages in the book are made from. */
+export const PAGE_KEYS = ["caseCopy", "legislationCopy", "otherCopy", "contextPages", "contextParagraphs", "excerptFirstPage",
+  "caseLinks"] as const;
 const FIELD = "mt-1 h-9 border-gray-300 text-sm md:text-sm";
 const AREA = "mt-1 min-h-14 w-full resize-y rounded-md border border-gray-300 bg-white px-2.5 py-1.5 text-sm text-gray-950 outline-none focus-visible:ring-2 focus-visible:ring-accent-600";
 const LABEL = "block min-w-0 text-sm font-medium text-gray-800";
@@ -158,35 +159,171 @@ export function CoverFields({ cover, profileId, settings, disabled, court, onCov
   </fieldset>;
 }
 
-/** What the index gives, how it groups and orders the authorities, and how each tab opens. */
+const GROUP_OPTIONS: ReadonlyArray<{ value: NonNullable<AuthoritiesBuildSettings["grouping"]>; label: string }> = [
+  { value: "legislation-first", label: "Legislation first" }, { value: "cases-first", label: "Cases first" },
+  { value: "none", label: "No groups" }];
+const ORDER_OPTIONS: ReadonlyArray<{ value: AuthoritiesBuildSettings["tableOrder"]; label: string }> = [
+  { value: "first-reference", label: "First cited" }, { value: "alphabetical", label: "Alphabetical" },
+  { value: "custom", label: "As arranged in Sources" }];
+const TAB_STYLES: ReadonlyArray<{ value: AuthoritiesBuildSettings["tabStyle"]; label: string }> = [
+  { value: "numeric", label: "1, 2, 3" }, { value: "alpha", label: "A, B, C" }, { value: "lower-alpha", label: "a, b, c" },
+  { value: "roman", label: "I, II, III" }, { value: "lower-roman", label: "i, ii, iii" }];
+
+/** A yes-or-no choice on one line. */
+function Check({ label, checked, onChange }: { label: string; checked: boolean; onChange: (checked: boolean) => void }) {
+  return <label className="flex min-h-7 items-center gap-2.5 text-sm text-gray-900">
+    <input type="checkbox" checked={checked} onChange={(event) => onChange(event.target.checked)}
+      className="size-4 shrink-0 accent-accent-700" />{label}</label>;
+}
+
+/** How the authorities are grouped and ordered, and whether a case's later history has its own tab. A choice the
+ *  court fixes is not offered. */
+export function ArrangementChoices({ settings, disabled, onChange }: {
+  settings: Settings; disabled?: boolean; onChange: (patch: Partial<Settings>) => void;
+}) {
+  const locked = authoritiesProfile(settings.profileId).locked?.settings;
+  return <fieldset className="grid min-w-0 gap-3" disabled={disabled}>
+    <legend className="sr-only">Order</legend>
+    {(!locked?.grouping || !locked.tableOrder) && <div className="grid grid-cols-2 gap-3">
+      {!locked?.grouping && <Choice label="Groups" disabled={disabled} options={GROUP_OPTIONS}
+        value={settings.grouping ?? (settings.tableOrder === "first-reference" ? "none" : "cases-first")}
+        onChange={(grouping) => onChange({ grouping })} />}
+      {!locked?.tableOrder && <Choice label="Order" value={settings.tableOrder} disabled={disabled}
+        options={settings.tableOrder === "custom" ? ORDER_OPTIONS : ORDER_OPTIONS.filter(({ value }) => value !== "custom")}
+        onChange={(tableOrder) => onChange({ tableOrder })} />}
+    </div>}
+    <Check label="Give a case’s later history its own tab" checked={(settings.subsequentHistory ?? "include") === "include"}
+      onChange={(include) => onChange({ subsequentHistory: include ? "include" : "omit" })} />
+  </fieldset>;
+}
+
+/** What the index gives, how it groups and orders the authorities, how the tabs are numbered, and how each tab
+ *  opens. A tab of its own is named at its row in Sources. A number being typed is kept as typed until it is one. */
 export function IndexFields({ settings, disabled, onChange, own = false }: {
   settings: Settings; disabled?: boolean; onChange: (patch: Partial<Settings>) => void;
-  /** The index is the user's own PDF: only how each tab opens is asked. */
+  /** The index is the user's own PDF: what it lists is not asked. */
   own?: boolean;
 }) {
-  const tabPages = settings.tabPages ?? true;
-  const rightHand = settings.rightHandStarts ?? true;
+  const [start, setStart] = useState<string>();
   // The Federal Court's index links each authority from a source column of its own.
-  const links = settings.indexLinks ?? false, federal = !!authoritiesProfile(settings.profileId).requirements?.federalFormatting;  return <fieldset className="grid min-w-0 gap-3" disabled={disabled}>
+  const federal = !!authoritiesProfile(settings.profileId).requirements?.federalFormatting;
+  return <fieldset className="grid min-w-0 gap-4" disabled={disabled}>
     <legend className="sr-only">Index</legend>
-    {!own && <OptionCards legend="Beside each authority" value={settings.indexShows ?? "tabs"}
-      columns disabled={disabled} options={[{ value: "tabs", label: "Its tab", detail: "The index gives each authority's tab." },
-        { value: "tabs-and-pages", label: "Its tab and pages", detail: "The index also gives the book pages each authority fills." }]}
-      onChange={(indexShows) => onChange({ indexShows })} />}
-    {!own && !federal && <OptionCard type="checkbox" checked={links} onChange={() => onChange({ indexLinks: !links })}
-      label="Link each citation to the authority online"
-      detail="Makes each citation in the index a link to the authority's web address; its tab number still opens its tab." />}
-    <OptionCards legend="Bookmarks under each tab" value={settings.bookmarks ?? "highlights"} columns disabled={disabled}
-      options={[{ value: "highlights", label: "Highlighted passages", detail: "Each tab's bookmarks go to the passages highlighted in it." },
-        { value: "headings", label: "The source's own headings", detail: "Each tab's bookmarks follow the headings of the source itself." }]}
-      onChange={(bookmarks) => onChange({ bookmarks })} />
-    <div className="grid gap-2">
-      <OptionCard type="checkbox" checked={tabPages} onChange={() => onChange({ tabPages: !tabPages })}
-        label="A TAB page before each authority" detail="Where the index's link and the bookmark for each authority land." />
-      <OptionCard type="checkbox" checked={rightHand} onChange={() => onChange({ rightHandStarts: !rightHand })}
-        label="Start each on a right-hand page" detail="For a book printed on both sides: a blank page is added where one is needed." />
+    <ArrangementChoices settings={settings} disabled={disabled} onChange={onChange} />
+    <div className="grid grid-cols-3 gap-3">
+      <Choice label="Tab numbering" value={settings.tabStyle} options={TAB_STYLES} disabled={disabled}
+        onChange={(tabStyle) => onChange({ tabStyle })} />
+      <label className={LABEL}>Starts at
+        <Input type="number" min={1} max={10_000} inputMode="numeric" value={start ?? String(settings.tabStart ?? 1)}
+          onBlur={() => setStart(undefined)} className={FIELD} onChange={(event) => {
+            const text = event.target.value, number = Number(text); setStart(text);
+            if (text.trim() && Number.isSafeInteger(number) && number >= 1 && number <= 10_000 && number !== (settings.tabStart ?? 1))
+              onChange({ tabStart: number });
+          }} /></label>
+      <label className={LABEL}>Prefix
+        <Input value={settings.tabPrefix ?? "Tab "} maxLength={80} className={FIELD}
+          onChange={(event) => onChange({ tabPrefix: event.target.value })} /></label>
+    </div>
+    <div className="grid grid-cols-2 gap-3">
+      {!own && <Choice label="Beside each authority" value={settings.indexShows ?? "tabs"} disabled={disabled}
+        options={[{ value: "tabs", label: "Its tab" }, { value: "tabs-and-pages", label: "Its tab and book pages" }]}
+        onChange={(indexShows) => onChange({ indexShows })} />}
+      <Choice label="Bookmarks under each tab" value={settings.bookmarks ?? "highlights"} disabled={disabled}
+        options={[{ value: "highlights", label: "Highlighted passages" }, { value: "headings", label: "The source’s own headings" }]}
+        onChange={(bookmarks) => onChange({ bookmarks })} />
+    </div>
+    <div className="grid gap-1">
+      {!own && !federal && <Check label="Link each citation to the authority online" checked={settings.indexLinks ?? false}
+        onChange={(indexLinks) => onChange({ indexLinks })} />}
+      <Check label="A TAB page before each authority" checked={settings.tabPages ?? true} onChange={(tabPages) => onChange({ tabPages })} />
+      <Check label="Start each on a right-hand page" checked={settings.rightHandStarts ?? true}
+        onChange={(rightHandStarts) => onChange({ rightHandStarts })} />
     </div>
   </fieldset>;
+}
+
+/** Whether the book has each case, statute and other source whole or as an excerpt. A Federal Court book on paper
+ *  has a decision on a free public database as the court's extract unless excerpts are chosen, or the decision is
+ *  chosen whole. */
+const caseCopyOptions = (federalPaper: boolean): ReadonlyArray<CardOption<NonNullable<AuthoritiesBuildSettings["caseCopy"]>>> => [
+  { value: "whole", label: "Whole", detail: `Includes each case in full.${federalPaper
+    ? " Note: A Federal Court book on paper includes a decision on a free public database as an excerpt (Federal Courts Rules, r 70(2.1))." : ""}` },
+  { value: "excerpt", label: "Excerpts", detail: "Includes the pages of each case that your brief cites." },
+];
+const LEGISLATION_COPY_OPTIONS: ReadonlyArray<CardOption<NonNullable<AuthoritiesBuildSettings["legislationCopy"]>>> = [
+  { value: "length", label: "By length", detail: `Includes statutes over ${STATUTE_EXCERPT_PAGES} pages as excerpts.` },
+  { value: "whole", label: "Whole", detail: "Includes each statute in full." },
+  { value: "excerpt", label: "Excerpts", detail: "Includes the pages with the cited provisions." },
+];
+const OTHER_COPY_OPTIONS: ReadonlyArray<CardOption<NonNullable<AuthoritiesBuildSettings["otherCopy"]>>> = [
+  { value: "whole", label: "Whole", detail: "Includes each other source in full." },
+  { value: "excerpt", label: "Excerpts", detail: "Includes the pages of each other source that your brief cites." },
+];
+/** A sample case of eight pages, cited at a paragraph on page 5 whose paragraph before begins on page 4: whole, or
+ *  as the excerpt the settings make of it, the pages left out faded; its link atop its first page where printed. */
+function ExcerptSample({ settings }: { settings: Settings }) {
+  const { paragraphs, pages, firstPage } = excerptContext(settings), excerpt = settings.caseCopy === "excerpt";
+  const kept = Array.from({ length: 8 }, (_, index) => !excerpt || Math.abs(index - 4) <= pages ||
+    index === 3 && paragraphs > 0 || index === 0 && firstPage);
+  const shown = kept.flatMap((keep, index) => keep ? [index + 1] : []);
+  return <div role="img" aria-label={`A sample case of eight pages, cited at a paragraph on page 5${excerpt
+    ? `, as an excerpt of page${shown.length > 1 ? "s" : ""} ${shown.join(", ")}` : ", in full"}`} className="m-auto grid w-full max-w-[34rem] grid-cols-4 gap-3">
+    {kept.map((keep, index) => <div key={index} className="grid gap-1 text-center">
+      <div className={cn("relative flex aspect-[8.5/11] flex-col gap-[5%] bg-white px-[12%] py-[14%] shadow-[0_1px_3px_rgb(0_0_0/.15)]",
+        !keep && "opacity-25")}>
+        {!index && settings.caseLinks && <span className="absolute inset-x-[12%] top-[5%] h-[2.5%] rounded-sm bg-blue-600" />}
+        {!index && <span className="mx-auto mb-[5%] h-[4%] w-3/4 shrink-0 rounded-sm bg-gray-700" />}
+        {Array.from({ length: index ? 9 : 7 }, (_, line) => <span key={line} className="h-[3%] shrink-0 rounded-sm bg-gray-300"
+          style={index === 4 && line >= 2 && line <= 4 ? { boxShadow: `0 0 0 0.25rem ${YELLOW}` } : undefined} />)}
+      </div>
+      <span className="text-xs tabular-nums text-gray-600">{index + 1}</span>
+    </div>)}
+  </div>;
+}
+/** A count of the context an excerpt keeps, as a card holding its number. A number being typed is kept as typed
+ *  until it is one. */
+function ContextCount({ label, detail, value, disabled, onChange }: {
+  label: string; detail: string; value: number; disabled?: boolean; onChange: (value: number) => void;
+}) {
+  const [typed, setTyped] = useState<string>();
+  return <FileCard label={label} detail={detail} disabled={disabled} action={<Input type="number" min={0} inputMode="numeric"
+    aria-label={label} value={typed ?? String(value)} disabled={disabled} onBlur={() => setTyped(undefined)}
+    onChange={(event) => { const text = event.target.value, count = Number(text); setTyped(text);
+      if (text.trim() && Number.isSafeInteger(count) && count >= 0 && count !== value) onChange(count); }}
+    className="h-8 w-16 border-gray-300 text-sm md:text-sm" />} />;
+}
+
+/** Each authority's pages in the book: whole or excerpts by kind, what an excerpt keeps, and each case's link
+ *  printed atop it, beside a sample case. A row in Sources can still take a case whole or as an excerpt. */
+export function PagesStep({ settings, disabled, onChange }: {
+  settings: Settings; disabled?: boolean; onChange: (patch: Partial<Settings>) => void;
+}) {
+  const { paragraphs, pages, firstPage } = excerptContext(settings), links = settings.caseLinks ?? false;
+  return <FrontLayout preview={<Preview label="Preview of a case in the book"><div className="flex min-h-0 flex-1 p-4">
+    <ExcerptSample settings={settings} /></div></Preview>}>
+    <OptionCards legend="Cases" value={settings.caseCopy ?? "whole"} columns disabled={disabled}
+      options={caseCopyOptions(federalPaperBook(settings))} onChange={(caseCopy) => onChange({ caseCopy })} />
+    <OptionCard type="checkbox" checked={links} disabled={disabled} onChange={() => onChange({ caseLinks: !links })}
+      label="Print each case’s link" detail="Prints each case’s web address at the top of its first page, as a link." />
+    <OptionCards legend="Legislation" value={settings.legislationCopy ?? "length"} columns={3} disabled={disabled}
+      options={LEGISLATION_COPY_OPTIONS} onChange={(legislationCopy) => onChange({ legislationCopy })} />
+    <OptionCards legend="Other sources" value={settings.otherCopy ?? "whole"} columns disabled={disabled}
+      options={OTHER_COPY_OPTIONS} onChange={(otherCopy) => onChange({ otherCopy })} />
+    {/* A row may go in as an excerpt whatever the book's choice, so the context is offered either way. */}
+    <fieldset disabled={disabled}>
+      <legend className="mb-1.5 text-[0.8125rem] font-medium text-gray-700">Excerpts</legend>
+      <div className="grid gap-2 sm:grid-cols-2">
+        <ContextCount label="Pages of context" value={pages} disabled={disabled}
+          detail="Includes this many pages before and after each cited page. 0 includes none."
+          onChange={(contextPages) => onChange({ contextPages })} />
+        <ContextCount label="Paragraphs of context" value={paragraphs} disabled={disabled}
+          detail="Includes this many paragraphs before and after each cited paragraph. 0 includes none."
+          onChange={(contextParagraphs) => onChange({ contextParagraphs })} />
+        <OptionCard type="checkbox" checked={firstPage} disabled={disabled} onChange={() => onChange({ excerptFirstPage: !firstPage })}
+          label="Include the first page" detail="Includes the first page of each excerpt." />
+      </div>
+    </fieldset>
+  </FrontLayout>;
 }
 
 function Choice<T extends string>({ label, value, options, onChange, disabled, placeholder = null }: {
@@ -202,216 +339,11 @@ function Choice<T extends string>({ label, value, options, onChange, disabled, p
 /** The changes to the draft that the cover and settings chosen here make, in the order they apply. */
 export function frontActions(state: AuthoritiesProduct["state"], cover: AuthoritiesCover,
   settings: Partial<Settings>): AuthoritiesAction[] {
-  const locked = authoritiesProfile(state.settings.profileId).locked?.settings ?? {};
-  const changed = Object.fromEntries(Object.entries(settings).filter(([key, value]) => value !== undefined &&
-    !(key in locked) && canonicalJson(state.settings[key as keyof Settings]) !== canonicalJson(value)));
+  const changed = changedSettings(state, settings);
   const saved = savedCover(cover);
   return [...Object.keys(changed).length ? [{ type: "set-settings", settings: changed } as const] : [],
     ...canonicalJson(saved) !== canonicalJson(state.cover)
       ? [{ type: "set-cover", cover: saved } as const] : []];
-}
-
-/** The book the cover and index previews are drawn from: seven made-up authorities in three groups,
- *  so the index shows every kind of entry whatever the brief cites, and nothing waits for the brief.
- *  It is never saved (revision 0). */
-const PREVIEW_BOOK: AuthoritiesProduct = { id: "preview", kind: "authorities", title: "Book of Authorities",
-  projectId: null, revision: 0, state: previewState as unknown as AuthoritiesDraft, outputs: {}, createdAt: "", updatedAt: "" };
-export const previewBook = () => PREVIEW_BOOK;
-/** The changes that make the preview book's front the one chosen: the court, the settings named, the cover. */
-export function previewActions(state: AuthoritiesProduct["state"], profileId: AuthoritiesProfileId, settings: Settings,
-  cover: AuthoritiesCover, keys: readonly (keyof Settings)[]): AuthoritiesAction[] {
-  const chosen = Object.fromEntries(keys.flatMap((key) => settings[key] === undefined ? [] : [[key, settings[key]]]));
-  const saved = savedCover(cover);
-  return [...profileId === state.settings.profileId ? [] : [{ type: "set-profile", profileId } as const],
-    { type: "set-settings", settings: chosen },
-    ...canonicalJson(saved) === canonicalJson(state.cover) ? [] : [{ type: "set-cover", cover: saved } as const]];
-}
-
-/** The front drawings the runtime made, by what they were drawn from, so a step opened again has its
- *  drawing at once. */
-const fronts = new Map<string, Uint8Array>();
-/** Drawings asked for and not back yet, by what they are drawn from: a second ask waits for the first. */
-const drawing = new Map<string, Promise<Uint8Array>>();
-const frontKey = (draft: AuthoritiesProduct, actions: AuthoritiesAction[]) => JSON.stringify([draft.id, draft.revision, actions]);
-function drawFront(host: AuthoritiesHost, draft: AuthoritiesProduct, actions: AuthoritiesAction[], signal?: AbortSignal) {
-  const key = frontKey(draft, actions), kept = fronts.get(key);
-  if (kept) return Promise.resolve(kept);
-  let asked = drawing.get(key);
-  if (!asked) {
-    asked = host.bookFront!(draft, actions, signal).then((blob) => blob.arrayBuffer()).then((buffer) => {
-      const bytes = new Uint8Array(buffer);
-      fronts.delete(key); fronts.set(key, bytes);
-      for (const old of [...fronts.keys()].slice(0, -8)) fronts.delete(old);
-      return bytes;
-    }).finally(() => drawing.delete(key));
-    drawing.set(key, asked);
-  }
-  return asked;
-}
-/** Draws a draft's cover and index as its Book dialog first shows them, while the page is idle, so that
- *  dialog opens with them drawn. */
-export function prefetchFront(host: AuthoritiesHost, draft: AuthoritiesProduct) {
-  if (!host.bookFront || draft.state.import.kind === "manual" && !draft.state.authorityOrder.length) return () => {};
-  const actions = previewActions(draft.state, draft.state.settings.profileId, draft.state.settings, draft.state.cover, PREVIEW_KEYS);
-  if (fronts.has(frontKey(draft, actions))) return () => {};
-  const idle = window.requestIdleCallback(() => void drawFront(host, draft, actions).catch(() => undefined), { timeout: 2000 });
-  return () => window.cancelIdleCallback(idle);
-}
-/** The book's cover, or the whole of its index, drawn by the book's own renderer from the draft with the
- *  changes not yet made to it. A drawing is asked for as soon as a change is made, one at a time; a
- *  change made meanwhile is asked for once the drawing is back, so a draft that keeps changing (its
- *  sources arriving, a field typed in) never holds the preview back. */
-export function FrontPreview({ host, draft, actions, part, label, className }: {
-  host: AuthoritiesHost; draft?: AuthoritiesProduct; actions: AuthoritiesAction[]; part: FrontSlot; label: string; className?: string;
-}) {
-  const key = draft ? frontKey(draft, actions) : "";
-  const [shown, setShown] = useState<{ bytes?: Uint8Array; error?: string }>(() => ({ bytes: fronts.get(key) }));
-  const latest = useRef({ key, draft, actions }), [again, setAgain] = useState(0);
-  latest.current = { key, draft, actions };
-  const asking = useRef<{ phase: { name: "idle" } | { name: "waiting"; timer: number } | { name: "drawing" };
-    drawn: string; stop: AbortController }>({ phase: { name: "idle" }, drawn: "", stop: new AbortController() });
-  useEffect(() => {
-    const state = asking.current, stop = new AbortController();
-    state.stop = stop;
-    return () => {
-      if (state.phase.name === "waiting") { clearTimeout(state.phase.timer); state.phase = { name: "idle" }; }
-      stop.abort();
-    };
-  }, []);
-  useEffect(() => {
-    const state = asking.current;
-    if (!draft || !host.bookFront || state.phase.name !== "idle" || key === state.drawn) return;
-    const kept = fronts.get(key);
-    if (kept) { state.drawn = key; setShown({ bytes: kept }); return; }
-    state.phase = { name: "waiting", timer: window.setTimeout(() => {
-      const asked = latest.current;
-      state.phase = { name: "drawing" };
-      void drawFront(host, asked.draft!, asked.actions, state.stop.signal).then((bytes) => setShown({ bytes }))
-        .catch((error) => { if (!state.stop.signal.aborted) setShown((current) => ({ ...current,
-          error: errorMessage(error, "The preview could not be drawn.") })); })
-        .finally(() => { state.phase = { name: "idle" }; state.drawn = asked.key;
-          if (!state.stop.signal.aborted && latest.current.key !== asked.key) setAgain((value) => value + 1); });
-    }, 0) };
-  }, [key, again]); // eslint-disable-line react-hooks/exhaustive-deps
-  return <Preview className={className} label={`Preview: ${label}`}>
-    {shown?.error && !shown.bytes ? <p role="alert" className="m-auto p-6 text-center text-sm text-red-800">{shown.error}</p>
-      : <PagesPreview bytes={shown?.bytes} pages={part === "cover" ? "first" : "after-first"} label={label} keep={`front:${draft?.id}`} />}
-  </Preview>;
-}
-
-// Each page kept as the bitmap it was drawn into: shown as it is, never encoded as an image file.
-type DrawnPage = { bitmap: ImageBitmap; width: number; height: number };
-/** A PDF's pages by number, those not drawn yet missing, and how many it has. */
-type Drawn = { pages: (DrawnPage | undefined)[]; total: number };
-const sameBytes = (a: Uint8Array, b: Uint8Array) => a === b || a.length === b.length && a.every((byte, index) => byte === b[index]);
-/** Every page of the PDF each pane drew last, with what it was drawn from, so a pane opened again, or one
- *  showing other pages of the same PDF (the cover's and the index's), shows them at once and draws again
- *  only what changed. */
-const drawings = new Map<string, { bytes: Uint8Array; width: number } & Drawn>();
-/** The pages a pane shows of a drawing. */
-const chosen = <T,>(drawn: { pages: T[]; total: number } | undefined, pages: "first" | "after-first" | "all") => !drawn ? undefined
-  : pages === "all" ? drawn.pages : pages === "first" ? drawn.pages.slice(0, 1)
-    : drawn.total === 1 ? drawn.pages : drawn.pages.slice(1, drawn.total);
-let fontFrame: HTMLIFrameElement | undefined;
-/** The document the previews' PDFs are drawn in: a hidden frame's, so each font PDF.js adds for a drawing
- *  (and removes after it) lays out that frame alone, not every element of the page beneath. */
-function drawingDocument() {
-  if (!fontFrame?.isConnected) {
-    fontFrame = document.createElement("iframe");
-    fontFrame.hidden = true; fontFrame.tabIndex = -1; fontFrame.setAttribute("aria-hidden", "true");
-    document.body.append(fontFrame);
-  }
-  return fontFrame.contentDocument!;
-}
-/** A PDF's pages as wide as the pane, crisp at the screen's own resolution, one under another in a box
- *  that scrolls inside itself. The last drawing stays until each new page is ready, page by page, so
- *  nothing blinks and nothing outside the box moves. */
-export function PagesPreview({ bytes, pages, label, keep }: {
-  bytes?: Uint8Array; pages: "first" | "after-first" | "all"; label: string;
-  /** What the pane shows, so its last drawing is found again. */
-  keep: string;
-}) {
-  const sheet = useRef<HTMLDivElement>(null);
-  const [width, setWidth] = useState(0);
-  const [drawn, setDrawn] = useState<Drawn | undefined>(() => drawings.get(keep));
-  useEffect(() => {
-    const element = sheet.current;
-    if (!element) return;
-    // Drawn again only for a change of a tenth of the width or more.
-    const measure = () => setWidth((current) => Math.abs(element.clientWidth - current) > element.clientWidth / 10
-      ? element.clientWidth : current);
-    measure();
-    const observer = new ResizeObserver(measure); observer.observe(element);
-    return () => observer.disconnect();
-  }, []);
-  useEffect(() => {
-    const kept = drawings.get(keep);
-    // The same PDF drawn again (a pane opened anew, a front unchanged) keeps its pages as drawn.
-    if (!bytes || !width || kept && kept.width === width && sameBytes(kept.bytes, bytes)) {
-      if (kept && bytes && kept.bytes !== bytes) kept.bytes = bytes;
-      // A pane opened anew shows the pages kept for it, never the last pane's.
-      if (kept) setDrawn(kept);
-      return;
-    }
-    let active = true;
-    void (async () => {
-      const ownerDocument = drawingDocument();
-      const task = openPdfDocument(await getPdfJs(), { data: bytes.slice(), ownerDocument }, PDF_DOCUMENT_OPTIONS);
-      const made: DrawnPage[] = [];
-      try {
-        const document = await task.promise, total = document.numPages;
-        // Every page, by its number, the pane's own first: the rest are the pages the pane beside it shows of
-        // the same PDF (the cover's and the index's), so that pane opens with them drawn.
-        const numbers = [...Array(total).keys()], own = new Set(chosen({ pages: numbers, total }, pages));
-        for (const index of [...numbers.filter((index) => own.has(index)), ...numbers.filter((index) => !own.has(index))]) {
-          const page = await document.getPage(index + 1), base = page.getViewport({ scale: 1 });
-          const viewport = page.getViewport({ scale: width * window.devicePixelRatio / base.width });
-          const canvas = ownerDocument.createElement("canvas");
-          canvas.width = Math.round(viewport.width); canvas.height = Math.round(viewport.height);
-          await page.render({ canvas, canvasContext: canvas.getContext("2d")!, viewport }).promise;
-          const bitmap = await createImageBitmap(canvas);
-          if (!active) return;
-          made[index] = { bitmap, width: base.width, height: base.height };
-          // Each page takes its place as it is ready; the rest of the last drawing stays until then.
-          setDrawn((current) => ({ total, pages: numbers.map((at) => made[at] ?? current?.pages[at]) }));
-        }
-        const old = drawings.get(keep);
-        drawings.set(keep, { bytes, width, pages: made, total });
-        setDrawn({ pages: made, total });
-        if (old) setTimeout(() => old.pages.forEach((page) => { if (page && !made.includes(page)) page.bitmap.close(); }), 1000);
-      } finally { await task.destroy(); }
-    })().catch(() => {});
-    return () => { active = false; };
-  // Not redrawn for another pane's pages: every page is drawn, the pane's own first when it starts.
-  }, [bytes, width, keep]); // eslint-disable-line react-hooks/exhaustive-deps
-  const shown = chosen(drawn, pages)?.filter((page) => !!page) ?? [];
-  return <div className="min-h-0 flex-1 overflow-y-auto p-3">
-    <div ref={sheet} className="grid gap-3">
-      {shown.length ? shown.map((page, index) => <DrawnPageView key={index} page={page}
-        label={shown.length > 1 ? `${label}, page ${index + 1}` : label} />)
-        : <div aria-hidden="true" className="aspect-[8.5/11] w-full animate-pulse bg-white/70" />}
-    </div>
-  </div>;
-}
-
-/** A drawn page, its bitmap copied onto a canvas of its own (a bitmap is drawn by the GPU, not decoded). */
-function DrawnPageView({ page, label }: { page: DrawnPage; label: string }) {
-  const canvas = useRef<HTMLCanvasElement>(null);
-  useLayoutEffect(() => {
-    const element = canvas.current;
-    if (!element) return;
-    element.width = page.bitmap.width; element.height = page.bitmap.height;
-    element.getContext("2d")?.drawImage(page.bitmap, 0, 0);
-  }, [page.bitmap]);
-  return <canvas ref={canvas} role="img" aria-label={label} style={{ aspectRatio: `${page.width} / ${page.height}` }}
-    className="block h-auto w-full bg-white shadow-[0_1px_3px_rgb(0_0_0/.15)]" />;
-}
-
-/** The preview pane beside the options: a framed, full-height area. */
-export function Preview({ label, className, children }: { label: string; className?: string; children: ReactNode }) {
-  return <section aria-label={label} className={cn("flex min-h-0 min-w-0 flex-col overflow-hidden rounded-lg border border-gray-300 bg-gray-100", className)}>
-    {children}
-  </section>;
 }
 
 /** The steps as the workspace's own tabs: one fixed line, so nothing under it moves. */
@@ -426,7 +358,7 @@ export function StepTabs({ steps, at, disabled, onStep }: {
   </ol>;
 }
 
-export const FRONT_STEPS = ["Cover", "Index"] as const;
+const FRONT_STEPS = ["Cover", "Index", "Pages"] as const;
 const FRONT_SLOTS = ["cover", "index"] as const;
 /** The court, the cover and the index at Build: the import's own Cover and Index steps, the book's front
  *  beside them, saved together. The footer says what a new court changes. */
@@ -477,6 +409,8 @@ export function BookFrontModal({ host, draft, busy, step: first, jurisdictionOrd
       <CoverFields cover={cover} profileId={profileId} settings={shown} disabled={busy} onCover={setEdited} court={courtField}
         onSettings={(patch) => setSettings((current) => ({ ...current, ...patch }))} />
     </FrontStep>
+    : step === "Pages" ? <PagesStep settings={shown} disabled={busy}
+      onChange={(patch) => setSettings((current) => ({ ...current, ...patch }))} />
     : <FrontStep slot="index" host={host} draft={front} actions={preview} value={own.index} pdfs={pdfs} disabled={busy}
       onChange={(index) => setOwn((current) => ({ ...current, index }))}
       own={<IndexFields own settings={shown} disabled={busy}
@@ -512,7 +446,6 @@ export function useFilingContact(host: AuthoritiesHost, cover: AuthoritiesCover,
   }, [alberta, host]); // eslint-disable-line react-hooks/exhaustive-deps
 }
 
-export type FrontSlot = "cover" | "index";
 /** Whether a step's page is the user's own PDF, and the PDF chosen here that the draft takes on saving. */
 export type OwnFront = { own: boolean; chosen?: AuthoritiesFile };
 /** How a step reaches the user's own PDFs: the picker, the Library, and the PDF the draft keeps. */

@@ -1,7 +1,7 @@
 import { followedRequest, apiResponse, BeaverApiError } from "@/app/lib/api/client";
 import { readSseData } from "@/app/lib/sse";
 import type { AuthoritiesOperation, AuthoritiesOperationClient, AuthoritiesOperationInput,
-  AuthoritiesOperationOptions, AuthoritiesRuntimeResult } from "mike/shared/runtime/authoritiesRuntime.mjs";
+  AuthoritiesOperationOptions, AuthoritiesRuntimeResult, AuthoritiesSourceStep } from "mike/shared/runtime/authoritiesRuntime.mjs";
 
 export type AuthoritiesRequest = Record<string, unknown> & { files?: Blob[] };
 declare global { var AUTHORITIES_OPERATIONS: AuthoritiesOperationClient | undefined; }
@@ -56,9 +56,14 @@ export async function authoritiesOperation(operation: AuthoritiesOperation, inpu
     options.signal?.throwIfAborted();
     throw new Error("Authorities stopped part-way through checking quotations.");
   }
+  const { sourceProgress } = options;
   const response = await followedRequest(`/authorities-runtime/${operation}`, {
     method: operation === "capabilities" ? "GET" : "POST", body, headers, signal: options.signal,
-  }, options.progress);
+  }, options.progress, sourceProgress && ((value) => {
+    const { attachment, ...step } = value as AuthoritiesSourceStep & { attachment?: { bytes: string } };
+    sourceProgress({ ...step, ...attachment && { attachment: { ...attachment,
+      bytes: Uint8Array.from(atob(attachment.bytes), (char) => char.charCodeAt(0)) } } } as AuthoritiesSourceStep);
+  }));
   if (operation === "book-front") return { data: null, files: [{ role: "output", mimeType: "application/pdf",
     bytes: new Uint8Array(await response.arrayBuffer()) }] };
   if (!response.headers.get("content-type")?.startsWith("multipart/form-data")) return { data: await response.json() };
@@ -68,7 +73,6 @@ export async function authoritiesOperation(operation: AuthoritiesOperation, inpu
     if (typeof value === "string") data[role] = JSON.parse(value);
     else files.push({ role, filename: value.name, mimeType: value.type, bytes: new Uint8Array(await value.arrayBuffer()) });
   }
-  if (Array.isArray(data.attachments)) return { data: data.draft,
-    attachments: data.attachments.map(item => ({ ...item, bytes: files.find(file => file.role === item.part)!.bytes })) };
+
   return { data, files };
 }

@@ -3,8 +3,9 @@ import { PDFDocument, StandardFonts } from "pdf-lib";
 import { applyAuthoritiesUserAction, folderPdfAuthority } from "./authoritiesActions";
 import { authorityPassageTargets } from "./authoritiesBuild";
 import { decodeAuthoritiesUserAction } from "./authoritiesActionContract";
-import { authorityCitationForms, createAuthoritiesDraft, reduceAuthoritiesDraft,
+import { createAuthoritiesDraft, reduceAuthoritiesDraft,
   type AuthoritiesDraft } from "./authoritiesDomain";
+import { authorityCitationForms } from "./authoritiesLedger";
 import { authoritySourceServices } from "./authoritiesSourceResolution";
 import { resolveAuthoritiesSources, type BookSourceServices as SourceServices } from "./authoritiesBookSources";
 import { A2AJUnavailable } from "./legalSources/a2aj";
