@@ -259,9 +259,90 @@ export function activeStep(draft: AuthoritiesProduct | undefined, viewedStep: Vi
 export const spanOverlap = (a: { start: number; end: number }, b: { start: number; end: number }) =>
   Math.max(0, Math.min(a.end, b.end) - Math.max(a.start, b.start));
 
+function trimmedCitationSpan(text: string, rawStart: number, rawEnd: number) {
+  let start = rawStart, end = rawEnd;
+  while (start < end && /\s/u.test(text[start])) start += 1;
+  while (end > start && /\s/u.test(text[end - 1])) end -= 1;
+  return { start, end, text: text.slice(start, end) };
+}
+
+function previewRangeEdit(unitText: string, item: AuthorityOccurrence, rawStart: number, rawEnd: number,
+  occurrences: Record<string, AuthorityOccurrence>, ids: string[]) {
+  const next = trimmedCitationSpan(unitText, rawStart, rawEnd);
+  const nextItem: AuthorityOccurrence = { ...item, ...next, authoritySpan: next, coreSpan: next };
+  const updatedIds = [...ids];
+  for (const id of ids) {
+    const other = occurrences[id];
+    if (id === item.id || !other || !spanOverlap(other, nextItem)) continue;
+    delete occurrences[id];
+    const at = updatedIds.indexOf(id);
+    if (at >= 0) updatedIds.splice(at, 1);
+    for (const [start, end] of [[other.start, nextItem.start], [nextItem.end, other.end]]) {
+      const piece = trimmedCitationSpan(unitText, start, end);
+      if (!piece.text) continue;
+      const pieceId = `${other.id}:${piece.start}`;
+      occurrences[pieceId] = { ...other, id: pieceId, ...piece, localOrdinal: piece.start, authoritySpan: piece, coreSpan: piece };
+      updatedIds.push(pieceId);
+    }
+  }
+  occurrences[item.id] = nextItem;
+  return updatedIds;
+}
+
+function previewOccurrenceEdit(
+  product: AuthoritiesProduct,
+  action: Extract<AuthoritiesAction, { type: "add-occurrence" | "set-citation-range" | "remove-occurrence" | "restore-occurrence" | "set-pinpoints" | "set-reference" }>,
+): AuthoritiesProduct | null {
+  const state = product.state, occurrences = { ...state.occurrences };
+  const item = "occurrenceId" in action ? occurrences[action.occurrenceId] : undefined;
+  const unitId = action.type === "add-occurrence" ? action.unitId : action.type === "restore-occurrence"
+    ? state.dismissedOccurrences?.[action.occurrenceId]?.occurrence.unitId : item?.unitId;
+  const unit = state.units.find(({ id }) => id === unitId);
+  if (!unit || (action.type !== "add-occurrence" && action.type !== "restore-occurrence" && !item)) return null;
+  let ids = [...unit.occurrenceIds], dismissed = state.dismissedOccurrences;
+  if (action.type === "add-occurrence") {
+    const span = trimmedCitationSpan(unit.text, action.start, action.end);
+    const added: AuthorityOccurrence = { kind: "other", citation: span.text, authorityId: null, reference: null, evidenceIds: [],
+      reviewed: true, sourceTextSha256: ids.map((id) => occurrences[id]?.sourceTextSha256).find(Boolean) ?? "", pinpointSpan: null,
+      pinpoints: [], id: `${unit.id}:manual:${span.start}:${span.end}`, unitId: unit.id, ...span, localOrdinal: span.start,
+      authoritySpan: span, coreSpan: span };
+    occurrences[added.id] = added; ids.push(added.id);
+  } else if (action.type === "set-citation-range") {
+    ids = previewRangeEdit(unit.text, item!, action.start, action.end, occurrences, ids);
+  } else if (action.type === "remove-occurrence") {
+    delete occurrences[item!.id]; ids = ids.filter((id) => id !== item!.id);
+    dismissed = { ...dismissed, [item!.id]: { occurrence: item!, authority: null } };
+  } else if (action.type === "restore-occurrence") {
+    const saved = dismissed?.[action.occurrenceId];
+    if (!saved) return null;
+    occurrences[saved.occurrence.id] = saved.occurrence; ids.push(saved.occurrence.id);
+    dismissed = { ...dismissed }; delete dismissed[action.occurrenceId];
+  } else if (action.type === "set-pinpoints") {
+    occurrences[item!.id] = previewPinpoints(unit.text, item!, action);
+  } else {
+    occurrences[item!.id] = { ...item!, kind: "reference", reference: action.reference,
+      authorityId: action.reference?.targetAuthorityId ?? null };
+  }
+  const units = state.units.map((u) => u.id === unit.id
+    ? { ...u, occurrenceIds: ids.sort((a, b) => occurrences[a].start - occurrences[b].start) } : u);
+  return { ...product, state: { ...state, units, occurrences, dismissedOccurrences: dismissed } };
+}
+
+function previewPinpoints(unitText: string, item: AuthorityOccurrence,
+  action: Extract<AuthoritiesAction, { type: "set-pinpoints" }>): AuthorityOccurrence {
+  const known = action.pinpoints.map(({ start, end, kind }) => {
+    const pin = item.pinpoints.find((other) => other.start === start && other.end === end);
+    return pin ? { ...pin, kind: kind ?? pin.kind } : { kind: kind ?? "", text: unitText.slice(start, end), start, end };
+  }).sort((a, b) => a.start! - b.start!);
+  const span = known.length ? { start: known[0].start!, end: known.at(-1)!.end! } : null;
+  const { pinpointManual: _m, ...base } = item;
+  return { ...base, pinpoints: known, ...(action.manual !== false && { pinpointManual: true as const }),
+    pinpointSpan: span && { ...span, text: unitText.slice(span.start, span.end) } };
+}
+
 /** Immediate local preview for interactive switches, citation edits, and pinpoints while host.act saves asynchronously. */
 export function previewEdit(product: AuthoritiesProduct, action: AuthoritiesAction): AuthoritiesProduct | null {
-  const state = product.state, occurrences = { ...state.occurrences };
+  const state = product.state;
   if (action.type === "set-settings" && action.settings.sourceMode === undefined)
     return { ...product, state: { ...state, settings: { ...state.settings, ...action.settings } } };
   if (action.type === "set-document-output") return { ...product, state: { ...state, insertIntoDocument: action.enabled } };
@@ -271,55 +352,8 @@ export function previewEdit(product: AuthoritiesProduct, action: AuthoritiesActi
     return authority ? { ...product, state: { ...state, authorities: { ...state.authorities,
       [authority.id]: { ...authority, excerpt: action.excerpt } } } } : null;
   }
-  const item = "occurrenceId" in action ? occurrences[action.occurrenceId] : undefined;
-  const unitId = action.type === "add-occurrence" ? action.unitId : action.type === "restore-occurrence"
-    ? state.dismissedOccurrences?.[action.occurrenceId]?.occurrence.unitId : item?.unitId;
-  const unit = state.units.find(({ id }) => id === unitId);
-  if (!unit || action.type !== "add-occurrence" && action.type !== "restore-occurrence" && !item) return null;
-  let ids = [...unit.occurrenceIds], dismissed = state.dismissedOccurrences;
-  const cite = (rawStart: number, rawEnd: number, base?: AuthorityOccurrence): AuthorityOccurrence => {
-    let start = rawStart, end = rawEnd;
-    while (start < end && /\s/u.test(unit.text[start])) start += 1;
-    while (end > start && /\s/u.test(unit.text[end - 1])) end -= 1;
-    const span = { start, end, text: unit.text.slice(start, end) };
-    return { kind: "other", citation: span.text, authorityId: null, reference: null, evidenceIds: [], reviewed: true,
-      sourceTextSha256: ids.map((id) => occurrences[id]?.sourceTextSha256).find(Boolean) ?? "", pinpointSpan: null,
-      pinpoints: [], ...base, id: base?.id ?? `${unit.id}:manual:${start}:${end}`, unitId: unit.id, ...span,
-      localOrdinal: start, authoritySpan: span, coreSpan: span };
-  };
-  const put = (...items: AuthorityOccurrence[]) => items.forEach((next) => { occurrences[next.id] = next; ids.push(next.id); });
-  const drop = (...gone: string[]) => { gone.forEach((id) => delete occurrences[id]); ids = ids.filter((id) => !gone.includes(id)); };
-  if (action.type === "add-occurrence") put(cite(action.start, action.end));
-  else if (action.type === "set-citation-range") {
-    const next = cite(action.start, action.end, item);
-    for (const id of ids) {
-      const other = occurrences[id];
-      if (id === item!.id || !other || !spanOverlap(other, next)) continue;
-      drop(id);
-      for (const [start, end] of [[other.start, next.start], [next.end, other.end]])
-        if (start < end && unit.text.slice(start, end).trim()) put(cite(start, end, { ...other, id: `${other.id}:${start}` }));
-    }
-    occurrences[next.id] = next;
-  } else if (action.type === "remove-occurrence") {
-    drop(item!.id); dismissed = { ...dismissed, [item!.id]: { occurrence: item!, authority: null } };
-  } else if (action.type === "restore-occurrence") {
-    const saved = dismissed?.[action.occurrenceId];
-    if (!saved) return null;
-    put(saved.occurrence); dismissed = { ...dismissed }; delete dismissed[action.occurrenceId];
-  } else if (action.type === "set-pinpoints") {
-    const known = action.pinpoints.map(({ start, end, kind }) => {
-      const pin = item!.pinpoints.find((other) => other.start === start && other.end === end);
-      return pin ? { ...pin, kind: kind ?? pin.kind } : { kind: kind ?? "", text: unit.text.slice(start, end), start, end };
-    }).sort((a, b) => a.start! - b.start!);
-    const span = known.length ? { start: known[0].start!, end: known.at(-1)!.end! } : null;
-    const { pinpointManual: _m, ...base } = item!;
-    occurrences[item!.id] = { ...base, pinpoints: known, ...(action.manual !== false && { pinpointManual: true as const }),
-      pinpointSpan: span && { ...span, text: unit.text.slice(span.start, span.end) } };
-  } else if (action.type === "set-reference") {
-    occurrences[item!.id] = { ...item!, kind: "reference", reference: action.reference,
-      authorityId: action.reference?.targetAuthorityId ?? null };
-  } else return null;
-  const units = state.units.map((u) => u.id === unit.id
-    ? { ...u, occurrenceIds: ids.sort((a, b) => occurrences[a].start - occurrences[b].start) } : u);
-  return { ...product, state: { ...state, units, occurrences, dismissedOccurrences: dismissed } };
+  if (action.type === "add-occurrence" || action.type === "set-citation-range" || action.type === "remove-occurrence" ||
+      action.type === "restore-occurrence" || action.type === "set-pinpoints" || action.type === "set-reference")
+    return previewOccurrenceEdit(product, action);
+  return null;
 }

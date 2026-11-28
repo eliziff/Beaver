@@ -1,4 +1,4 @@
-import { startTransition, useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { startTransition, useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type ComponentProps, type ReactNode } from 'react';
 import { flushSync } from 'react-dom';
 import { ChevronDown, ChevronLeft, ChevronRight, Highlighter, MousePointer2, Pause, Pencil, Play, Redo2,
   Trash2, Undo2, X } from 'lucide-react';
@@ -291,6 +291,148 @@ const inReadingOrder = (marks: readonly PdfAnnotation[]) => [...marks].sort((a, 
 });
 
 
+type HighlightKeyContext = {
+  saving: boolean; disabled: boolean; choiceCount: number; selectedId: string | null;
+  go: (step: number) => void; undo: () => void; redo: () => void; remove: (id: string) => void;
+  clearSelection: () => void;
+};
+
+function runHighlightEditShortcut(event: React.KeyboardEvent, ctx: HighlightKeyContext): boolean {
+  const key = event.key.toLowerCase();
+  if ((event.ctrlKey || event.metaKey) && key === 'z') {
+    event.preventDefault(); event.stopPropagation(); if (event.shiftKey) ctx.redo(); else ctx.undo(); return true;
+  }
+  if ((event.ctrlKey || event.metaKey) && key === 'y') { event.preventDefault(); ctx.redo(); return true; }
+  if ((event.key === 'Delete' || event.key === 'Backspace') && ctx.selectedId) { event.preventDefault(); ctx.remove(ctx.selectedId); return true; }
+  if (event.key === 'Escape' && ctx.selectedId) { event.preventDefault(); event.stopPropagation(); ctx.clearSelection(); return true; }
+  return false;
+}
+
+function handleHighlightKeyDown(event: React.KeyboardEvent, ctx: HighlightKeyContext) {
+  const input = event.target instanceof Element && event.target.closest('input,textarea,select,[contenteditable=true]');
+  const arrow = event.key === 'ArrowLeft' ? -1 : event.key === 'ArrowRight' ? 1 : 0;
+  if (input || (arrow && (event.shiftKey || event.ctrlKey || event.metaKey || event.altKey))) return;
+  if (arrow) { if (!ctx.saving && ctx.choiceCount >= 2) { event.preventDefault(); ctx.go(arrow); } return; }
+  if (!ctx.disabled) runHighlightEditShortcut(event, ctx);
+}
+
+function HighlightEditorPdfs({ base, host, choices, kept, pdfs, role, shown, tool, selectedId, focus, highlightSelection, disabled,
+  loading, marksOf, loadRecognizedText, setDrawn, setSelectedId, edit }: {
+  base: AuthoritiesProduct; host: AuthoritiesHost; choices: Choice[]; kept: string[];
+  pdfs: Record<string, { bytes: Uint8Array }>; role: string; shown: string; tool: AnnotationTool;
+  selectedId: string | null; focus?: { id: string; request: number }; highlightSelection: number;
+  disabled: boolean; loading: boolean; marksOf: (key: string) => PdfAnnotation[];
+  loadRecognizedText: ComponentProps<typeof PdfView>['loadRecognizedText'];
+  setDrawn: React.Dispatch<React.SetStateAction<ReadonlySet<string>>>;
+  setSelectedId: (id: string | null) => void; edit: (update: (marks: PdfAnnotation[]) => PdfAnnotation[]) => void;
+}) {
+  return <div className="relative flex min-h-0 min-w-0 overflow-hidden rounded-lg border border-gray-300 bg-gray-100 md:mr-3">
+    {choices.map(choice => choice.bindingRole).filter(key => kept.includes(key) && pdfs[key]).map(key => {
+      const pdf = pdfs[key], on = key === role;
+      const draw = () => setDrawn(values => values.has(key) ? values : new Set(values).add(key));
+      return <div key={key} className={cn('absolute inset-0 flex', key === shown && 'z-10')}>
+        <PdfView doc={null} bytes={pdf.bytes} rounded={false} ariaLabel="Authority PDF editor" hidden={key !== shown}
+          pageLabels={sourcePageLabels(base, key)} loadRecognizedText={on && host.readSourceText ? loadRecognizedText : undefined}
+          onRendered={() => { if (on) flushSync(draw); else draw(); }} onUnavailable={draw}
+          annotationEditor={{ marks: marksOf(key), tool, selectedId: on ? selectedId : null, focus: on ? focus : undefined,
+            highlightSelection, disabled: disabled || key === shown && !on, onSelect: setSelectedId,
+            onCreate: (fragments, text) => {
+              const merged = mergeHighlight(marksOf(key), fragments, text);
+              if (merged.next) edit(() => merged.next!);
+              setSelectedId(merged.select);
+            } }} /></div>;
+    })}
+    {!pdfs[shown] && <div className="grid min-h-48 flex-1 place-items-center bg-gray-100 text-sm text-gray-600" role="status">{!loading && 'PDF unavailable'}</div>}
+  </div>;
+}
+
+function HighlightsSidebarControls({ role, choices, saving, disabled, tool, current, selectedId, neighbour,
+  onSelectRole, onGo, onTool, onUndo, onRedo, onDeleteSelected }: {
+  role: string; choices: Choice[]; saving: boolean; disabled: boolean; tool: AnnotationTool;
+  current?: OpenPdf; selectedId: string | null; neighbour: (step: number) => Choice;
+  onSelectRole: (role: string) => void; onGo: (step: number) => void; onTool: (tool: AnnotationTool) => void;
+  onUndo: () => void; onRedo: () => void; onDeleteSelected: () => void;
+}) {
+  return <div className="flex shrink-0 flex-col gap-3 p-3">
+    <div className="flex min-w-0 items-center gap-1">
+      <Button type="button" variant="outline" size="icon-sm" className="shrink-0 border-gray-400" disabled={saving || choices.length < 2} onClick={() => onGo(-1)} title={`Previous: ${neighbour(-1).title}`} aria-label={`Previous authority: ${neighbour(-1).title}`}><ChevronLeft /></Button>
+      {/* The height of the arrows beside it, its chevron in room of its own so no title runs under it. */}
+      <span className="relative min-w-0 flex-1">
+        <select aria-label="Authority PDF" value={role} disabled={saving} onChange={event => startTransition(() => onSelectRole(event.target.value))}
+          className="h-8 w-full min-w-0 appearance-none truncate rounded-md border border-gray-400 bg-white pl-2 pr-7 text-sm">
+          {choices.map(choice => <option key={choice.bindingRole} value={choice.bindingRole}>{choice.title}</option>)}</select>
+        <ChevronDown aria-hidden className="pointer-events-none absolute right-2 top-2 size-4 text-gray-700" /></span>
+      <Button type="button" variant="outline" size="icon-sm" className="shrink-0 border-gray-400" disabled={saving || choices.length < 2} onClick={() => onGo(1)} title={`Next: ${neighbour(1).title}`} aria-label={`Next authority: ${neighbour(1).title}`}><ChevronRight /></Button>
+    </div>
+    {/* Three equal cells, so the tools never wrap onto a second row. */}
+    <div role="group" aria-label="Highlight tool" className="grid grid-cols-3 gap-1">
+      {([{ value: 'select', label: 'Select', short: 'Select', Icon: MousePointer2 }, { value: 'highlight', label: 'Highlight text', short: 'Highlight', Icon: Highlighter },
+        { value: 'draw', label: 'Draw highlight', short: 'Draw', Icon: Pencil }] as const).map(({ value, label, short, Icon }) => <Button key={value} type="button"
+          variant={tool === value ? 'default' : 'ghost'} aria-pressed={tool === value} aria-label={label} title={label} disabled={!current} onPointerDown={event => { if (value === 'highlight') event.preventDefault(); }}
+          onClick={() => onTool(value)} className="h-8 min-w-0 gap-1 px-1.5 text-xs"><Icon /><span className="truncate">{short}</span></Button>)}
+    </div>
+    <div className="flex items-center gap-1">
+      <Button type="button" variant="outline" size="icon-sm" className="border-gray-400" aria-label="Delete selected highlight" disabled={disabled || !selectedId} onClick={onDeleteSelected}><Trash2 /></Button>
+      <Button type="button" variant="outline" size="icon-sm" className="border-gray-400" aria-label="Undo" disabled={!current?.position} onClick={onUndo}><Undo2 /></Button>
+      <Button type="button" variant="outline" size="icon-sm" className="border-gray-400" aria-label="Redo" disabled={!current || current.position >= current.history.length - 1} onClick={onRedo}><Redo2 /></Button>
+    </div>
+  </div>;
+}
+
+function HighlightsMarkList({ marks, current, selectedId, visibleError, cardRefs, onSelect, onDelete }: {
+  marks: PdfAnnotation[]; current?: OpenPdf; selectedId: string | null; visibleError: string;
+  cardRefs: React.MutableRefObject<Map<string, HTMLLIElement>>;
+  onSelect: (id: string) => void; onDelete: (id: string) => void;
+}) {
+  return <div className="min-h-0 flex-1 overflow-y-auto p-2">
+    <ul className="space-y-1">{inReadingOrder(marks).map(mark => <li key={mark.id}
+      ref={node => { if (node) cardRefs.current.set(mark.id, node); else cardRefs.current.delete(mark.id); }}
+      className={cn('flex rounded-md border', mark.id === selectedId ? 'border-accent-700 bg-accent-50' : 'border-gray-200 bg-white hover:border-gray-400')}>
+      <button type="button" aria-pressed={mark.id === selectedId} className="min-w-0 flex-1 px-2.5 py-2 text-left outline-none focus-visible:ring-2 focus-visible:ring-accent-600" onClick={() => onSelect(mark.id)}>
+        <span className="flex items-baseline justify-between gap-2 text-sm font-medium text-gray-950">{mark.label}<span className="shrink-0 text-xs font-normal text-gray-500">p {mark.fragments.map(f => f.pageNumber).join(', ')}</span></span>
+        {mark.excerpt && <span className="mt-0.5 line-clamp-2 text-xs leading-5 text-gray-600">{mark.excerpt}</span>}
+      </button>
+      <Button type="button" variant="ghost" size="icon-sm" className="m-1 shrink-0" aria-label={`Delete ${mark.label}`} onClick={() => onDelete(mark.id)}><Trash2 /></Button>
+    </li>)}</ul>
+    {current?.review === 'preparing' ? <p role="status" className="px-1 py-4 text-sm text-gray-500">Preparing highlights</p>
+      : !visibleError && !marks.length && current && <p className="px-1 py-4 text-sm text-gray-500">No highlights. Select text or draw on the PDF to add one.</p>}
+  </div>;
+}
+
+function HighlightsSidebar({ role, choices, saving, disabled, tool, current, selectedId, marks, count, shown, shownRecognition,
+  visibleError, error, dirty, ocr, cardRefs, focusRequests, neighbour, setRole, go, setTool, setHighlightSelection,
+  undo, redo, remove, setSelectedId, setFocus, close, save }: {
+  role: string; choices: Choice[]; saving: boolean; disabled: boolean; tool: AnnotationTool;
+  current?: OpenPdf; selectedId: string | null; marks: PdfAnnotation[]; count?: number; shown: string;
+  shownRecognition?: SourceOcrStatus; visibleError: string; error: string; dirty: boolean; ocr: SourceOcrPanel;
+  cardRefs: React.MutableRefObject<Map<string, HTMLLIElement>>; focusRequests: React.MutableRefObject<number>;
+  neighbour: (step: number) => Choice; setRole: (role: string) => void; go: (step: number) => void;
+  setTool: (tool: AnnotationTool) => void; setHighlightSelection: React.Dispatch<React.SetStateAction<number>>;
+  undo: () => void; redo: () => void; remove: (id: string) => void;
+  setSelectedId: (id: string | null) => void; setFocus: (next: { id: string; request: number }) => void;
+  close: () => void; save: () => Promise<void>;
+}) {
+  return <aside aria-label="Highlights" aria-busy={shown !== role} className="flex min-h-0 flex-col overflow-hidden rounded-lg border border-gray-300">
+    <div className="flex items-center justify-between gap-2 px-3 pt-2">
+      <h2 className="text-sm font-semibold">Highlights <span className="font-normal text-gray-500">{count ?? ''}</span></h2>
+      <Button type="button" variant="ghost" size="icon-sm" aria-label="Close highlights" disabled={saving || dirty} onClick={close}><X /></Button>
+    </div>
+    <HighlightsSidebarControls role={role} choices={choices} saving={saving} disabled={disabled} tool={tool}
+      current={current} selectedId={selectedId} neighbour={neighbour} onSelectRole={setRole} onGo={go}
+      onTool={(value) => { setTool(value); if (value === 'highlight') setHighlightSelection(n => n + 1); }}
+      onUndo={undo} onRedo={redo} onDeleteSelected={() => selectedId && remove(selectedId)} />
+    <HighlightsMarkList marks={marks} current={current} selectedId={selectedId} visibleError={visibleError}
+      cardRefs={cardRefs} onSelect={(id) => { setSelectedId(id); setFocus({ id, request: ++focusRequests.current }); }}
+      onDelete={remove} />
+    {shownRecognition && <div className="shrink-0 border-t border-gray-200 px-3 py-2">
+      <SourceOcrProgress status={shownRecognition} ocr={ocr} /></div>}
+    {(visibleError || saving) && <p role={visibleError ? 'alert' : 'status'} className="shrink-0 border-t border-gray-200 px-3 py-2 text-sm text-gray-600">
+      {visibleError || 'Saving…'}
+      {error && dirty && <Button disabled={saving} onClick={() => void save()}>Retry</Button>}
+    </p>}
+  </aside>;
+}
+
 function AuthoritiesHighlightEditor({ product, choices: initialChoices, host, ocr, onClose, onSaved }: {
   product: AuthoritiesProduct; choices: Choice[]; host: AuthoritiesHost; ocr: SourceOcrPanel;
   onClose(): void; onSaved(product: AuthoritiesProduct): void;
@@ -325,7 +467,7 @@ function AuthoritiesHighlightEditor({ product, choices: initialChoices, host, oc
   const shown = drawn.has(role) || error || !pdfs[last] ? role : last, shownRecognition = ocr.tracked[shown];
   useEffect(() => { if (shown === role && last !== role) setLast(role); }, [shown, role, last]);
   const near = [...new Set([role, neighbour(1).bindingRole, neighbour(-1).bindingRole])];
-  const kept = [...new Set([shown, ...near])], wanted = shown === role ? near : [role];
+  const kept = [...new Set([shown, ...near])], wanted = drawn.has(role) ? near : [role];
   const loading = !pdfs[role] && !error;
   const current = documents[shown], marks = current?.history[current.position] ?? [];
   const marksOf = (key: string) => { const document = documents[key]; return document?.history[document.position] ?? []; };
@@ -398,16 +540,21 @@ function AuthoritiesHighlightEditor({ product, choices: initialChoices, host, oc
   const opening = useRef(new Map<string, AbortController>());
   const wantedKey = JSON.stringify(wanted), keptKey = JSON.stringify(kept);
   useEffect(() => {
-    for (const choice of choices) {
+    const startChoice = (choice: Choice) => {
       const key = choice.bindingRole;
-      if (!wanted.includes(key) || opening.current.has(key)) continue;
+      if (opening.current.has(key)) return;
       const abort = new AbortController(); opening.current.set(key, abort);
       void open(choice, abort.signal).catch(cause => {
         if (abort.signal.aborted) return;
         opening.current.delete(key);
         if (key === currentRole()) setError(errorMessage(cause));
       });
-    }
+    };
+    const pending = choices.filter(choice => wanted.includes(choice.bindingRole) && !opening.current.has(choice.bindingRole));
+    for (const choice of pending) if (choice.bindingRole === role) startChoice(choice);
+    const warmTimer = setTimeout(() => {
+      for (const choice of pending) if (choice.bindingRole !== role) startChoice(choice);
+    });
     const timer = setTimeout(() => {
       const closed = [...opening.current.keys()].filter(key => !kept.includes(key));
       if (!closed.length) return;
@@ -415,7 +562,7 @@ function AuthoritiesHighlightEditor({ product, choices: initialChoices, host, oc
       const drop = <T,>(values: Record<string, T>) => Object.fromEntries(Object.entries(values).filter(([key]) => !closed.includes(key)));
       setPdfs(drop); setDrawn(values => new Set([...values].filter(key => !closed.includes(key))));
     });
-    return () => clearTimeout(timer);
+    return () => { clearTimeout(warmTimer); clearTimeout(timer); };
   }, [wantedKey, keptKey]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => () => { for (const abort of opening.current.values()) abort.abort(); }, []);
   const loadRecognizedText = useCallback(async (page: number, signal: AbortSignal) => {
@@ -464,88 +611,19 @@ function AuthoritiesHighlightEditor({ product, choices: initialChoices, host, oc
   return <>
     <Modal open onClose={close} ariaLabel="Highlights" size="2xl"
       className="h-[calc(100dvh-2rem)] max-w-[96rem]" bodyClassName="p-2">
-      <div className="flex min-h-0 flex-1 flex-col" onKeyDown={event=>{
-        const input=event.target instanceof Element && event.target.closest('input,textarea,select,[contenteditable=true]');
-        const arrow=event.key==='ArrowLeft'?-1:event.key==='ArrowRight'?1:0;
-        if(input || arrow && (event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) || (arrow ? saving||choices.length<2 : disabled)) return;
-        if(arrow) {event.preventDefault();go(arrow);}
-        else if((event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==='z') {
-          event.preventDefault();event.stopPropagation();if(event.shiftKey)redo();else undo();
-        } else if((event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==='y') {event.preventDefault();redo();}
-        else if((event.key==='Delete'||event.key==='Backspace')&&selectedId) {event.preventDefault();remove(selectedId);}
-        else if(event.key==='Escape'&&selectedId) {event.preventDefault();event.stopPropagation();setSelectedId(null);}
-      }}>
+      <div className="flex min-h-0 flex-1 flex-col" onKeyDown={event => handleHighlightKeyDown(event, {
+        saving, disabled, choiceCount: choices.length, selectedId, go, undo, redo, remove, clearSelection: () => setSelectedId(null),
+      })}>
         <div className="grid min-h-0 flex-1 grid-cols-1 grid-rows-[minmax(16rem,1fr)_minmax(8rem,.45fr)] md:grid-cols-[minmax(0,1fr)_19rem] md:grid-rows-1">
-          <div className="relative flex min-h-0 min-w-0 overflow-hidden rounded-lg border border-gray-300 bg-gray-100 md:mr-3">
-            {/* In the sources' order whichever is shown: moving a PDF's node restyles its every text run. */}
-            {choices.map(choice => choice.bindingRole).filter(key => kept.includes(key) && pdfs[key]).map(key => { const pdf = pdfs[key], on = key === role;
-              const draw = () => setDrawn(values => values.has(key) ? values : new Set(values).add(key));
-              // Stacked rather than hidden: hiding a PDF, or making it inert, restyles every text run on its pages.
-              return <div key={key} className={cn('absolute inset-0 flex', key === shown && 'z-10')}>
-                <PdfView doc={null} bytes={pdf.bytes} rounded={false} ariaLabel="Authority PDF editor" hidden={key !== shown}
-                  pageLabels={sourcePageLabels(base, key)} loadRecognizedText={on && host.readSourceText ? loadRecognizedText : undefined}
-                  onRendered={() => { if (on) flushSync(draw); else draw(); }} onUnavailable={draw}
-                  annotationEditor={{marks:marksOf(key),tool,selectedId:on ? selectedId : null,focus:on ? focus : undefined,
-                    // The source left on screen while the next one draws takes no edits; one out of sight
-                    // keeps its state, so showing it changes nothing on its pages.
-                    highlightSelection,disabled: disabled || key === shown && !on,
-                    onSelect:setSelectedId,onCreate:(fragments,text)=>{
-                      const merged=mergeHighlight(marksOf(key),fragments,text);
-                      if(merged.next)edit(() => merged.next!);
-                      setSelectedId(merged.select);
-                    }}} /></div>; })}
-            {!pdfs[shown] && <div className="grid min-h-48 flex-1 place-items-center bg-gray-100 text-sm text-gray-600" role="status">{!loading && 'PDF unavailable'}</div>}
-          </div>
-          <aside aria-label="Highlights" aria-busy={shown !== role} className="flex min-h-0 flex-col overflow-hidden rounded-lg border border-gray-300">
-            <div className="flex items-center justify-between gap-2 px-3 pt-2">
-              <h2 className="text-sm font-semibold">Highlights <span className="font-normal text-gray-500">{count ?? ''}</span></h2>
-              <Button type="button" variant="ghost" size="icon-sm" aria-label="Close highlights" disabled={saving||dirty} onClick={close}><X /></Button>
-            </div>
-        <div className="flex shrink-0 flex-col gap-3 p-3">
-          <div className="flex min-w-0 items-center gap-1">
-            <Button type="button" variant="outline" size="icon-sm" className="shrink-0 border-gray-400" disabled={saving||choices.length<2} onClick={()=>go(-1)} title={`Previous: ${neighbour(-1).title}`} aria-label={`Previous authority: ${neighbour(-1).title}`}><ChevronLeft /></Button>
-            {/* The height of the arrows beside it, its chevron in room of its own so no title runs under it. */}
-            <span className="relative min-w-0 flex-1">
-              <select aria-label="Authority PDF" value={role} disabled={saving} onChange={event=>startTransition(()=>setRole(event.target.value))}
-                className="h-8 w-full min-w-0 appearance-none truncate rounded-md border border-gray-400 bg-white pl-2 pr-7 text-sm">
-                {choices.map(choice=><option key={choice.bindingRole} value={choice.bindingRole}>{choice.title}</option>)}</select>
-              <ChevronDown aria-hidden className="pointer-events-none absolute right-2 top-2 size-4 text-gray-700" /></span>
-            <Button type="button" variant="outline" size="icon-sm" className="shrink-0 border-gray-400" disabled={saving||choices.length<2} onClick={()=>go(1)} title={`Next: ${neighbour(1).title}`} aria-label={`Next authority: ${neighbour(1).title}`}><ChevronRight /></Button>
-          </div>
-          {/* Three equal cells, so the tools never wrap onto a second row. */}
-          <div role="group" aria-label="Highlight tool" className="grid grid-cols-3 gap-1">
-            {([{value:'select',label:'Select',short:'Select',Icon:MousePointer2},{value:'highlight',label:'Highlight text',short:'Highlight',Icon:Highlighter},
-              {value:'draw',label:'Draw highlight',short:'Draw',Icon:Pencil}] as const).map(({value,label,short,Icon})=><Button key={value} type="button"
-                variant={tool===value?'default':'ghost'} aria-pressed={tool===value} aria-label={label} title={label} disabled={!current} onPointerDown={event=>{if(value==='highlight')event.preventDefault();}}
-                onClick={()=>{setTool(value);if(value==='highlight')setHighlightSelection(n=>n+1);}} className="h-8 min-w-0 gap-1 px-1.5 text-xs"><Icon /><span className="truncate">{short}</span></Button>)}
-          </div>
-          <div className="flex items-center gap-1">
-            <Button type="button" variant="outline" size="icon-sm" className="border-gray-400" aria-label="Delete selected highlight" disabled={disabled||!selectedId} onClick={()=>selectedId&&remove(selectedId)}><Trash2 /></Button>
-            <Button type="button" variant="outline" size="icon-sm" className="border-gray-400" aria-label="Undo" disabled={!current?.position} onClick={undo}><Undo2 /></Button>
-            <Button type="button" variant="outline" size="icon-sm" className="border-gray-400" aria-label="Redo" disabled={!current||current.position>=current.history.length-1} onClick={redo}><Redo2 /></Button>
-          </div>
-        </div>
-            <div className="min-h-0 flex-1 overflow-y-auto p-2">
-            <ul className="space-y-1">{inReadingOrder(marks).map(mark=><li key={mark.id}
-              ref={node=>{if(node)cardRefs.current.set(mark.id,node);else cardRefs.current.delete(mark.id);}}
-              className={cn('flex rounded-md border',mark.id===selectedId?'border-accent-700 bg-accent-50':'border-gray-200 bg-white hover:border-gray-400')}>
-              <button type="button" aria-pressed={mark.id===selectedId} className="min-w-0 flex-1 px-2.5 py-2 text-left outline-none focus-visible:ring-2 focus-visible:ring-accent-600" onClick={()=>{setSelectedId(mark.id);setFocus({id:mark.id,request:++focusRequests.current});}}>
-                <span className="flex items-baseline justify-between gap-2 text-sm font-medium text-gray-950">{mark.label}<span className="shrink-0 text-xs font-normal text-gray-500">p {mark.fragments.map(f=>f.pageNumber).join(", ")}</span></span>
-                {mark.excerpt && <span className="mt-0.5 line-clamp-2 text-xs leading-5 text-gray-600">{mark.excerpt}</span>}
-              </button>
-              <Button type="button" variant="ghost" size="icon-sm" className="m-1 shrink-0" aria-label={`Delete ${mark.label}`} onClick={()=>remove(mark.id)}><Trash2 /></Button>
-            </li>)}</ul>
-            {current?.review === 'preparing' ? <p role="status" className="px-1 py-4 text-sm text-gray-500">Preparing highlights</p>
-              : !visibleError && !marks.length && current && <p className="px-1 py-4 text-sm text-gray-500">No highlights. Select text or draw on the PDF to add one.</p>}
-            </div>
-            {/* What belongs to one source sits under its marks, so it comes and goes without moving them. */}
-            {shownRecognition && <div className="shrink-0 border-t border-gray-200 px-3 py-2">
-              <SourceOcrProgress status={shownRecognition} ocr={ocr} /></div>}
-            {(visibleError || saving) && <p role={visibleError?'alert':'status'} className="shrink-0 border-t border-gray-200 px-3 py-2 text-sm text-gray-600">
-              {visibleError || 'Saving…'}
-              {error && dirty && <Button disabled={saving} onClick={()=>void save()}>Retry</Button>}
-            </p>}
-          </aside>
+          <HighlightEditorPdfs base={base} host={host} choices={choices} kept={kept} pdfs={pdfs} role={role} shown={shown}
+            tool={tool} selectedId={selectedId} focus={focus} highlightSelection={highlightSelection} disabled={disabled}
+            loading={loading} marksOf={marksOf} loadRecognizedText={loadRecognizedText} setDrawn={setDrawn}
+            setSelectedId={setSelectedId} edit={edit} />
+          <HighlightsSidebar role={role} choices={choices} saving={saving} disabled={disabled} tool={tool} current={current}
+            selectedId={selectedId} marks={marks} count={count} shown={shown} shownRecognition={shownRecognition}
+            visibleError={visibleError} error={error} dirty={dirty} ocr={ocr} cardRefs={cardRefs} focusRequests={focusRequests}
+            neighbour={neighbour} setRole={setRole} go={go} setTool={setTool} setHighlightSelection={setHighlightSelection}
+            undo={undo} redo={redo} remove={remove} setSelectedId={setSelectedId} setFocus={setFocus} close={close} save={save} />
         </div>
       </div>
     </Modal>

@@ -58,7 +58,7 @@ export default tseslint.config(
                 },
             ],
             "react-hooks/exhaustive-deps": "error",
-            "complexity": ["warn", 25],
+            "complexity": ["error", 25],
             "@typescript-eslint/no-floating-promises": "error",
         },
     },
