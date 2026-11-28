@@ -18,7 +18,7 @@ import { openPdfAhead } from "@/app/components/shared/views/PdfCanvas";
 import { scannedPdfs, useSourceOcr } from "./sourceOcr";
 import type { AuthoritiesBookSlot, AuthoritiesFile, AuthoritiesHost, AuthoritiesSourceIssue } from "./host";
 import type { AuthoritiesAction, AuthoritiesBuildReceipt, AuthoritiesBuildSettings, AuthoritiesProduct,
-  AuthoritiesDiscrepancy, AuthoritiesDiscrepancyRequest, AuthorityIdentity, AuthorityOccurrence } from "./types";
+  AuthoritiesDiscrepancy, AuthoritiesDiscrepancyRequest, AuthorityIdentity } from "./types";
 import { authorityProcedure } from "../../../../shared/authorities-order.mjs";
 import { canonicalJson } from "../../../../shared/canonical-json.mjs";
 import { AuthoritiesHighlights } from "./AuthoritiesHighlightEditor";
@@ -27,18 +27,16 @@ import { useSourceCopies } from "./sourceCopies";
 import { useSourceGathering, type GatherWork } from "./useSourceGathering";
 import { AutomaticStart, DraftsPanel, Loading, ManualStart, Status } from "./WorkspaceStart";
 import {
-  allFindings, authorityName, bookPreferences, changedSettings, discrepancyKey, draftMode, errorText, FRAME,
-  lastDraftKey, loadPreferences, metadata, missingSources, NO_SOURCE_ISSUES, NO_TABS, orderedOccurrences,
-  PREFERENCES, relinkable, sourceIssueKey, STEP_PROGRESS, STEPS, TABS,
-  type Step, type WorkspaceTab,
+  activeStep, allFindings, authorityName, bookPreferences, changedSettings, discrepancyKey, draftMode, errorText, FRAME,
+  lastDraftKey, loadPreferences, metadata, missingSources, nextViewedStep, NO_SOURCE_ISSUES, NO_TABS,
+  orderedOccurrences, PREFERENCES, previewEdit, reachedStep, relinkable, sourceIssueKey, spanOverlap, STEP_PROGRESS,
+  STEPS, TABS, type Step, type ViewedStep, type WorkspaceTab,
 } from "./workspaceHelpers";
 import { NO_DIALOG, WorkspaceModals, type AuthoritiesDocumentPickerProps, type Dialog, type LibraryPicker,
   type PendingImport, type SourcePreview } from "./WorkspaceModals";
 export type { AuthoritiesDocumentPickerProps };
 
 type UndoStep = { undo: AuthoritiesAction[]; redo: AuthoritiesAction[]; target: string; from?: string };
-const overlap = (a: { start: number; end: number }, b: { start: number; end: number }) =>
-  Math.max(0, Math.min(a.end, b.end) - Math.max(a.start, b.start));
 function undoStep(before: AuthoritiesProduct, after: AuthoritiesProduct, action: AuthoritiesAction): UndoStep | null {
   const occurrenceId = "occurrenceId" in action ? action.occurrenceId : "";
   const was = occurrenceId ? before.state.occurrences[occurrenceId] : undefined;
@@ -62,75 +60,11 @@ function undoStep(before: AuthoritiesProduct, after: AuthoritiesProduct, action:
     ...unit.occurrenceIds.flatMap((id): AuthoritiesAction[] => {
       const other = before.state.occurrences[id];
       if (id === occurrenceId || !other || after.state.occurrences[id]) return [];
-      const piece = pieces.find((item) => overlap(item, other));
+      const piece = pieces.find((item) => spanOverlap(item, other));
       return [piece ? { type: "set-citation-range", occurrenceId: piece.id, start: other.start, end: other.end }
         : { type: "add-occurrence", unitId: unit.id, start: other.start, end: other.end }];
     }),
     { type: "set-pinpoints", occurrenceId, pinpoints: pinpointEdit(placedPins(was)), manual: !!was.pinpointManual }]);
-}
-
-function previewEdit(product: AuthoritiesProduct, action: AuthoritiesAction): AuthoritiesProduct | null {
-  const state = product.state, occurrences = { ...state.occurrences };
-  if (action.type === "set-settings" && action.settings.sourceMode === undefined)
-    return { ...product, state: { ...state, settings: { ...state.settings, ...action.settings } } };
-  if (action.type === "set-document-output") return { ...product, state: { ...state, insertIntoDocument: action.enabled } };
-  if (action.type === "set-output-mode") return { ...product, state: { ...state, outputMode: action.outputMode } };
-  if (action.type === "set-authority-excerpt") {
-    const authority = state.authorities[action.authorityId];
-    return authority ? { ...product, state: { ...state, authorities: { ...state.authorities,
-      [authority.id]: { ...authority, excerpt: action.excerpt } } } } : null;
-  }
-  const item = "occurrenceId" in action ? occurrences[action.occurrenceId] : undefined;
-  const unitId = action.type === "add-occurrence" ? action.unitId : action.type === "restore-occurrence"
-    ? state.dismissedOccurrences?.[action.occurrenceId]?.occurrence.unitId : item?.unitId;
-  const unit = state.units.find(({ id }) => id === unitId);
-  if (!unit || action.type !== "add-occurrence" && action.type !== "restore-occurrence" && !item) return null;
-  let ids = [...unit.occurrenceIds], dismissed = state.dismissedOccurrences;
-  const cite = (rawStart: number, rawEnd: number, base?: AuthorityOccurrence): AuthorityOccurrence => {
-    let start = rawStart, end = rawEnd;
-    while (start < end && /\s/u.test(unit.text[start])) start += 1;
-    while (end > start && /\s/u.test(unit.text[end - 1])) end -= 1;
-    const span = { start, end, text: unit.text.slice(start, end) };
-    return { kind: "other", citation: span.text, authorityId: null, reference: null, evidenceIds: [], reviewed: true,
-      sourceTextSha256: ids.map((id) => occurrences[id]?.sourceTextSha256).find(Boolean) ?? "", pinpointSpan: null,
-      pinpoints: [], ...base, id: base?.id ?? `${unit.id}:manual:${start}:${end}`, unitId: unit.id, ...span,
-      localOrdinal: start, authoritySpan: span, coreSpan: span };
-  };
-  const put = (...items: AuthorityOccurrence[]) => items.forEach((next) => { occurrences[next.id] = next; ids.push(next.id); });
-  const drop = (...gone: string[]) => { gone.forEach((id) => delete occurrences[id]); ids = ids.filter((id) => !gone.includes(id)); };
-  if (action.type === "add-occurrence") put(cite(action.start, action.end));
-  else if (action.type === "set-citation-range") {
-    const next = cite(action.start, action.end, item);
-    for (const id of ids) {
-      const other = occurrences[id];
-      if (id === item!.id || !other || !overlap(other, next)) continue;
-      drop(id);
-      for (const [start, end] of [[other.start, next.start], [next.end, other.end]])
-        if (start < end && unit.text.slice(start, end).trim()) put(cite(start, end, { ...other, id: `${other.id}:${start}` }));
-    }
-    occurrences[next.id] = next;
-  } else if (action.type === "remove-occurrence") {
-    drop(item!.id); dismissed = { ...dismissed, [item!.id]: { occurrence: item!, authority: null } };
-  } else if (action.type === "restore-occurrence") {
-    const saved = dismissed?.[action.occurrenceId];
-    if (!saved) return null;
-    put(saved.occurrence); dismissed = { ...dismissed }; delete dismissed[action.occurrenceId];
-  } else if (action.type === "set-pinpoints") {
-    const known = action.pinpoints.map(({ start, end, kind }) => {
-      const pin = item!.pinpoints.find((other) => other.start === start && other.end === end);
-      return pin ? { ...pin, kind: kind ?? pin.kind } : { kind: kind ?? "", text: unit.text.slice(start, end), start, end };
-    }).sort((a, b) => a.start! - b.start!);
-    const span = known.length ? { start: known[0].start!, end: known.at(-1)!.end! } : null;
-    const { pinpointManual: _m, ...base } = item!;
-    occurrences[item!.id] = { ...base, pinpoints: known, ...(action.manual !== false && { pinpointManual: true as const }),
-      pinpointSpan: span && { ...span, text: unit.text.slice(span.start, span.end) } };
-  } else if (action.type === "set-reference") {
-    occurrences[item!.id] = { ...item!, kind: "reference", reference: action.reference,
-      authorityId: action.reference?.targetAuthorityId ?? null };
-  } else return null;
-  const units = state.units.map((u) => u.id === unit.id
-    ? { ...u, occurrenceIds: ids.sort((a, b) => occurrences[a].start - occurrences[b].start) } : u);
-  return { ...product, state: { ...state, units, occurrences, dismissedOccurrences: dismissed } };
 }
 
 const NO_WORK: GatherWork = { kind: "idle" };
@@ -202,7 +136,7 @@ export function AuthoritiesWorkspace({ host, headerActions, onDraftChange, initi
     (trigger.isConnected && !trigger.matches(":disabled") ? trigger : citationsPanel.current)?.focus({ preventScroll: true });
   }, [findingId]);
   const revealFinding = useCallback((node: HTMLDivElement | null) => node?.scrollIntoView?.({ block: "nearest" }), []);
-  const [viewedStep, setViewedStep] = useState<{ key: string; value: Step }>();
+  const [viewedStep, setViewedStep] = useState<ViewedStep>();
   const ocr = useSourceOcr(host, draft?.id), resetOcr = ocr.reset;
   const [wordToPdf, setWordToPdf] = useState<{ host: AuthoritiesHost; value: boolean }>();
   const wordBrief = draft?.state.import.kind === "document" && draft.state.import.fileType === "docx";
@@ -237,11 +171,12 @@ export function AuthoritiesWorkspace({ host, headerActions, onDraftChange, initi
   const adopt = useCallback((next?: AuthoritiesProduct, navigate = false, preserveTab = false) => {
     const current = draftRef.current;
     if (!navigate && (!next || current?.id !== next.id || next.revision < current.revision)) return false;
+    setViewedStep((prev) => nextViewedStep(prev, current, next, navigate));
     if (navigate) {
       saving.current = [];
       history.current = { done: [], undone: [] };
       reviewRequest.current?.abort(); reviewRequest.current = null; setReview(undefined);
-      setFindingId(""); setViewedStep(undefined);
+      setFindingId("");
       const running = latestWork.current;
       if (running.kind === "searching") running.request.abort();
       resetOcr();
@@ -249,8 +184,6 @@ export function AuthoritiesWorkspace({ host, headerActions, onDraftChange, initi
       setSelectedId(orderedOccurrences(next)[0]?.id ?? "");
       setFailure(undefined); setMessage("");
       setBuildLinks(undefined);
-    } else if (current && next && current.id === next.id && current.state.stage !== next.state.stage) {
-      setViewedStep((prev) => prev?.key === `${next.id}:${next.state.stage}` ? prev : undefined);
     }
     draftRef.current = next; setDraft(next);
     setPreview(next && saving.current.length ? applyPending(next) : undefined);
@@ -396,10 +329,9 @@ export function AuthoritiesWorkspace({ host, headerActions, onDraftChange, initi
   const authorityPlan = useMemo(() => draft ? authorityProcedure(draft.state) : [], [draft]);
   const missingPdfs = useMemo(() => draft ? missingSources(draft, sourceIssues, authorityPlan) : [],
     [draft, sourceIssues, authorityPlan]);
-  const reached = draft?.state.stage ?? (draft && Object.keys(draft.outputs).length ? "build"
-    : draft?.state.import.kind === "manual" ? "sources" : "citations");
+  const reached = reachedStep(draft);
   const stepKey = `${draft?.id}:${reached}`;
-  const stage = app?.embedded?.stage ?? (viewedStep?.key === stepKey ? viewedStep.value : reached);
+  const stage = activeStep(draft, viewedStep, app?.embedded?.stage);
 
   const gather = useSourceGathering({
     host, draft, draftRef, settled, citationKey, stage, busy, projectId, manualTitle, preferences,
@@ -756,8 +688,8 @@ export function AuthoritiesWorkspace({ host, headerActions, onDraftChange, initi
       draft.state.settings[key as keyof typeof fixed] !== value)) act({ type: "set-settings", settings: fixed });
   }, [draft?.id, draft?.state.settings.sourceMode, draft?.state.settings.scannedPdfPolicy, busy, app?.sourceSettings]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const reviewable = !!draft && tab !== "drafts" && draft.state.import.kind === "document";
-  const reviewing = reviewable && stage === "citations", citationsVisible = reviewing && !findingId;
+  const reviewable = !!draft && draft.state.import.kind === "document";
+  const reviewing = reviewable && stage === "citations", citationsVisible = reviewing && !findingId && tab !== "drafts";
   const [reviewed, setReviewed] = useState("");
   useEffect(() => { if (reviewing && draft && reviewed !== draft.id) setReviewed(draft.id); }, [reviewing, draft, reviewed]);
 
@@ -804,27 +736,14 @@ export function AuthoritiesWorkspace({ host, headerActions, onDraftChange, initi
           aria-labelledby={`authorities-panel-tab-${TABS.findIndex(({ value }) => value === tab)}`}>
           {loading || (!requested &&
             !!localStorage.getItem(lastDraftKey(projectId, host.mode)) &&
-            restoredScope !== (projectId ?? "local")) ? <Loading /> : tab === "drafts"
-            ? <DraftsPanel drafts={drafts} loading={draftsLoading} busy={busy}
+            restoredScope !== (projectId ?? "local")) ? <Loading /> : <>
+            {tab === "drafts" && <DraftsPanel drafts={drafts} loading={draftsLoading} busy={busy}
                 onOpen={(id) => void run(() => host.drafts.get<AuthoritiesProduct["state"]>(id), (next) => {
                   adopt(next, true);
-                }, "", working("Opening draft"))} />
-            : !draft
-              ? tab === "manual"
-                ? <ManualStart title={manualTitle} busy={busy} onTitle={setManualTitle}
-                    preferences={bookPreferences(preferences)} onPreferences={setPreferences}
-                    jurisdictionOrder={jurisdictionOrder}
-                    onPick={host.pickFiles ? () => void pickFiles(true, "pdf", gather.appendManual) : undefined}
-                    onLibrary={attachLibraryAvailable ? () => setDialog({ kind: "library", target: { kind: "manual" } }) : undefined}
-                    sourceLabel={sourceLabel}
-                    onFiles={(files) => gather.appendManual(files.map((file) => ({ file })))} />
-                : <AutomaticStart busy={busy}
-                    onPick={host.pickFiles ? () => void pickFiles(false, "source",
-                      (files) => queueFile(files[0])) : undefined}
-                    onFile={(file) => queueFile(file && { file })}
-                    onLibrary={libraryAvailable ? () => setDialog({ kind: "library", target: { kind: "import" } }) : undefined}
-                    sourceLabel={sourceLabel} />
-              : <>
+                }, "", working("Opening draft"))} />}
+            {draft
+              ? <div hidden={tab === "drafts"} inert={tab === "drafts" || undefined}
+                  className={tab === "drafts" ? "hidden" : undefined}>
                   {app?.embedded ? <div className="flex min-h-9 items-center justify-end gap-3">{stepActions}</div>
                     : <TabList value={stage} onValueChange={viewStep} options={steps}
                         ariaLabel="Book steps" variant="subtab" panelId="authorities-step"
@@ -886,7 +805,23 @@ export function AuthoritiesWorkspace({ host, headerActions, onDraftChange, initi
                         onUndo={host.resolveDiscrepancy ? (finding, done) => resolveDiscrepancy(finding, "reopen", done) : undefined}
                         onDone={() => setFindingId("")} /></div>}
                   </div>
-                </>}
+                </div>
+              : tab === "drafts" ? null
+              : tab === "manual"
+                ? <ManualStart title={manualTitle} busy={busy} onTitle={setManualTitle}
+                    preferences={bookPreferences(preferences)} onPreferences={setPreferences}
+                    jurisdictionOrder={jurisdictionOrder}
+                    onPick={host.pickFiles ? () => void pickFiles(true, "pdf", gather.appendManual) : undefined}
+                    onLibrary={attachLibraryAvailable ? () => setDialog({ kind: "library", target: { kind: "manual" } }) : undefined}
+                    sourceLabel={sourceLabel}
+                    onFiles={(files) => gather.appendManual(files.map((file) => ({ file })))} />
+                : <AutomaticStart busy={busy}
+                    onPick={host.pickFiles ? () => void pickFiles(false, "source",
+                      (files) => queueFile(files[0])) : undefined}
+                    onFile={(file) => queueFile(file && { file })}
+                    onLibrary={libraryAvailable ? () => setDialog({ kind: "library", target: { kind: "import" } }) : undefined}
+                    sourceLabel={sourceLabel} />}
+          </>}
         </div>
       </main>
       <WorkspaceModals host={host} draft={draft} draftRef={draftRef} dialog={dialog} closeDialog={closeDialog}
