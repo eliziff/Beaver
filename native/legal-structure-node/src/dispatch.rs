@@ -133,10 +133,10 @@ impl StoreDocument {
     }
 }
 
-#[cfg(feature = "stores")]
+#[cfg(all(feature = "stores", feature = "journals"))]
 use legal_structure_stores::journal_store as journal;
 
-#[cfg(feature = "stores")]
+#[cfg(all(feature = "stores", feature = "journals"))]
 /// A journal article as JavaScript is given it: its fields and its document.
 #[derive(Serialize)]
 #[cfg_attr(feature = "binding-types", derive(ts_rs::TS))]
@@ -165,10 +165,10 @@ pub(crate) struct ForeignCase {
     native: Handle,
 }
 
-#[cfg(feature = "stores")]
+#[cfg(all(feature = "stores", feature = "courtlistener"))]
 use legal_structure_stores::courtlistener as court_listener;
 
-#[cfg(feature = "stores")]
+#[cfg(all(feature = "stores", feature = "courtlistener"))]
 /// One opinion of a CourtListener case: its id, type, author, page and PDF, and its document where CourtListener holds a
 /// rendition of it.
 #[derive(Serialize)]
@@ -183,7 +183,7 @@ pub(crate) struct CourtListenerOpinion {
     native: Option<Handle>,
 }
 
-#[cfg(feature = "stores")]
+#[cfg(all(feature = "stores", feature = "courtlistener"))]
 /// A CourtListener case: its cluster's id, name and date, its page, its one PDF, its citations as printed, its opinions.
 #[derive(Serialize)]
 #[cfg_attr(feature = "binding-types", derive(ts_rs::TS), ts(rename = "CourtListenerCase"))]
@@ -198,7 +198,7 @@ pub(crate) struct CourtListenerCase {
     opinions: Vec<CourtListenerOpinion>,
 }
 
-#[cfg(feature = "stores")]
+#[cfg(all(feature = "stores", feature = "courtlistener"))]
 /// The page CourtListener prints for a case (courtlistener_page.rs), modelled from its opinions' records: their
 /// renditions, the case's fields, each author's full name and whether its text was read from a scan.
 fn court_listener_page(opinions: &[court_listener::Opinion]) -> Option<(legal_structure_features::CourtListenerPage, Vec<u64>)> {
@@ -229,7 +229,7 @@ fn court_listener_page(opinions: &[court_listener::Opinion]) -> Option<(legal_st
     Some((CourtListenerPage::new(&cluster), printed))
 }
 
-#[cfg(feature = "stores")]
+#[cfg(all(feature = "stores", feature = "courtlistener"))]
 fn court_listener_case(access: &court_listener::Access, id: u64, opinion: Option<u64>) -> Result<Option<CourtListenerCase>, http::Error> {
     let Some(mut case) = court_listener::case(access, id, opinion)? else { return Ok(None) };
     // One page for the case, every opinion's quotations linked on it, and the case's opinions to locate them in: read
@@ -1148,32 +1148,32 @@ operations! { progress;
         http::outcome(foreign_case(&text, only.as_deref(), saved.as_deref()))?
     }
     /// The one CourtListener case a US reporter citation in `text` names: the bulk store's, else its citation lookup's.
-    #[cfg(feature = "stores")]
+    #[cfg(all(feature = "stores", feature = "courtlistener"))]
     off "courtlistenerCluster" (access: court_listener::Access, text: String) -> Outcome<Option<u64>> {
         http::outcome(court_listener::cluster_of(&access, &text))?
     }
     /// A CourtListener case with its opinions (`opinion` alone where given), each read whole: the bulk store's, else
     /// the API's.
-    #[cfg(feature = "stores")]
+    #[cfg(all(feature = "stores", feature = "courtlistener"))]
     off "courtlistenerCase" (access: court_listener::Access, cluster: u64, opinion: Option<u64>) -> Outcome<Option<CourtListenerCase>> {
         http::outcome(court_listener_case(&access, cluster, opinion))?
     }
     /// The CourtListener cases a search finds: the bulk store's, else CourtListener's search.
-    #[cfg(feature = "stores")]
+    #[cfg(all(feature = "stores", feature = "courtlistener"))]
     off "courtlistenerSearch" (access: court_listener::Access, search: court_listener::Search) -> Outcome<Vec<court_listener::Hit>> {
         http::outcome(court_listener::search(&access, &search))?
     }
     /// The PDF a Decisia decision's page offers, its index asked for; null where none could be had.
     off "decisiaPdf" (page: String) -> Option<legal_structure_features::VerifiedPdf> { legal_structure_features::decisia_pdf(&page) }
     /// The journals database's path: as configured, else the shared one, else the one the search index was built from.
-    #[cfg(feature = "stores")]
+    #[cfg(all(feature = "stores", feature = "journals"))]
     now "journalPath" (stores: journal::JournalStores) -> String { journal::database_path(&stores)?.to_string_lossy().into_owned() }
     /// The journal articles answering a search, at most 25.
-    #[cfg(feature = "stores")]
+    #[cfg(all(feature = "stores", feature = "journals"))]
     now "journalSearch" (stores: journal::JournalStores, search: journal::Search) -> Vec<journal::Hit> { journal::search(&stores, &search)? }
     /// The article an identifier (its number, citation or name) names, with its document; null where no one article
     /// with a public text and address answers.
-    #[cfg(feature = "stores")]
+    #[cfg(all(feature = "stores", feature = "journals"))]
     off "journalDocument" (stores: journal::JournalStores, identifier: String) -> Option<JournalDocument> {
         journal::document(&stores, &identifier, |source| {
             let filename = source.package.map(|package| package.to_string_lossy().into_owned());
@@ -1182,15 +1182,15 @@ operations! { progress;
         })?.map(|(article, native)| JournalDocument { article, native: Handle(native) })
     }
     /// The number of the article a citation (or one of its other forms) names; null where none, or several.
-    #[cfg(feature = "stores")]
+    #[cfg(all(feature = "stores", feature = "journals"))]
     now "journalNamed" (stores: journal::JournalStores, texts: Vec<String>) -> Option<i64> { journal::named(&stores, &texts)? }
     /// An article's PDF opened at a printed page; null where its page map lacks the page.
-    #[cfg(feature = "stores")]
+    #[cfg(all(feature = "stores", feature = "journals"))]
     now "journalPageLink" (stores: journal::JournalStores, identity: String, page: String) -> Option<String> {
         journal::page_link(&stores, &identity, &page)?
     }
     /// Closes the journal files and forgets what was read of them.
-    #[cfg(feature = "stores")]
+    #[cfg(all(feature = "stores", feature = "journals"))]
     now "journalForget" () -> () { journal::forget() }
     /// The document a record A2AJ's API answered with holds, read and derived as a store's row is; null for a record
     /// without a text or a citation.
@@ -1233,7 +1233,7 @@ operations! { progress;
     }
     /// The decisions citing a decision and what they and journal authors say it stands for, from the graph beside
     /// the A2AJ store at `store` (which gives the decision's keys); null where no graph is built.
-    #[cfg(feature = "stores")]
+    #[cfg(all(feature = "stores", feature = "citator-graph"))]
     now "citatorNoteUp" (store: PathBuf, request: legal_structure_stores::citator_graph::NoteUpRequest)
         -> Option<legal_structure_stores::citator_graph::NoteUp> {
         let mut request = request;
@@ -1241,7 +1241,7 @@ operations! { progress;
         legal_structure_stores::citator_graph::note_up(&store, &request).map_err(|error| error.to_string())?
     }
     /// How much each citation is cited, by the graph beside the store at `store`; null where none is built.
-    #[cfg(feature = "stores")]
+    #[cfg(all(feature = "stores", feature = "citator-graph"))]
     now "citatorMetrics" (store: PathBuf, citations: Vec<String>) -> Option<Vec<Option<legal_structure_stores::citator_graph::AuthorityMetric>>> {
         legal_structure_stores::citator_graph::authority_metrics(&store, &citations).map_err(|error| error.to_string())?
     }
