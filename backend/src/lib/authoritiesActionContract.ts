@@ -149,11 +149,16 @@ function cover(value: unknown): AuthoritiesCover {
 
 export function decodeAuthoritiesUserAction(value: unknown): AuthoritiesUserAction {
   const item = object(value), type = text(item.type, 60);
+  if (type === "remove-authority" || type === "use-named-case" || type === "keep-cited-case" || type === "clear-authority-source")
+    return { type, authorityId: text(item.authorityId) };
+  if (type === "merge-occurrence" || type === "remove-occurrence" || type === "restore-occurrence" || type === "clear-pinpoint")
+    return { type, occurrenceId: text(item.occurrenceId) };
+  if (type === "set-authority-span" || type === "set-citation-range" || type === "set-pinpoint-span")
+    return { type, occurrenceId: text(item.occurrenceId), start: integer(item.start), end: integer(item.end, 1) };
   switch (type) {
     case "add-authority": {
       if (item.authority !== undefined) return bad();
-      return { type, kind: choice(item.kind, authorityKinds),
-        citation: text(item.citation, 2_000),
+      return { type, kind: choice(item.kind, authorityKinds), citation: text(item.citation, 2_000),
         ...(item.name !== undefined && { name: nullableText(item.name, 2_000) }) };
     }
     case "set-stage": return { type, stage: choice(item.stage, AUTHORITIES_ACTION_CHOICES.stage) };
@@ -175,30 +180,14 @@ export function decodeAuthoritiesUserAction(value: unknown): AuthoritiesUserActi
         excluded: bool(item.excluded) };
     }
     case "edit-authority": return { type, authorityId: text(item.authorityId),
-      kind: choice(item.kind, authorityKinds), citation: text(item.citation, 2_000),
-      name: nullableText(item.name, 2_000) };
-    case "rename-authority": return { type, authorityId: text(item.authorityId),
-      displayName: nullableText(item.displayName, 2_000) };
-    case "set-authority-tab-label": return { type, authorityId: text(item.authorityId),
-      label: item.label === null ? null : plain(item.label, 100) };
-    case "set-authority-link": return { type, authorityId: text(item.authorityId),
-      url: nullableText(item.url, 8192) };
+      kind: choice(item.kind, authorityKinds), citation: text(item.citation, 2_000), name: nullableText(item.name, 2_000) };
+    case "rename-authority": return { type, authorityId: text(item.authorityId), displayName: nullableText(item.displayName, 2_000) };
+    case "set-authority-tab-label": return { type, authorityId: text(item.authorityId), label: item.label === null ? null : plain(item.label, 100) };
+    case "set-authority-link": return { type, authorityId: text(item.authorityId), url: nullableText(item.url, 8192) };
     case "begin-canlii-handoff":
       if (item.pageUrl !== undefined) return bad();
       return { type, authorityId: text(item.authorityId) };
-    case "remove-authority":
-    case "use-named-case":
-    case "keep-cited-case":
-    case "clear-authority-source": return { type, authorityId: text(item.authorityId) };
     case "split-occurrence": return { type, occurrenceId: text(item.occurrenceId), cursor: integer(item.cursor, 1) };
-    case "merge-occurrence":
-    case "remove-occurrence":
-    case "restore-occurrence":
-    case "clear-pinpoint": return { type, occurrenceId: text(item.occurrenceId) };
-    case "set-authority-span":
-    case "set-citation-range":
-    case "set-pinpoint-span": return { type, occurrenceId: text(item.occurrenceId),
-      start: integer(item.start), end: integer(item.end, 1) };
     case "set-pinpoints": {
       if (!Array.isArray(item.pinpoints) || item.pinpoints.length > 50) return bad();
       return { type, occurrenceId: text(item.occurrenceId),

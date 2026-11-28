@@ -594,6 +594,11 @@ operations! { progress;
         DocxWritten { bytes: Buffer(legal_pdf_language::apply_table_of_authorities(&bytes, &units, &marks, delivery, &linked).map_err(|error| error.to_string())?),
             written: Vec::new(), revisions: Vec::new() }
     }
+    /// Renders a standalone Table of Authorities Word document (ruled table, linked list, or dotted-leader list).
+    #[cfg(feature = "docx")]
+    off "docxStandaloneTableOfAuthorities" (spec: legal_pdf_language::StandaloneTableOfAuthorities) -> Written {
+        Written { bytes: Buffer(legal_pdf_language::render_standalone_table_of_authorities(&spec).map_err(|error| error.to_string())?) }
+    }
     /// Accepted corrections written as tracked changes by "Beaver", each word they change its own revision, with the
     /// ids that reject them again; refused whole where any no longer matches the document.
     #[cfg(feature = "docx")]

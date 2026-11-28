@@ -1,14 +1,13 @@
 import { CircleAlert, FileStack, FileText, ListChecks, ListOrdered, Scale, ScrollText, SlidersHorizontal, Upload } from "lucide-react";
 import { useEffect, useState, type ComponentType, type ReactNode } from "react";
 import { Modal } from "@/app/components/modals/Modal";
-import { ModalSelect } from "@/app/components/modals/ModalSelect";
 import { MoreActionsMenu } from "@/app/components/shared/MoreActionsMenu";
 import { Button } from "@/app/components/ui/button";
 import { cn } from "@/app/lib/utils";
 import { tabLabel } from "../../../../shared/authorities-order.mjs";
 import { rowControl, type BookFiles } from "./AuthoritySources";
 import { AuthoritiesOutputOptions, briefPdfAdvice, FinalPdfOptions } from "./AuthoritiesOutputOptions";
-import { BookFrontModal, completeFederalCover, courtActions, CourtPicker, coverForm, type OwnPdfs } from "./BookFront";
+import { BookFrontModal, Choice, completeFederalCover, courtActions, CourtPicker, coverForm, type OwnPdfs } from "./BookFront";
 import { prefetchFront } from "./FrontPreview";
 import { changedSettings, relinkable } from "./workspaceHelpers";
 import { FileInputButton } from "./FileInputButton";
@@ -172,13 +171,13 @@ function TableOptions({ draft, busy, onMade, onAction, pdfBrief = false }: { dra
       onChange={(event) => onMade(event.target.checked)} label="A Table of Authorities in its own Word document"
       detail={profile.locked?.outputMode ? `${profile.label} takes a Table of Authorities.` : "Each authority, grouped and ordered as the book is, with where the brief cites it."} />
     {table && <div className="grid gap-3 sm:grid-cols-2">
-      {pdfBrief && <SelectField label="Table" value={state.settings.tableDelivery}
+      {pdfBrief && <Choice label="Table" value={state.settings.tableDelivery}
         disabled={busy || !!profile.locked?.settings?.tableDelivery}
         onChange={(tableDelivery) => onAction({ type: "set-settings", settings: { tableDelivery } })}
         options={[{ value: "native-append", label: "Word’s table" }, { value: "ruled-append", label: "Ruled table" },
           { value: "linked-append", label: "Linked table" },
           { value: "native-marks", label: "Marked citations only" }]} />}
-      <SelectField label="Cited at" value={state.settings.tableLocation} disabled={busy}
+      <Choice label="Cited at" value={state.settings.tableLocation} disabled={busy}
         onChange={(tableLocation) => onAction({ type: "set-settings", settings: { tableLocation } })}
         options={[{ value: "pages", label: "Pages" }, { value: "pinpoints", label: "Pinpoints" },
           { value: "combined", label: "Pages and pinpoints" }]} />
@@ -237,28 +236,25 @@ function BookRows({ draft, busy, book, lockedMode, pdfs, onFront, jurisdictionOr
     return own ? `${own.filename}${own.issue === "denied" ? " · file access was denied" : own.issue ? " · unavailable" : ""}`
       : slot === "cover" ? coverDetail : indexDetail;
   };
-  const rows: Array<{ label: string; icon: ComponentType<{ className?: string }>; value: ReactNode; detail?: ReactNode;
-    button: ReactNode; alert?: boolean }> = [
-    { label: "Court", icon: Scale, value: authoritiesProfile(draft.state.settings.profileId).label,
-      button: <Button type="button" variant="outline" className={action} aria-label="Change the court" disabled={busy} onClick={() => setChoosingCourt(true)}><SlidersHorizontal />Change</Button> },
-    { label: "Cover", icon: FileText, value: book ? part("cover") : lockedMode,
-      alert: book && (coverDetail === "Details required" && !draft.state.bookParts.cover || !!pdfs.kept?.("cover")?.issue),
-      button: <Button type="button" variant="outline" className={action} aria-label="Change the cover" disabled={busy || !book}
-        onClick={() => onFront("Cover")}><SlidersHorizontal />Change</Button> },
-    { label: "Index", icon: ListOrdered, value: book ? part("index") : lockedMode, alert: book && !!pdfs.kept?.("index")?.issue,
-      detail: book && <span className="text-gray-500">Bookmarks: {draft.state.settings.bookmarks === "headings" ? "the source's own headings" : "highlighted passages"}</span>,
-      button: <Button type="button" variant="outline" className={action} aria-label="Change the index" disabled={busy || !book}
-        onClick={() => onFront("Index")}><SlidersHorizontal />Change</Button> },
-    { label: "Pages", icon: ScrollText, value: book ? pagesSummary(draft.state.settings) : lockedMode,
-      detail: book && draft.state.settings.caseLinks && <span className="text-gray-500">Each case’s link printed on its first page</span>,
-      button: <Button type="button" variant="outline" className={action} aria-label="Change the pages" disabled={busy || !book}
-        onClick={() => onFront("Pages")}><SlidersHorizontal />Change</Button> },
-    { label: "Tabs", icon: missing && !finding ? CircleAlert : FileStack, value: `${tabs} ${tabs === 1 ? "authority" : "authorities"}`,
+  const row = (label: string, icon: ComponentType<{ className?: string }>, value: ReactNode,
+    button: ReactNode, detail?: ReactNode, alert?: boolean) => ({ label, icon, value, button, detail, alert });
+  const frontBtn = (label: string, onClick: () => void, on = true) => <Button type="button" variant="outline"
+    className={action} aria-label={label} disabled={busy || !on} onClick={onClick}><SlidersHorizontal />Change</Button>;
+  const rows = [
+    row("Court", Scale, authoritiesProfile(draft.state.settings.profileId).label, frontBtn("Change the court", () => setChoosingCourt(true))),
+    row("Cover", FileText, book ? part("cover") : lockedMode, frontBtn("Change the cover", () => onFront("Cover"), book),
+      undefined, book && (coverDetail === "Details required" && !draft.state.bookParts.cover || !!pdfs.kept?.("cover")?.issue)),
+    row("Index", ListOrdered, book ? part("index") : lockedMode, frontBtn("Change the index", () => onFront("Index"), book),
+      book && <span className="text-gray-500">Bookmarks: {draft.state.settings.bookmarks === "headings" ? "the source's own headings" : "highlighted passages"}</span>,
+      book && !!pdfs.kept?.("index")?.issue),
+    row("Pages", ScrollText, book ? pagesSummary(draft.state.settings) : lockedMode, frontBtn("Change the pages", () => onFront("Pages"), book),
+      book && draft.state.settings.caseLinks && <span className="text-gray-500">Each case’s link printed on its first page</span>),
+    row("Tabs", missing && !finding ? CircleAlert : FileStack, `${tabs} ${tabs === 1 ? "authority" : "authorities"}`,
+      <Button type="button" variant="outline" className={action} aria-label="Review the authorities without a PDF"
+        disabled={busy || !missing} onClick={onReview}><ListChecks />Review</Button>,
       // While sources are still being gathered, an authority without a PDF may yet get one.
-      detail: <span className={missing && !finding ? "font-medium text-red-800" : "text-gray-500"}>
-        {!missing ? "Each with a PDF" : finding ? `Looking for PDFs for ${missing}` : `${missing} without a PDF`}</span>,
-      button: <Button type="button" variant="outline" className={action} aria-label="Review the authorities without a PDF"
-        disabled={busy || !missing} onClick={onReview}><ListChecks />Review</Button> },
+      <span className={missing && !finding ? "font-medium text-red-800" : "text-gray-500"}>
+        {!missing ? "Each with a PDF" : finding ? `Looking for PDFs for ${missing}` : `${missing} without a PDF`}</span>),
   ];
   // One card, a row each: its icon, a small label over its value, and its action.
   return <section aria-label="Book" className="min-w-0">
@@ -278,15 +274,4 @@ function BookRows({ draft, busy, book, lockedMode, pdfs, onFront, jurisdictionOr
     <CourtPicker open={choosingCourt} value={draft.state.settings.profileId} preferredKeys={jurisdictionOrder}
       bookOnly={draft.state.import.kind === "manual"} onChange={onCourt} onClose={() => setChoosingCourt(false)} />
   </section>;
-}
-
-export function SelectField<T extends string>({ label, value, options, onChange, disabled }: {
-  label: string; value: T | ""; options: ReadonlyArray<{ value: T; label: string }>;
-  onChange: (value: T) => void; disabled?: boolean;
-}) {
-  return <label className="block min-w-0 text-sm font-medium text-gray-800">{label}
-    <ModalSelect id={`authorities-${label.toLowerCase().replaceAll(" ", "-")}`}
-      value={value} disabled={disabled} onChange={(next) => next && onChange(next as T)}
-      placeholder={null} className="mt-1" options={options} />
-  </label>;
 }

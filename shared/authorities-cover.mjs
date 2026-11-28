@@ -1,5 +1,6 @@
 import profiles from "./authorities-profiles.json" with { type: "json" };
 
+const PROFILE_BY_ID = new Map(profiles.map((profile) => [profile.id, profile]));
 const ROLES = new Map(profiles.map(({ id, coverRoles }) => [id, coverRoles ?? []]));
 
 /** The cover as a draft has it once it goes to the court `to` from the court `from`: where no party
@@ -10,4 +11,26 @@ export function courtCover(cover, from, to) {
   const outgoing = ROLES.get(from) ?? [];
   if (!unnamed || roles.length && JSON.stringify(roles) !== JSON.stringify(outgoing)) return cover;
   return { ...cover, partyGroups: (ROLES.get(to) ?? []).map((role) => ({ role, parties: [] })) };
+}
+
+/** The draft state once it switches to `profileId`: settings still at the outgoing court's default
+ *  take the new court's; user-chosen values stay unless locked or unsupported by the new court. */
+export function applyCourtProfile(state, profileId) {
+  if (profileId === state.settings.profileId) return state;
+  const profile = PROFILE_BY_ID.get(profileId);
+  const previous = PROFILE_BY_ID.get(state.settings.profileId);
+  if (!profile || !previous) throw new Error(`Unknown authorities profile: ${!profile ? profileId : state.settings.profileId}`);
+  const defaults = previous.defaults.settings;
+  const chosen = Object.entries(state.settings).filter(([key, value]) => key !== "profileId" &&
+    !(Object.hasOwn(defaults, key) && JSON.stringify(defaults[key]) === JSON.stringify(value)) &&
+    (key !== "filingMedium" && key !== "bookRole" || !!profile.options?.[key]?.some((option) => option.value === value)));
+  const settings = { profileId, ...profile.defaults.settings, ...Object.fromEntries(chosen), ...profile.locked?.settings };
+  if (profile.requirements?.markedPassages && settings.passageMarking === "none")
+    settings.passageMarking = profile.defaults.settings.passageMarking;
+  const outputMode = state.import.kind === "manual" ? "book" : profile.locked?.outputMode ??
+    (state.outputMode === previous.defaults.outputMode ? profile.defaults.outputMode : state.outputMode);
+  const insertIntoDocument = state.import.kind === "document" && state.import.fileType === "pdf" &&
+    state.insertIntoDocument === !!previous.requirements?.documentOutputDefault
+    ? !!profile.requirements?.documentOutputDefault : state.insertIntoDocument;
+  return { ...state, settings, outputMode, insertIntoDocument, cover: courtCover(state.cover, previous.id, profile.id) };
 }

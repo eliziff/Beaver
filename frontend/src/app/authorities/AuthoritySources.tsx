@@ -70,19 +70,16 @@ export function Sources({ draft, authorities, tabs, occurrences, busy, sourceIss
   live.current = { onAction, onPick, onLibrary, onAttach, onRelink, onOpenSource, onRetrySource, onEditIdentity, authorities, ocr };
   // One file input serves the whole list; a row that asks for it says where its file goes.
   const picker = useRef<HTMLInputElement>(null), picked = useRef<(file: File) => void>(undefined);
-  const calls = useMemo(() => ({ action: (action: AuthoritiesAction) => live.current.onAction(action),
-    relink: (role: string) => live.current.onRelink(role), open: (role: string) => live.current.onOpenSource?.(role),
-    choose: (to: (file: File) => void) => { picked.current = to; picker.current?.click(); },
-    rows: new Map<string, RowCalls>() }), []);
-  const callsFor = (id: string) => {
-    let row = calls.rows.get(id);
-    if (!row) calls.rows.set(id, row = {
-      pick: () => { if (live.current.onPick) live.current.onPick(id); else calls.choose((file) => live.current.onAttach(id, file)); },
-      library: () => live.current.onLibrary?.(id),
-      attach: (file?: File) => live.current.onAttach(id, file), retry: () => live.current.onRetrySource?.(id),
-      edit: () => { const authority = live.current.authorities.find((item) => item.id === id); if (authority) live.current.onEditIdentity(authority); } });
-    return row;
-  };
+  const calls = useMemo<RowCalls>(() => ({
+    action: (action) => live.current.onAction(action),
+    relink: (role) => live.current.onRelink(role),
+    open: (role) => live.current.onOpenSource?.(role),
+    pick: (id) => { if (live.current.onPick) live.current.onPick(id); else { picked.current = (file) => live.current.onAttach(id, file); picker.current?.click(); } },
+    library: (id) => live.current.onLibrary?.(id),
+    attach: (id, file) => live.current.onAttach(id, file),
+    retry: (id) => live.current.onRetrySource?.(id),
+    edit: (id) => { const authority = live.current.authorities.find((item) => item.id === id); if (authority) live.current.onEditIdentity(authority); },
+  }), []);
   const recognition = useMemo(() => ocr && {
     begin: (...args: Parameters<SourceOcrPanel["begin"]>) => live.current.ocr!.begin(...args),
     stop: (...args: Parameters<SourceOcrPanel["stop"]>) => live.current.ocr!.stop(...args) }, [!!ocr]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -147,11 +144,8 @@ export function Sources({ draft, authorities, tabs, occurrences, busy, sourceIss
           editableIdentity={state.import.kind === "manual" || !!authority.userAdded}
           rebuildsFromText={state.settings.sourceMode !== "manual-originals"}
           removable={!occurrences.some(({ authorityId }) => authorityId === authority.id)}
-          onAction={calls.action} onPick={callsFor(authority.id).pick}
-          onLibrary={onLibrary ? callsFor(authority.id).library : undefined} sourceLabel={sourceLabel}
-          onAttach={callsFor(authority.id).attach} onRelink={calls.relink}
-          onOpen={onOpenSource ? calls.open : undefined} onRetry={onRetrySource ? callsFor(authority.id).retry : undefined}
-          onEditIdentity={callsFor(authority.id).edit} ocr={recognition}
+          calls={calls} hasLibrary={!!onLibrary} sourceLabel={sourceLabel}
+          canOpen={!!onOpenSource} canRetry={!!onRetrySource} ocr={recognition}
           recognition={sourceRecognition(authority, ocr)} /></Fragment>)}
         {!authorities.length && <p className="col-span-full px-4 py-8 text-center text-sm text-gray-500">Add sources to begin.</p>}
       </div>
@@ -165,29 +159,30 @@ export function Sources({ draft, authorities, tabs, occurrences, busy, sourceIss
   </section></>;
 }
 
-type RowCalls = { pick: () => void; library: () => void; attach: (file?: File) => void; retry: () => void; edit: () => void };
+type RowCalls = { action: (action: AuthoritiesAction) => void; relink: (role: string) => void; open: (role: string) => void;
+  pick: (id: string) => void; library: (id: string) => void; attach: (id: string, file?: File) => void;
+  retry: (id: string) => void; edit: (id: string) => void };
 /** The unfinished source of a bilingual pair reports in its row. Finished jobs leave the citation visible. */
 const sourceRecognition = (authority: AuthorityIdentity, ocr?: SourceOcrPanel) =>
   (authority.source.kind === "attached" ? authority.source.sources : [])
     .flatMap(({ bindingRole }) => ocr?.tracked[bindingRole] ?? []).find(({ state }) => state !== "done");
 const AuthorityRow = memo(Row);
 function Row({ authority, tab, citationLine, italicName, busy, needsPdf, requireLanguages, sourceIssues,
-  editableIdentity, rebuildsFromText, removable, sourceLabel, onAction, onPick, onLibrary, onAttach,
-  onRelink, onOpen, onRetry, onEditIdentity, order, ocr, recognition, copy, choosing, finding = false, citedIn, caseWarning }: {
+  editableIdentity, rebuildsFromText, removable, sourceLabel, calls, hasLibrary, canOpen, canRetry,
+  order, ocr, recognition, copy, choosing, finding = false, citedIn, caseWarning }: {
   order: string[]; copy?: SourceCopy; choosing: boolean; finding?: boolean; citedIn?: string;
   caseWarning?: AuthorityIdentity["citedCase"];
   authority: AuthorityIdentity; tab?: string; citationLine: string; busy: boolean; needsPdf: boolean;
-  /** The name is a style of cause or title, set in italics. */
-  italicName: boolean;
-  requireLanguages: boolean; sourceIssues: Record<string, AuthoritiesSourceIssue>;
+  italicName: boolean; requireLanguages: boolean; sourceIssues: Record<string, AuthoritiesSourceIssue>;
   editableIdentity: boolean; rebuildsFromText: boolean; removable: boolean; sourceLabel: string;
-  onAction: (action: AuthoritiesAction) => void; onPick: () => void; onLibrary?: () => void;
-  onAttach: (file?: File) => void; onRelink: (role: string) => void;
-  onOpen?: (role: string) => void; onEditIdentity: () => void;
-  onRetry?: () => void;
+  calls: RowCalls; hasLibrary: boolean; canOpen: boolean; canRetry: boolean;
   ocr?: Omit<SourceOcrPanel, "tracked">;
   recognition?: SourceOcrStatus;
 }) {
+  const onAction = calls.action, onRelink = calls.relink;
+  const onOpen = canOpen ? calls.open : undefined, onRetry = canRetry ? () => calls.retry(authority.id) : undefined;
+  const onPick = () => calls.pick(authority.id), onAttach = (file?: File) => calls.attach(authority.id, file);
+  const onLibrary = hasLibrary ? () => calls.library(authority.id) : undefined, onEditIdentity = () => calls.edit(authority.id);
   // A case the note cites by its citation alone is known by the name the sentence it hangs from gives it.
   const name = authority.displayName || authority.name || authority.mentionedAs || "";
   const nameLabel = authority.kind === "case" ? "Style of cause" : "Title";
@@ -227,8 +222,7 @@ function Row({ authority, tab, citationLine, italicName, busy, needsPdf, require
     : authority.source.kind === "pending-canlii"
       ? "CanLII doesn't allow automatic downloads. Download the PDF from CanLII, then upload it here."
     : sources.length ? "This PDF is unavailable. Upload it again."
-    : uploadHint ? uploadHint
-    : "No PDF attached. Upload a PDF for this authority.";
+    : uploadHint ?? "No PDF attached. Upload a PDF for this authority.";
   // Still being gathered: its PDF may yet arrive, so it is not called missing.
   const looking = finding && missing && !issue && !lookup && !publisherUrl && authority.source.kind !== "pending-canlii";
   const mark = looking ? { Icon: Loader2, tone: "animate-spin text-gray-500 motion-reduce:animate-none", label: "Looking for a PDF" }
