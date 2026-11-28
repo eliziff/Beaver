@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { startTransition, useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { flushSync } from 'react-dom';
 import { ChevronDown, ChevronLeft, ChevronRight, Highlighter, MousePointer2, Pause, Pencil, Play, Redo2,
   Trash2, Undo2, X } from 'lucide-react';
@@ -315,7 +315,7 @@ function AuthoritiesHighlightEditor({ product, choices: initialChoices, host, oc
   const source = choices.find(choice => choice.bindingRole === role)!;
   const recognition = ocr.tracked[role];
   const neighbour = (step: number) => choices[(choices.indexOf(source)+step+choices.length)%choices.length];
-  const go = (step: number) => setRole(neighbour(step).bindingRole);
+  const go = (step: number) => startTransition(() => setRole(neighbour(step).bindingRole));
   // The sources either side are opened and drawn out of sight, so moving to one shows it at once.
   // Otherwise the panel shows the source on screen until the next one's PDF is drawn, so a switch
   // replaces the PDF and its marks, status and recognition in the same frame, in the task that
@@ -506,7 +506,7 @@ function AuthoritiesHighlightEditor({ product, choices: initialChoices, host, oc
             <Button type="button" variant="outline" size="icon-sm" className="shrink-0 border-gray-400" disabled={saving||choices.length<2} onClick={()=>go(-1)} title={`Previous: ${neighbour(-1).title}`} aria-label={`Previous authority: ${neighbour(-1).title}`}><ChevronLeft /></Button>
             {/* The height of the arrows beside it, its chevron in room of its own so no title runs under it. */}
             <span className="relative min-w-0 flex-1">
-              <select aria-label="Authority PDF" value={role} disabled={saving} onChange={event=>setRole(event.target.value)}
+              <select aria-label="Authority PDF" value={role} disabled={saving} onChange={event=>startTransition(()=>setRole(event.target.value))}
                 className="h-8 w-full min-w-0 appearance-none truncate rounded-md border border-gray-400 bg-white pl-2 pr-7 text-sm">
                 {choices.map(choice=><option key={choice.bindingRole} value={choice.bindingRole}>{choice.title}</option>)}</select>
               <ChevronDown aria-hidden className="pointer-events-none absolute right-2 top-2 size-4 text-gray-700" /></span>

@@ -9,8 +9,8 @@ import { PASSAGE_OPTIONS } from "./AuthoritiesHighlightEditor";
 import { SOURCE_OPTIONS, type Remembered } from "./ImportWizard";
 import type { AuthoritiesFile, AuthoritiesHost, AuthoritiesLibraryPdfTarget, AuthoritiesSourceIssue } from "./host";
 import { AUTHORITY_PROFILE_BY_ID, authoritiesProfile } from "./profiles";
-import type { AuthoritiesBuildSettings, AuthoritiesProduct, AuthoritiesProfileId, AuthorityIdentity,
-  AuthoritySourceLanguage } from "./types";
+import type { AuthoritiesAction, AuthoritiesBuildSettings, AuthoritiesProduct, AuthoritiesProfileId,
+  AuthorityIdentity, AuthorityOccurrence, AuthoritySourceLanguage } from "./types";
 import type { Finding } from "./QuotationFinding";
 
 export function authorityName(item: AuthorityIdentity) {
@@ -230,3 +230,96 @@ export type WatchedFolder = FileSystemDirectoryHandle & {
 export const folderFileId = (file: File) => `${file.name}\0${file.size}\0${file.lastModified}`;
 export type FolderPickerWindow = Window & { showDirectoryPicker?: (options: { id: string; mode: "read";
   startIn: "downloads" }) => Promise<WatchedFolder> };
+
+export type ViewedStep = { key: string; value: Step };
+
+export function reachedStep(draft?: AuthoritiesProduct): Step {
+  return draft?.state.stage ?? (draft && Object.keys(draft.outputs).length ? "build"
+    : draft?.state.import.kind === "manual" ? "sources" : "citations");
+}
+
+/** Keeps an in-flight advance view target, while clearing a stale tab override once a backend action changes stage. */
+export function nextViewedStep(
+  prev: ViewedStep | undefined,
+  current: AuthoritiesProduct | undefined,
+  next: AuthoritiesProduct | undefined,
+  navigate: boolean,
+): ViewedStep | undefined {
+  if (navigate) return undefined;
+  if (current && next && current.id === next.id && current.state.stage !== next.state.stage)
+    return prev?.key === `${next.id}:${next.state.stage}` ? prev : undefined;
+  return prev;
+}
+
+export function activeStep(draft: AuthoritiesProduct | undefined, viewedStep: ViewedStep | undefined, embedded?: Step): Step {
+  const reached = reachedStep(draft);
+  return embedded ?? (viewedStep?.key === `${draft?.id}:${reached}` ? viewedStep.value : reached);
+}
+
+export const spanOverlap = (a: { start: number; end: number }, b: { start: number; end: number }) =>
+  Math.max(0, Math.min(a.end, b.end) - Math.max(a.start, b.start));
+
+/** Immediate local preview for interactive switches, citation edits, and pinpoints while host.act saves asynchronously. */
+export function previewEdit(product: AuthoritiesProduct, action: AuthoritiesAction): AuthoritiesProduct | null {
+  const state = product.state, occurrences = { ...state.occurrences };
+  if (action.type === "set-settings" && action.settings.sourceMode === undefined)
+    return { ...product, state: { ...state, settings: { ...state.settings, ...action.settings } } };
+  if (action.type === "set-document-output") return { ...product, state: { ...state, insertIntoDocument: action.enabled } };
+  if (action.type === "set-output-mode") return { ...product, state: { ...state, outputMode: action.outputMode } };
+  if (action.type === "set-authority-excerpt") {
+    const authority = state.authorities[action.authorityId];
+    return authority ? { ...product, state: { ...state, authorities: { ...state.authorities,
+      [authority.id]: { ...authority, excerpt: action.excerpt } } } } : null;
+  }
+  const item = "occurrenceId" in action ? occurrences[action.occurrenceId] : undefined;
+  const unitId = action.type === "add-occurrence" ? action.unitId : action.type === "restore-occurrence"
+    ? state.dismissedOccurrences?.[action.occurrenceId]?.occurrence.unitId : item?.unitId;
+  const unit = state.units.find(({ id }) => id === unitId);
+  if (!unit || action.type !== "add-occurrence" && action.type !== "restore-occurrence" && !item) return null;
+  let ids = [...unit.occurrenceIds], dismissed = state.dismissedOccurrences;
+  const cite = (rawStart: number, rawEnd: number, base?: AuthorityOccurrence): AuthorityOccurrence => {
+    let start = rawStart, end = rawEnd;
+    while (start < end && /\s/u.test(unit.text[start])) start += 1;
+    while (end > start && /\s/u.test(unit.text[end - 1])) end -= 1;
+    const span = { start, end, text: unit.text.slice(start, end) };
+    return { kind: "other", citation: span.text, authorityId: null, reference: null, evidenceIds: [], reviewed: true,
+      sourceTextSha256: ids.map((id) => occurrences[id]?.sourceTextSha256).find(Boolean) ?? "", pinpointSpan: null,
+      pinpoints: [], ...base, id: base?.id ?? `${unit.id}:manual:${start}:${end}`, unitId: unit.id, ...span,
+      localOrdinal: start, authoritySpan: span, coreSpan: span };
+  };
+  const put = (...items: AuthorityOccurrence[]) => items.forEach((next) => { occurrences[next.id] = next; ids.push(next.id); });
+  const drop = (...gone: string[]) => { gone.forEach((id) => delete occurrences[id]); ids = ids.filter((id) => !gone.includes(id)); };
+  if (action.type === "add-occurrence") put(cite(action.start, action.end));
+  else if (action.type === "set-citation-range") {
+    const next = cite(action.start, action.end, item);
+    for (const id of ids) {
+      const other = occurrences[id];
+      if (id === item!.id || !other || !spanOverlap(other, next)) continue;
+      drop(id);
+      for (const [start, end] of [[other.start, next.start], [next.end, other.end]])
+        if (start < end && unit.text.slice(start, end).trim()) put(cite(start, end, { ...other, id: `${other.id}:${start}` }));
+    }
+    occurrences[next.id] = next;
+  } else if (action.type === "remove-occurrence") {
+    drop(item!.id); dismissed = { ...dismissed, [item!.id]: { occurrence: item!, authority: null } };
+  } else if (action.type === "restore-occurrence") {
+    const saved = dismissed?.[action.occurrenceId];
+    if (!saved) return null;
+    put(saved.occurrence); dismissed = { ...dismissed }; delete dismissed[action.occurrenceId];
+  } else if (action.type === "set-pinpoints") {
+    const known = action.pinpoints.map(({ start, end, kind }) => {
+      const pin = item!.pinpoints.find((other) => other.start === start && other.end === end);
+      return pin ? { ...pin, kind: kind ?? pin.kind } : { kind: kind ?? "", text: unit.text.slice(start, end), start, end };
+    }).sort((a, b) => a.start! - b.start!);
+    const span = known.length ? { start: known[0].start!, end: known.at(-1)!.end! } : null;
+    const { pinpointManual: _m, ...base } = item!;
+    occurrences[item!.id] = { ...base, pinpoints: known, ...(action.manual !== false && { pinpointManual: true as const }),
+      pinpointSpan: span && { ...span, text: unit.text.slice(span.start, span.end) } };
+  } else if (action.type === "set-reference") {
+    occurrences[item!.id] = { ...item!, kind: "reference", reference: action.reference,
+      authorityId: action.reference?.targetAuthorityId ?? null };
+  } else return null;
+  const units = state.units.map((u) => u.id === unit.id
+    ? { ...u, occurrenceIds: ids.sort((a, b) => occurrences[a].start - occurrences[b].start) } : u);
+  return { ...product, state: { ...state, units, occurrences, dismissedOccurrences: dismissed } };
+}
