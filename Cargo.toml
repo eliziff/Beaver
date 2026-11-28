@@ -5,9 +5,9 @@
 legal-structure = { path = "legal-structure", features = ["structure-inference", "citator", "journal", "document-query"] }
 legal-structure-features = { path = "legal-structure/features", features = ["canada", "canlii", "citator", "document-query", "foreign-case", "structure-inference", "quote-verification"] }
 legal-structure-model = { path = "legal-structure/model" }
-legal-citations = { path = "common-law-cite/crates/legal-citations" }
+legal-citations = { path = "common-law-cite/crates/legal-citations", default-features = false, features = ["canada", "uk", "us"] }
 # The citation engine's data, which only programs link (its src/lib.rs).
-legal-citations-data = { path = "common-law-cite/crates/legal-citations-data" }
+legal-citations-data = { path = "common-law-cite/crates/legal-citations-data", default-features = false, features = ["canada", "uk", "us"] }
 legal-citations-model = { path = "common-law-cite/crates/legal-citations-model" }
 legal-structure-stores = { path = "legal-structure/stores" }
 legal-structure-markup = { path = "legal-structure/markup" }
