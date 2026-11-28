@@ -40,7 +40,7 @@ citator-graph = ["legal-structure-stores?/citator-graph"]
 gold-store = ["legal-structure-stores?/gold-store"]
 markup-all = ["legal-structure-markup/default"]
 # Desktop Beaver editing/HTML-scraping operations omitted from standalone browser builds.
-beaver = ["legal-citations/html"]
+beaver = ["legal-citations/html", "legal-pdf-language?/editing"]
 # The ALR Quote Verifier's workbook of a checked draft, which reads the journal store.
 alr = ["dep:alr-verifier", "stores", "journals"]
 # Workbooks, slides, email and a Word document's redline, which Beaver's library opens and no page does.
