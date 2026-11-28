@@ -12,11 +12,6 @@ import type { SplitTier } from "./SplitTier";
  */
 export type Options = { 
 /**
- * Return the pinned Eyecite token view of the shared discovery result.
- * Native/Commonwealth occurrence discovery remains available by default.
- */
-sourceOnly: boolean, 
-/**
  * Omit citations with unresolved registry interpretations.
  */
 removeAmbiguous: boolean, 

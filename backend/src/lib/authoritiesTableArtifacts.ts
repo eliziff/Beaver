@@ -110,111 +110,21 @@ export function groupedEntries(draft: AuthoritiesDraft, purpose: "table" | "book
   });
 }
 
-/** The table of authorities as its own Word document, read as the table in a Word brief reads: a plain
- *  bold heading, each group under a bold heading of its own, and each authority in full, its style of
- *  cause in italics and its link (when it has one) on the citation itself, then after a dotted leader
- *  the pages it is cited on (a PDF brief's) and its tab. A Court of Appeal table numbers each authority
- *  in the order the brief first cites it, its link printed beneath it for a reader on paper. */
+const LOCATION_HEADERS = { pages: "Cited at page(s)", pinpoints: "Pinpoint(s)", combined: "Cited at" } as const;
+
 export async function tableArtifact(groups: Group[], filename: string, subtitle: string,
   settings: AuthoritiesDraft["settings"], tabs: boolean) {
-  const linked = settings.tableDelivery === "linked-append", ruled = settings.tableDelivery === "ruled-append";
-  const { AlignmentType, BorderStyle, Document, ExternalHyperlink, LeaderType, Packer, Paragraph, ShadingType, Tab, Table,
-    TableCell, TableLayoutType, TableRow, TabStopType, TextRun, WidthType } = await import("docx");
-  const heading = (text: string) => new Paragraph({
-    keepNext: true, spacing: { before: 240, after: 120 },
-    children: [new TextRun({ text, bold: true })],
+  const { bytes } = await structureNative().docxStandaloneTableOfAuthorities({
+    delivery: settings.tableDelivery, subtitle, tabs, locationHeader: LOCATION_HEADERS[settings.tableLocation],
+    groups: groups.map(({ label, entries }) => ({
+      label,
+      entries: entries.map(({ name, italic, citedAt, tab, sourceUrl }) => ({
+        name, italic, citedAt, tab, tabNumber: tabNumber(settings, tab), sourceUrl,
+      })),
+    })),
   });
-  const citation = ({ name, italic, sourceUrl }: Entry) => {
-    const runs = [name.slice(0, italic), name.slice(italic)].flatMap((text, index) => text
-      ? [new TextRun({ text, italics: !index })] : []);
-    return sourceUrl ? [new ExternalHyperlink({ link: sourceUrl, children: runs })] : runs;
-  };
-  // Where an authority is cited is known for a PDF brief (its pages), never for a Word one (Word lays
-  // it out): that column goes when no entry has it.
-  const hasCitedAt = groups.some(({ entries }) => entries.some(({ citedAt }) => citedAt && citedAt !== "—"));
-  const width = 9360, stops = [
-    ...hasCitedAt ? [{ type: TabStopType.RIGHT, position: tabs ? width - 1100 : width, leader: LeaderType.DOT }] : [],
-    ...tabs ? [{ type: TabStopType.RIGHT, position: width, leader: hasCitedAt ? LeaderType.NONE : LeaderType.DOT }] : [],
-  ];
-  const children: Array<InstanceType<typeof Paragraph> | InstanceType<typeof Table>> = [heading(linked ? "TABLE OF AUTHORITIES" : "Table of Authorities"),
-    ...(linked || !subtitle ? [] : [new Paragraph({ children: [new TextRun({ text: subtitle, italics: true })] })])];
-  if (!groups.length) children.push(new Paragraph("No authorities."));
-  // The ruled table, as court filings set it out: the tab, the authority and where it is cited, under
-  // a header row Word repeats on each page, each group under a row of its own.
-  else if (ruled) {
-    const columns = [...tabs ? [864] : [], width - (tabs ? 864 : 0) - (hasCitedAt ? 1872 : 0), ...hasCitedAt ? [1872] : []];
-    const cell = (runs: Array<InstanceType<typeof TextRun> | InstanceType<typeof ExternalHyperlink>>, column: number,
-      { center = false, header = false, span = 1 } = {}) => new TableCell({
-      width: { size: columns[column], type: WidthType.DXA },
-      columnSpan: span, ...header && { shading: { type: ShadingType.CLEAR, color: "auto", fill: "D9D9D9" } },
-      children: [new Paragraph({
-        alignment: center ? AlignmentType.CENTER : AlignmentType.LEFT, keepNext: span > 1,
-        spacing: { before: 40, after: 40 }, children: runs,
-      })],
-    });
-    const line = { style: BorderStyle.SINGLE, size: 4, color: "auto" };
-    const heads = [...tabs ? ["Tab"] : [], "Authority", ...hasCitedAt ? [{
-      pages: "Cited at page(s)", pinpoints: "Pinpoint(s)",
-      combined: "Cited at",
-    }[settings.tableLocation]] : []];
-    children.push(new Table({
-      width: { size: width, type: WidthType.DXA }, columnWidths: columns, layout: TableLayoutType.FIXED,
-      margins: { top: 29, bottom: 29, left: 108, right: 108 },
-      borders: { top: line, bottom: line, left: line, right: line, insideHorizontal: line, insideVertical: line },
-      rows: [new TableRow({
-        tableHeader: true, cantSplit: true, children: heads.map((text, index) =>
-          cell([new TextRun({ text, bold: true })], index, { center: tabs && !index, header: true })),
-      }),
-      ...groups.flatMap((group) => [
-        ...groups.length > 1 ? [new TableRow({
-          cantSplit: true, children: [cell([new TextRun({ text: group.label, bold: true })], 0,
-            { span: columns.length })],
-        })] : [],
-        ...group.entries.map((entry) => new TableRow({
-          cantSplit: true, children: [
-            ...tabs ? [cell([new TextRun(tabNumber(settings, entry.tab))], 0, { center: true })] : [],
-            cell(citation(entry), tabs ? 1 : 0),
-            ...hasCitedAt ? [cell([new TextRun(entry.citedAt === "—" ? "" : entry.citedAt)], columns.length - 1)] : []],
-        })),
-      ])],
-    }), new Paragraph(""));
-  } else if (linked) groups.flatMap(({ entries }) => entries).forEach((entry, index) => {
-    children.push(new Paragraph({
-      spacing: { after: 120 }, children: [new TextRun(`${index + 1}. `), ...citation(entry),
-        ...entry.sourceUrl ? [new TextRun({ break: 1 }), new ExternalHyperlink({
-          link: entry.sourceUrl,
-          children: [new TextRun({ text: entry.sourceUrl, style: "Hyperlink" })],
-        })] : []],
-    }));
-  });
-  else for (const group of groups) {
-    children.push(heading(group.label));
-    for (const entry of group.entries) children.push(new Paragraph({
-      tabStops: stops, spacing: { after: 80 },
-      // The citation wraps short of the pages and the tab.
-      indent: { left: 220, hanging: 220, right: stops.length ? width - stops[0].position + 720 : 0 },
-      children: [...citation(entry), ...hasCitedAt ? [new TextRun({ children: [new Tab(), entry.citedAt === "—" ? "" : entry.citedAt] })] : [],
-        ...tabs ? [new TextRun({ children: [new Tab(), entry.tab] })] : []],
-    }));
-  }
-  const document = new Document({
-    creator: "Beaver", title: "Table of Authorities",
-    description: "Legal authorities",
-    styles: { default: { document: { run: { font: "Times New Roman", size: 24, color: "000000" } } } },
-    // Letter paper, as Canadian courts file.
-    sections: [{
-      properties: {
-        page: {
-          size: { width: 12240, height: 15840 }, margin: {
-            top: 1440, right: 1440, bottom: 1440, left: 1440,
-          },
-        },
-      }, children,
-    }],
-  });
-  const bytes = await Packer.toBuffer(document);
   return artifact("table", filename, "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-    bytes, null);
+    Buffer.from(bytes), null);
 }
 
 /** Where a citation's tab reference goes: after the short form the brief defines right after it

@@ -199,111 +199,8 @@ const savedSet = (product: AuthoritiesProduct, choice: Choice) => {
 };
 
 type Prepared = { set: PdfAnnotationSet; warning: string };
-type Ahead = { choice: Choice; marks: { status: 'queued' } | { status: 'preparing'; result: Promise<Prepared> } | { status: 'ready'; prepared: Prepared } };
-/** Automatic marks prepared before their source is opened, for one draft: all it asks of them but
- *  the step it is on, the marks saved and how much of each authority goes in, which preparing them
- *  reads none of. */
-type Store = { draft: string; product: AuthoritiesProduct; abort: AbortController; sources: Map<string, Ahead>;
-  queue: Ahead[]; running: boolean };
-const stores = new WeakMap<AuthoritiesHost, Store>(), draftKeys = new WeakMap<AuthoritiesProduct['state'], string>();
-// What gathering changes as each source arrives, which no source's marks read: the sources attached (each source's own
-// PDF is its key, sourceKey), where their files are, and why a lookup or download failed. A source arriving no longer
-// discards the marks prepared for the others.
-const GATHERED = ['source', 'sourceLookupFailure', 'sourceVerificationUrl', 'sourceDownloadFailure'];
-const draftKey = (product: AuthoritiesProduct) => {
-  let key = draftKeys.get(product.state);
-  const authorities = key === undefined ? new Set<unknown>(Object.values(product.state.authorities)) : undefined;
-  if (key === undefined) draftKeys.set(product.state, key = `${product.id}\0${JSON.stringify(product.state,
-    function (name, value) { return name === 'annotations' || name === 'excerpt' && typeof value === 'boolean' ||
-      this === product.state.settings && ['caseCopy', 'legislationCopy', 'otherCopy', 'contextParagraphs', 'contextPages', 'excerptFirstPage', 'caseLinks'].includes(name) ||
-      authorities!.has(this) && GATHERED.includes(name) ||
-      (name === 'stage' || name === 'bindings') && this === product.state ? undefined : value; })}`);
-  return key;
-};
-const sourceKey = (choice: Choice) => `${choice.bindingRole}\0${choice.sourceSha256}`;
 const pageMarkedWarning = (labels: string[]) => labels.length
   ? `The cited page carries the mark for ${labels.join(', ')} because that paragraph's text was not found.` : '';
-function storeFor(host: AuthoritiesHost, product: AuthoritiesProduct) {
-  const draft = draftKey(product), held = stores.get(host);
-  if (held?.draft === draft) return held;
-  held?.abort.abort();
-  const store: Store = { draft, product, abort: new AbortController(), sources: new Map(), queue: [], running: false };
-  stores.set(host, store);
-  return store;
-}
-/** A source's marks, prepared now if they are not already being prepared. A failure is not kept. */
-function prepare(host: AuthoritiesHost, store: Store, ahead: Ahead) {
-  if (ahead.marks.status !== 'queued') return ahead.marks.status === 'ready' ? Promise.resolve(ahead.marks.prepared) : ahead.marks.result;
-  const { product, abort: { signal } } = store, { authorityId, bindingRole, sourceSha256 } = ahead.choice;
-  const result = (async () => {
-    const { annotations, pageMarked } = await host.prepareAnnotations!(product, authorityId, bindingRole,
-      () => host.readSource!(product, bindingRole, signal), signal);
-    if (annotations.sourceSha256 !== sourceSha256) throw new Error('The marking source does not match this PDF.');
-    ahead.marks = { status: 'ready', prepared: { set: annotations, warning: pageMarkedWarning(pageMarked) } };
-    return ahead.marks.prepared;
-  })().catch((error: unknown) => {
-    if (store.sources.get(sourceKey(ahead.choice)) === ahead) store.sources.delete(sourceKey(ahead.choice));
-    throw error;
-  });
-  ahead.marks = { status: 'preparing', result };
-  return result;
-}
-/** Queues sources' marks to be prepared one at a time, ahead of the rest when `first`; otherwise
- *  the smallest PDFs first, so that the most sources are ready soonest. */
-function prepareAhead(host: AuthoritiesHost, product: AuthoritiesProduct, choices: Choice[], first = false) {
-  if (!host.readSource || !host.prepareAnnotations) return;
-  const store = storeFor(host, product);
-  const size = ({ choice: { bindingRole } }: Ahead) => {
-    const binding = product.state.bindings[bindingRole];
-    return binding?.kind === 'local-file' ? binding.lastSeen.size : 0;
-  };
-  const items = choices.map(choice => store.sources.get(sourceKey(choice)) ??
-    store.sources.set(sourceKey(choice), { choice, marks: { status: 'queued' } }).get(sourceKey(choice))!)
-    .filter(item => item.marks.status === 'queued');
-  if (!first) items.sort((left, right) => size(left) - size(right));
-  store.queue = first ? [...new Set([...items, ...store.queue])] : [...new Set([...store.queue, ...items])];
-  if (store.running) return;
-  store.running = true;
-  void (async () => {
-    for (let next: Ahead | undefined; stores.get(host) === store && (next = store.queue.shift());)
-      await prepare(host, store, next).catch(() => { /* The editor prepares it again when it opens. */ });
-    store.running = false;
-  })();
-}
-/** Stops preparing ahead, keeping the marks already prepared. */
-function stopAhead(host: AuthoritiesHost) {
-  const store = stores.get(host);
-  if (!store) return;
-  store.queue = []; store.abort.abort(); store.abort = new AbortController();
-  for (const [id, ahead] of store.sources) if (ahead.marks.status !== 'ready') store.sources.delete(id);
-}
-/** The marks of the source on screen: at once if prepared, else prepared now, not behind the queue. */
-function preparedMarks(host: AuthoritiesHost, product: AuthoritiesProduct, choice: Choice): Prepared | Promise<Prepared> {
-  const store = storeFor(host, product), ahead = store.sources.get(sourceKey(choice));
-  if (ahead?.marks.status === 'ready') return ahead.marks.prepared;
-  const item = ahead ?? store.sources.set(sourceKey(choice), { choice, marks: { status: 'queued' } }).get(sourceKey(choice))!;
-  store.queue = store.queue.filter(queued => queued !== item);
-  return prepare(host, store, item);
-}
-
-/** Whether a source's automatic marks can be prepared now: none are saved, and its text is not
- *  still being recognized. */
-const preparable = (product: AuthoritiesProduct, choice: Choice, tracked?: SourceOcrPanel['tracked']) =>
-  !product.state.authorities[choice.authorityId].annotations?.[choice.bindingRole] &&
-  !recognizing(tracked?.[choice.bindingRole]);
-/**
- * Prepares each attached source's automatic marks in the background once its PDF is attached, so
- * the editor shows a source's marks the moment it opens. A scan still being recognized waits for
- * its text; a source with highlights saved is not prepared again. Without a draft, as while a
- * build runs, it stops, so nothing it reads competes with the build.
- */
-export function useHighlightsAhead(host: AuthoritiesHost, product: AuthoritiesProduct | undefined,
-  tracked?: SourceOcrPanel['tracked']) {
-  const choices = product && product.state.outputMode !== 'table' && product.state.settings.passageMarking !== 'none'
-    ? choicesFor(product, new Map()).filter(choice => preparable(product, choice, tracked)) : [];
-  const key = product && choices.length ? `${draftKey(product)}\0${choices.map(sourceKey).join('\0')}` : '';
-  useEffect(() => { if (key) prepareAhead(host, product!, choices); else stopAhead(host); }, [host, key]); // eslint-disable-line react-hooks/exhaustive-deps
-}
 /**
  * Highlights saved for review keep the marks they were prepared with, so a new choice prepares
  * their automatic marks again; marks the reviewer added stay. A source that cannot be read keeps
@@ -360,7 +257,6 @@ export function AuthoritiesHighlights({ product, tabs, host, busy, ocr, onAction
         if (entries.length) onAction({ type: 'set-annotations', entries });
       });
   }, [pending, product]); // eslint-disable-line react-hooks/exhaustive-deps
-  useHighlightsAhead(host, product, ocr.tracked);
   if (product.state.outputMode === 'table') return null;
   const preparing = remarking.stage === 'preparing';
   const choose = (passageMarking: Marking) => {
@@ -460,22 +356,18 @@ function AuthoritiesHighlightEditor({ product, choices: initialChoices, host, oc
     setSelectedId(null); setFocus(undefined); setError(''); setTextError('');
   }, [role, source, base, host]);
   const readDocument = useEffectEvent((key: string) => documents[key]);
-  const preparableNow = useEffectEvent((choice: Choice) => preparable(base, choice, ocr.tracked));
   const currentRole = useEffectEvent(() => role);
-  useEffect(() => {
-    const saved = base.state.authorities[source.authorityId].annotations?.[role];
-    // The sources after this one are prepared next, in the order the editor moves through them.
-    const at = choices.indexOf(source);
-    if (!saved && base.state.settings.passageMarking !== 'none')
-      prepareAhead(host, base, [...choices.slice(at + 1), ...choices.slice(0, at)].filter(preparableNow), true);
-  }, [role, source, base, host, choices]);
   /** Reads, checks and opens one source's PDF and its marks. */
   const open = useEffectEvent(async (choice: Choice, signal: AbortSignal) => {
     const key = choice.bindingRole, saved = base.state.authorities[choice.authorityId].annotations?.[key];
     const automatic = !saved && base.state.settings.passageMarking !== 'none';
-    // Its marks are prepared now, while its bytes are read.
-    const marks = automatic && host.prepareAnnotations && host.readSource ? preparedMarks(host, base, choice) : undefined;
-    if (marks instanceof Promise) marks.catch(() => { /* Reported once its PDF is open. */ });
+    const marks = automatic && host.prepareAnnotations && host.readSource
+      ? host.prepareAnnotations(base, choice.authorityId, key, () => host.readSource!(base, key, signal), signal)
+        .then(({ annotations, pageMarked }) => {
+          if (annotations.sourceSha256 !== choice.sourceSha256) throw new Error('The marking source does not match this PDF.');
+          return { set: annotations, warning: pageMarkedWarning(pageMarked) };
+        }) : undefined;
+    marks?.catch(() => { /* Reported once its PDF is open. */ });
     if (!host.readSource) throw new Error('This source cannot be opened.');
     const blob = await host.readSource(base, key, signal);
     // The host reads the PDF the draft names (its version or its file, checked against the draft's hash).
@@ -486,13 +378,10 @@ function AuthoritiesHighlightEditor({ product, choices: initialChoices, host, oc
     if (saved && saved.sourceSha256 !== hash)
       throw new Error('Saved highlights belong to a different PDF. Relink the original PDF before editing them.');
     const set = saved ?? emptyAnnotationSet(hash);
-    // Decide against the current state, not a ref checked before React applies this update.
     const place = ({ set, warning }: Prepared, review: OpenPdf['review']) => setDocuments(values =>
       values[key] && values[key].review !== 'preparing' ? values : {...values,
         [key]:{set,history:[set.marks],position:0,warning,saved:set.marks,review}});
-    // Marks prepared ahead open with their PDF, in the same step.
-    const ready = !automatic ? { set, warning: '' } : marks instanceof Promise ? undefined : marks;
-    if (ready) return place(ready, 'ready');
+    if (!automatic) return place({ set, warning: '' }, 'ready');
     place({ set, warning: '' }, 'preparing');
     let prepared: Prepared;
     try {

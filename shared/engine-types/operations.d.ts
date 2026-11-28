@@ -106,7 +106,6 @@ import type { ProviderCitationMatch } from "./ProviderCitationMatch";
 import type { ProviderTextSourceKind } from "./ProviderTextSourceKind";
 import type { ProvisionExcerpt } from "./ProvisionExcerpt";
 import type { ProvisionsPdf } from "./ProvisionsPdf";
-import type { PureReferenceClause } from "./PureReferenceClause";
 import type { QuotationDiff } from "./QuotationDiff";
 import type { QuoteCitationUnit } from "./QuoteCitationUnit";
 import type { QuoteContext } from "./QuoteContext";
@@ -120,12 +119,14 @@ import type { ReviewUnit } from "./ReviewUnit";
 import type { Search } from "./Search";
 import type { SearchQuery } from "./SearchQuery";
 import type { SourceLinkRequest } from "./SourceLinkRequest";
+import type { SourcePart } from "./SourcePart";
 import type { SourcePdf } from "./SourcePdf";
 import type { SourceRequest } from "./SourceRequest";
 import type { SourceSplit } from "./SourceSplit";
 import type { SourceText } from "./SourceText";
 import type { SourceTextRequest } from "./SourceTextRequest";
 import type { SplitTier } from "./SplitTier";
+import type { StandaloneTableOfAuthorities } from "./StandaloneTableOfAuthorities";
 import type { StatuteCandidate } from "./StatuteCandidate";
 import type { StatuteHit } from "./StatuteHit";
 import type { StoreDocument } from "./StoreDocument";
@@ -155,6 +156,10 @@ export interface EngineOperations {
    * and the table appended where asked (Word's own fields, a linked list or a ruled table).
    */
   docxTableOfAuthorities(bytes: Uint8Array, units: ReadonlyArray<DocxUnit>, marks: ReadonlyArray<DocxAuthorityMark>, delivery: DocxTableDelivery, linked: ReadonlyArray<DocxLinkedAuthority>): Promise<DocxWritten>;
+  /**
+   * Renders a standalone Table of Authorities Word document (ruled table, linked list, or dotted-leader list).
+   */
+  docxStandaloneTableOfAuthorities(spec: StandaloneTableOfAuthorities): Promise<Written>;
   /**
    * Accepted corrections written as tracked changes by "Beaver", each word they change its own revision, with the
    * ids that reject them again; refused whole where any no longer matches the document.
@@ -387,13 +392,11 @@ export interface EngineOperations {
    */
   citationUrl(citation: Citation, anchor?: boolean | null): string | null;
   /**
-   * Each source court's code with its CanLII route ("fc": "fct").
-   */
-  /**
    * The CanLII page an alias's target ("onca/2019onca1") names, in French where `french`; with `pdf`, its PDF; null
    * where the target names no decision.
    */
-  canliiAliasTarget(target: string, french?: boolean | null, pdf?: boolean | null): string | null;  /**
+  canliiAliasTarget(target: string, french?: boolean | null, pdf?: boolean | null): string | null;
+  /**
    * Each number the pinpoints write, linked on its own to the place the page at `url` has for it.
    */
   pinpointLinks(pinpoints: ReadonlyArray<Pinpoint>, url: string): Array<PinpointLink>;
@@ -426,7 +429,7 @@ export interface EngineOperations {
   /**
    * A note's clauses where it is only ibid and supra references; null otherwise.
    */
-  pureReferenceClauses(text: string): Array<PureReferenceClause> | null;
+  pureReferenceClauses(text: string): Array<SourcePart> | null;
   /**
    * A note split into its citation parts, offsets in `offsetUnit` (bytes by default).
    */

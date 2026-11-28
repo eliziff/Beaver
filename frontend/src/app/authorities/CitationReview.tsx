@@ -12,13 +12,25 @@ import type { Finding } from './QuotationFinding';
 import { caretAt, citationMarksChanged, citationSelection, clearCitationMarks, locateCitationUnits, markCitations, marksOf, paintCitations,
   selectedUnit, unitText, wholeUnit, type CitationPaint, type CitationSelection, type LocatedUnit, type PaintMode,
   type UnitText } from './citationDocument';
-import { pinpointEdit as edit, placedPins } from './reviewEdits';
 import './citationReview.css';
 
-function CitationText({ text, italic }: { text: string; italic?: number | readonly [number, number] }) {
+const CitationText = ({ text, italic }: { text: string; italic?: number | readonly [number, number] }) => {
   const [start, end] = typeof italic === 'number' ? [0, italic] : italic ?? [0, 0];
   return end <= start ? <>{text}</> : <>{text.slice(0, start)}<i>{text.slice(start, end)}</i>{text.slice(end)}</>;
+};
+
+type Pin = AuthorityOccurrence['pinpoints'][number] & { start: number; end: number };
+export function placedPins(item: AuthorityOccurrence): Pin[] {
+  return item.pinpoints.flatMap(pin => {
+    if (pin.start !== undefined && pin.end !== undefined) return [pin as Pin];
+    const span = item.pinpointSpan, at = span ? item.pinpoints.length === 1 ? 0 : span.text.indexOf(pin.text) : -1;
+    return span && at >= 0 ? [{ ...pin, start: span.start + at, end: item.pinpoints.length === 1 ? span.end
+      : span.start + at + pin.text.length }] : [];
+  });
 }
+export const pinpointEdit = (pins: Pin[]): PinpointEdit =>
+  pins.map(({ start, end, kind }) => ({ start, end, ...(kind && { kind: kind as PinpointEdit[number]['kind'] }) }));
+const edit = pinpointEdit;
 
 type Unit = AuthoritiesProduct['state']['units'][number];
 const SCROLLERS = '.beaver-pdf-scroll,.docx-view-scroll,.citation-fallback>div';
@@ -119,7 +131,6 @@ const Outline = memo(function Outline({ product, occurrences, findings, busy, on
   </>;
 });
 
-type Pin = ReturnType<typeof placedPins>[number];
 type PinpointEdit = Extract<AuthoritiesAction, { type: 'set-pinpoints' }>['pinpoints'];
 /** Each locator kind by its symbol and name. Clicking a pinpoint's symbol steps through the first three. */
 const KINDS: Record<string, [symbol: string, name: string]> = { paragraph: ['¶', 'Paragraph'], page: ['p.', 'Page'],
@@ -308,35 +319,31 @@ function Review({ product, host, sourceVersion, occurrences, selected, authoriti
     else if (scroll) { scrollPending.current = true; activate(); }
   };
   // The active unit as rendered: its place in the document, or the extracted text shown instead.
-  const locate = () => {
-    const fallback = fallbackRef.current, location = fallback && unit ? wholeUnit(unit, fallback)
-      : locations.current.find(item => item.unit.id === unit?.id && item.root.isConnected);
+  const unitInfo = (target = unit, last = false) => {
+    const fallback = fallbackRef.current;
+    const location = fallback && target ? wholeUnit(target, fallback)
+      : target && locations.current[last ? 'findLast' : 'find'](item => item.unit.id === target.id && item.root.isConnected);
     if (!location) return null;
-    if (!texts.current.has(location)) texts.current.set(location, unitText(location));
-    return { location, text: texts.current.get(location)! };
+    const text = texts.current.get(location) ?? texts.current.set(location, unitText(location)).get(location)!;
+    return { location, text };
   };
+  const locate = () => unitInfo();
   // The document's selection, read again by every command: a key pressed straight after selecting
   // arrives before the `selectionchange` that refreshes `selection`.
   const liveRange = () => window.getSelection()?.rangeCount ? window.getSelection()!.getRangeAt(0) : null;
   const readSelection = () => {
-    const range = liveRange(), location = !range || range.collapsed ? null : fallbackRef.current?.contains(range.startContainer)
-      ? locate()?.location : selectedUnit(locations.current, range);
-    if (location && !texts.current.has(location)) texts.current.set(location, unitText(location));
-    const span = location && citationSelection(location, texts.current.get(location), range);
+    const range = liveRange(), fallback = !!(range && !range.collapsed && fallbackRef.current?.contains(range.startContainer));
+    const location = !range || range.collapsed ? null : fallback ? unitInfo()?.location : selectedUnit(locations.current, range);
+    const text = location ? texts.current.get(location) ?? texts.current.set(location, unitText(location)).get(location)! : undefined;
+    const span = location && citationSelection(location, text, range);
     return location && span && span.end > span.start ? { unitId: location.unit.id, ...span } : null;
   };
   const rememberSelection = () => setSelection(readSelection());
-  // "layout" measures every page again; "active" redraws the active citation; "scroll" repaints only
-  // when the pages in view change. Pages whose marks changed are measured again in any mode.
   /** Where the active citation's pinpoints are written in the rendered document. */
   const pinRanges = () => {
     const { selected, product } = live.current, own = selected && product.state.units.find(item => item.id === selected.unitId);
-    const location = !selected || !own ? null : fallbackRef.current ? wholeUnit(own, fallbackRef.current)
-      : locations.current.findLast(item => item.unit.id === own.id && item.root.isConnected);
-    if (!selected || !location) return [];
-    if (!texts.current.has(location)) texts.current.set(location, unitText(location));
-    const text = texts.current.get(location)!;
-    return placedPins(selected).flatMap(pin => text.range(text.index(pin.start), text.index(pin.end)) ?? []);
+    const info = selected ? unitInfo(own || undefined, true) : null;
+    return selected && info ? placedPins(selected).flatMap(pin => info.text.range(info.text.index(pin.start), info.text.index(pin.end)) ?? []) : [];
   };
   const paint = (next: PaintMode) => {
     if (painting.current) cancelAnimationFrame(painting.current.frame);
@@ -487,10 +494,8 @@ function Review({ product, host, sourceVersion, occurrences, selected, authoriti
     marksOf(root, selected.id).forEach(mark => { mark.dataset.active = ''; });
     repaint('active');
   }, [error, located, ready, source, selected?.id, units, product.state.occurrences]); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => { if (!busy) { preview.current = {}; repaint('active'); } }, [busy]); // eslint-disable-line react-hooks/exhaustive-deps
-  // The active citation's pinpoints are drawn again in the frame that shows their edit.
   const pinKey = selected && JSON.stringify(placedPins(selected).map(({ start, end }) => [start, end]));
-  useLayoutEffect(() => { repaint('active'); }, [pinKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (!busy) preview.current = {}; repaint('active'); }, [busy, pinKey]); // eslint-disable-line react-hooks/exhaustive-deps
   // Bands follow the text through scrolling, zoom and layout changes.
   useEffect(() => {
     const root = documentRef.current, scroll = () => repaint('scroll');
@@ -500,7 +505,6 @@ function Review({ product, host, sourceVersion, occurrences, selected, authoriti
     root.addEventListener('scroll', scroll, true);
     return () => { observer?.disconnect(); root.removeEventListener('scroll', scroll, true); };
   }, [source, ready]); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => () => { if (painting.current) cancelAnimationFrame(painting.current.frame); flushNudge(); }, []);
   useEffect(() => {
     document.addEventListener('selectionchange', rememberSelection);
     return () => document.removeEventListener('selectionchange', rememberSelection);
@@ -509,7 +513,7 @@ function Review({ product, host, sourceVersion, occurrences, selected, authoriti
     const own = selection?.unitId === selected?.unitId && selection;
     onFocusChange?.(selected && !hidden ? { itemId: selected.id, ...(own && { selection: { start: own.start, end: own.end } }) } : undefined);
   }, [selected?.id, selection, onFocusChange, hidden]); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => () => onFocusChange?.(), [onFocusChange]);
+  useEffect(() => () => { if (painting.current) cancelAnimationFrame(painting.current.frame); flushNudge(); onFocusChange?.(); }, [onFocusChange]);
   // The review fills what its scroll frame shows below it, so nothing under it is cut off.
   const fitted = useRef('');
   useLayoutEffect(() => {

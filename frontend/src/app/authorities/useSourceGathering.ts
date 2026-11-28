@@ -3,7 +3,6 @@ import { autoFetchToast } from "../../../../shared/auto-fetch-toast.mjs";
 import { folderWatch, type FolderWatchState } from "../../../../shared/folder-watch.mjs";
 import { toValue, useMachine } from "@/app/lib/useMachine";
 import type { AuthoritiesBookSlot, AuthoritiesHost, AuthoritiesSourceIssue } from "./host";
-import type { EditLog } from "./reviewEdits";
 import type { AuthoritiesProduct, AuthoritySourceLanguage } from "./types";
 import {
   bookPreferences, errorText, folderFileId, isLibraryDocument, isPdfChoice, pdfChoiceName,
@@ -22,13 +21,13 @@ export type GatherWork = { kind: "idle" } | { kind: "working"; label: string; mo
 
 export function useSourceGathering({
   host, draft, draftRef, settled, citationKey, stage, busy, projectId, manualTitle, preferences,
-  missingPdfsCount, app, appFinding, log, latestWork, setWork, adopt, adoptSourceWrite, run, doing,
+  missingPdfsCount, app, appFinding, latestWork, setWork, adopt, adoptSourceWrite, run, doing,
   setMessage, setFailure, setLanguageDialog, setSourceIssueState,
 }: {
   host: AuthoritiesHost; draft?: AuthoritiesProduct; draftRef: MutableRefObject<AuthoritiesProduct | undefined>;
   settled?: AuthoritiesProduct; citationKey: string; stage: Step; busy: boolean; projectId?: string;
   manualTitle: string; preferences: StartPreferences; missingPdfsCount: number; app?: boolean; appFinding?: boolean;
-  log: MutableRefObject<EditLog>; latestWork: MutableRefObject<GatherWork>; setWork: (next: GatherWork) => void;
+  latestWork: MutableRefObject<GatherWork>; setWork: (next: GatherWork) => void;
   adopt: (next?: AuthoritiesProduct, navigate?: boolean, preserveTab?: boolean) => boolean;
   adoptSourceWrite: (next: AuthoritiesProduct) => boolean;
   run: <T>(operationFn: () => Promise<T>, done: (value: T) => void, success?: string, started?: GatherWork) => Promise<void>;
@@ -91,8 +90,7 @@ export function useSourceGathering({
     if (!draftRef.current) return;
     // Sources still being gathered in the background: Sources opens now, and they arrive in it.
     const background = latestGathering.current;
-    if ((background.phase === "running" || background.phase === "found") && background.id === draftRef.current.id &&
-        !log.current.saving.length) {
+    if ((background.phase === "running" || background.phase === "found") && background.id === draftRef.current.id) {
       const id = draftRef.current.id;
       void run(() => host.act(id, { type: "set-stage", stage: "sources" }),
         adopt, "", { kind: "working", label: "Opening Sources", movingTo: "sources" });

@@ -6,8 +6,7 @@ import { Button } from "@/app/components/ui/button";
 import { Input } from "@/app/components/ui/input";
 import { cn, formatDateTime } from "@/app/lib/utils";
 import type { WorkProductMetadata } from "@/app/lib/workProducts";
-import { AuthoritiesCourtField } from "./BookFront";
-import { SelectField } from "./BuildPanel";
+import { AuthoritiesCourtField, Choice } from "./BookFront";
 import { FileInputButton } from "./FileInputButton";
 import type { AuthorityIdentity, AuthorityKind } from "./types";
 import { authorityName, courtChosen, type StartPreferences } from "./workspaceHelpers";
@@ -109,7 +108,7 @@ export function AuthorityDetailsModal({ open, busy, authority, onClose, onSave }
     fit
     primaryAction={{ label: action, disabled: busy || !citation.trim(), onClick: submit }}>
     <div className="grid gap-4 pb-5">
-      <SelectField label="Type" value={kind} onChange={setKind}
+      <Choice label="Type" value={kind} onChange={setKind}
         options={[{ value: "case", label: "Case" }, { value: "legislation", label: "Legislation" },
           { value: "commentary", label: "Commentary" }, { value: "other", label: "Other" }]} />
       <label className="text-sm font-medium text-gray-800">Citation

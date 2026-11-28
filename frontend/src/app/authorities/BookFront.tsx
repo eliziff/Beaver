@@ -326,7 +326,7 @@ export function PagesStep({ settings, disabled, onChange }: {
   </FrontLayout>;
 }
 
-function Choice<T extends string>({ label, value, options, onChange, disabled, placeholder = null }: {
+export function Choice<T extends string>({ label, value, options, onChange, disabled, placeholder = null }: {
   label: string; value: T | ""; options: ReadonlyArray<{ value: T; label: string }>; onChange: (value: T) => void;
   disabled?: boolean; placeholder?: string | null;
 }) {
@@ -394,6 +394,8 @@ export function BookFrontModal({ host, draft, busy, step: first, jurisdictionOrd
     if (coverForm(profileId) === "alberta" && cover.contact) void host.filingContact?.save(savedCover(cover).contact!)
       .catch(() => undefined);
   };
+  const patchSettings = (patch: Partial<Settings>) => setSettings((current) => ({ ...current, ...patch }));
+  const patchOwn = (slot: FrontSlot, value: OwnFront) => setOwn((current) => ({ ...current, [slot]: value }));
   const step = FRONT_STEPS[at];
   const courtField = <AuthoritiesCourtField value={profileId} preferredKeys={jurisdictionOrder} disabled={busy} bookOnly={manual}
     onChange={(next) => { setProfileId(next); setSettings({}); }} />;
@@ -405,18 +407,14 @@ export function BookFrontModal({ host, draft, busy, step: first, jurisdictionOrd
     primaryAction={{ label: "Save", disabled: busy || !actions.length && !chosen.length, onClick: save }}>
     <StepTabs steps={FRONT_STEPS} at={at} disabled={busy} onStep={setAt} />
     {step === "Cover" ? <FrontStep slot="cover" host={host} draft={front} actions={preview} value={own.cover} pdfs={pdfs}
-      disabled={busy} onChange={(cover) => setOwn((current) => ({ ...current, cover }))} court={courtField}>
+      disabled={busy} onChange={(value) => patchOwn("cover", value)} court={courtField}>
       <CoverFields cover={cover} profileId={profileId} settings={shown} disabled={busy} onCover={setEdited} court={courtField}
-        onSettings={(patch) => setSettings((current) => ({ ...current, ...patch }))} />
+        onSettings={patchSettings} />
     </FrontStep>
-    : step === "Pages" ? <PagesStep settings={shown} disabled={busy}
-      onChange={(patch) => setSettings((current) => ({ ...current, ...patch }))} />
+    : step === "Pages" ? <PagesStep settings={shown} disabled={busy} onChange={patchSettings} />
     : <FrontStep slot="index" host={host} draft={front} actions={preview} value={own.index} pdfs={pdfs} disabled={busy}
-      onChange={(index) => setOwn((current) => ({ ...current, index }))}
-      own={<IndexFields own settings={shown} disabled={busy}
-        onChange={(patch) => setSettings((current) => ({ ...current, ...patch }))} />}>
-      <IndexFields settings={shown} disabled={busy}
-        onChange={(patch) => setSettings((current) => ({ ...current, ...patch }))} />
+      onChange={(value) => patchOwn("index", value)} own={<IndexFields own settings={shown} disabled={busy} onChange={patchSettings} />}>
+      <IndexFields settings={shown} disabled={busy} onChange={patchSettings} />
     </FrontStep>}
   </Modal>;
 }

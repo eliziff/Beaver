@@ -1,5 +1,5 @@
 import { attachAuthoritySource, attachedAuthoritySources, removeUnusedBinding, replaceSource } from "mike/shared/authorities-sources.mjs";
-import { courtCover } from "mike/shared/authorities-cover.mjs";
+import { applyCourtProfile } from "mike/shared/authorities-cover.mjs";
 import { authorityProcedure } from "mike/shared/authorities-order.mjs";
 import {
   AuthoritiesDomainError,
@@ -8,7 +8,6 @@ import {
   type AuthoritiesAction,
   type AuthoritiesBuildSettings,
   type AuthoritiesDraft,
-  type AuthoritiesSettings,
 } from "./authoritiesDomain";
 import {
   authorityFromSeed,
@@ -330,30 +329,12 @@ export function applyAuthoritiesAction(draft: AuthoritiesDraft, action: Authorit
       if (draft.import.kind === "manual" && profile.locked?.outputMode === "table") {
         throw new AuthoritiesDomainError("That court profile requires a filing document.");
       }
-      // A setting still at the outgoing court's default was never chosen, so it takes the new court's;
-      // any other is the user's and stays, unless the new court locks it or does not offer it.
-      const previous = authoritiesProfile(draft.settings.profileId);
-      const defaults: Partial<AuthoritiesBuildSettings> = previous.defaults.settings;
-      const unchosen = (key: string, value: unknown) => Object.hasOwn(defaults, key) &&
-        JSON.stringify(defaults[key as keyof AuthoritiesBuildSettings]) === JSON.stringify(value);
-      const chosen = Object.entries(draft.settings).filter(([key, value]) => key !== "profileId" &&
-        !unchosen(key, value) && (key !== "filingMedium" && key !== "bookRole" ||
-          !!profile.options?.[key]?.some((option) => option.value === value)));
-      const settings: AuthoritiesSettings = {
-        profileId: action.profileId,
-        ...structuredClone(profile.defaults.settings), ...structuredClone(Object.fromEntries(chosen)),
-        ...structuredClone(profile.locked?.settings ?? {}),
-      };
-      if (profile.requirements?.markedPassages && settings.passageMarking === "none")
-        settings.passageMarking = profile.defaults.settings.passageMarking;
-      const sourceModeChanged = settings.sourceMode !== draft.settings.sourceMode;
-      draft.outputMode = draft.import.kind === "manual" ? "book" : profile.locked?.outputMode ??
-        (draft.outputMode === previous.defaults.outputMode ? profile.defaults.outputMode : draft.outputMode);
-      draft.settings = settings;
-      draft.cover = courtCover(draft.cover, previous.id, profile.id);
-      if (draft.import.kind === "document" && draft.import.fileType === "pdf" &&
-          draft.insertIntoDocument === !!previous.requirements?.documentOutputDefault)
-        draft.insertIntoDocument = !!profile.requirements?.documentOutputDefault;
+      const next = applyCourtProfile(draft, action.profileId);
+      const sourceModeChanged = next.settings.sourceMode !== draft.settings.sourceMode;
+      draft.settings = structuredClone(next.settings);
+      draft.outputMode = next.outputMode;
+      draft.insertIntoDocument = next.insertIntoDocument;
+      draft.cover = structuredClone(next.cover);
       if (sourceModeChanged) clearAutomaticSources(draft);
       break;
     }

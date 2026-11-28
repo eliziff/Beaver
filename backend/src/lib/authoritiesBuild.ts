@@ -403,13 +403,8 @@ async function prepareAuthorityBook(
         !role || !parties.length || parties.some((party) => !party)))) {
     throw new Error("Add the Court file number and complete party names and roles for the Federal Form 66 cover.");
   }
-  const authorityRows = groups.flatMap(({ entries }) => entries.filter(({ authority }) =>
-    authorityReproducedInBook(draft, authority)));
-  const rows: BookRow[] = [...authorityRows.map((entry) => ({
-    key: `authority:${entry.authority.id}`, name: entry.name, italic: entry.italic, tab: entry.tab,
-    sourceUrl: entry.sourceUrl,
-  }))];
-  if (!rows.length) throw new Error("Add at least one authority before building the book.");
+  const authorityRows = groups.flatMap(({ entries }) => entries.filter(({ authority }) => authorityReproducedInBook(draft, authority)));
+  if (!authorityRows.length) throw new Error("Add at least one authority before building the book.");
   let marked = 0;
   const marking = () => progress?.(`Marking passages · ${marked} of ${authorityRows.length}`);
   marking();
@@ -449,22 +444,18 @@ async function prepareAuthorityBook(
       const offset = source.pageCount;
       source.parts.push({ kind: "pdf", bytes: rebuilt.bytes, headings: [] });
       excerpt!.push(...Array.from({ length: rebuilt.pageCount }, (_, index) => offset + index));
-      // Each rebuilt provision is bookmarked where it begins in the rebuilt pages.
       rebuiltBookmarks = missing.map(({ kind, label }, index) => ({ title: locatorLabel(kind, label),
         pageIndex: offset + (rebuilt.starts[index] ?? 0) }));
     }
-    // With no placed or manually marked passage and no provider reconstruction, retain the whole Act.
     const pages = read?.wholeUnlessRebuilt && !rebuilt ? null : excerpt;
-    // The court's extract names the database holding the decision in full on each page.
-    // An authority without a PDF has the one page the book draws naming it.
     return { ...source, pageIndices: pages ?? (!source.parts ? [0] : [...Array(source.pageCount).keys()]),
       databaseReference: pages && courtExtract(draft, source.authority!) ? freePublicDatabaseReference(source.authority!) : null,
       excerpt: !!pages, rebuiltBookmarks };
   }));
-  const rowByKey = new Map(rows.map((row) => [row.key, row]));
+  const rowById = new Map(authorityRows.map((entry) => [entry.authority.id, {
+    key: `authority:${entry.authority.id}`, name: entry.name, italic: entry.italic, tab: entry.tab, sourceUrl: entry.sourceUrl }]));
   const rowGroups = groups.flatMap(({ label, entries }) => {
-    const kept = entries.filter(({ authority }) => authorityReproducedInBook(draft, authority))
-      .map(({ authority }) => rowByKey.get(`authority:${authority.id}`)!);
+    const kept = entries.flatMap(({ authority }) => rowById.has(authority.id) ? [rowById.get(authority.id)!] : []);
     return kept.length ? [{ label, entries: kept }] : [];
   });
   progress?.("Preparing the book");
@@ -658,87 +649,81 @@ export async function buildAuthorities(input: AuthoritiesBuildInput): Promise<Au
     }
   }
   input.signal?.throwIfAborted();
-  const builtAt = new Date().toISOString();
+  return buildReceiptAndArtifacts(input, built, wanted, profile, inputs, tableGroups, bookGroups, tabbed, linkWarnings);
+}
+
+function outputSteps(role: string, mimeType: string, settings: AuthoritiesDraft["settings"],
+  insertIntoDocument: boolean, tabbed: boolean, tableGroups: ReturnType<typeof groupedEntries>) {
+  if (role === "link-report") return ["Listed citations needing manual PDF links"];
+  if (role === "final-pdf") return ["Combined the brief and complete Book of Authorities", "Preserved book index links and bookmarks",
+    ...settings.linkTabs ? ["Linked citations to book tabs"] : [],
+    ...settings.linkPinpoints ? ["Linked verified PDF pinpoints"] : []];
+  if (role === "table") return ["Rendered grouped Table of Authorities"];
+  if (role.startsWith("book")) return ["Combined attached PDFs", "Added index links and PDF bookmarks"];
+  if (mimeType === "application/pdf") return ["Appended the linked Table of Authorities",
+    ...tableGroups.some(({ entries }) => entries.some(({ sourceUrl }) => !sourceUrl))
+      ? ["Appended unlinked authority PDFs with bookmarks"] : []];
+  const deliverySteps = {
+    "linked-append": ["Appended the linked Table of Authorities to the Word document"],
+    "ruled-append": ["Appended the Table of Authorities to the Word document as a ruled table"],
+    "native-marks": ["Marked citations with native Word TA fields"],
+    "native-append": ["Marked citations with native Word TA fields", "Added a native Word TOA field on a final page"],
+  }[settings.tableDelivery];
+  return [...insertIntoDocument ? deliverySteps : [], ...tabbed ? ["Added the tab reference after each citation"] : []];
+}
+
+function buildReceiptAndArtifacts(
+  input: AuthoritiesBuildInput, built: ReturnType<typeof artifact>[], wanted: RequestedRole[],
+  profile: ReturnType<typeof authoritiesProfile>, inputs: WorkProductBuildReceipt["inputs"],
+  tableGroups: ReturnType<typeof groupedEntries>, bookGroups: ReturnType<typeof groupedEntries>,
+  tabbed: boolean, linkWarnings: AuthoritiesBuildReceipt["linkWarnings"],
+): AuthoritiesBuildResult {
+  const { draft } = input, builtAt = new Date().toISOString();
   const settings: WorkProductBuildReceipt["settings"] = {
-    profileId: input.draft.settings.profileId, outputMode: input.draft.outputMode,
-    stateSha256: canonicalJsonSha256(input.draft),
+    profileId: draft.settings.profileId, outputMode: draft.outputMode,
+    stateSha256: canonicalJsonSha256(draft),
     settingsSha256: canonicalJsonSha256({
-      schemaVersion: "beaver.authorities-build.v1",
-      draftSchemaVersion: input.draft.schemaVersion,
-      title: input.title,
-      outputMode: input.draft.outputMode,
-      insertIntoDocument: input.draft.insertIntoDocument,
-      settings: input.draft.settings,
-      cover: input.draft.cover,
-      bookParts: input.draft.bookParts,
+      schemaVersion: "beaver.authorities-build.v1", draftSchemaVersion: draft.schemaVersion,
+      title: input.title, outputMode: draft.outputMode, insertIntoDocument: draft.insertIntoDocument,
+      settings: draft.settings, cover: draft.cover, bookParts: draft.bookParts,
       renderers: wanted.map((role) => [role, RENDERERS[role]]),
     }),
     sourceReceiptIds: [...new Set([
       ...(profile.sourceIds ?? []),
-      ...Object.values(input.draft.authorities).flatMap(({ evidenceIds }) => evidenceIds),
-      ...Object.values(input.draft.occurrences).flatMap(({ evidenceIds }) => evidenceIds),
+      ...Object.values(draft.authorities).flatMap(({ evidenceIds }) => evidenceIds),
+      ...Object.values(draft.occurrences).flatMap(({ evidenceIds }) => evidenceIds),
     ])].sort(),
     audit: { effective: null, valuesJson: canonicalJson({ title: input.title,
-      outputMode: input.draft.outputMode, insertIntoDocument: input.draft.insertIntoDocument,
-      settings: input.draft.settings, cover: input.draft.cover,
-      bookParts: input.draft.bookParts,
-      authorityOrder: input.draft.authorityOrder,
-      authorities: input.draft.authorityOrder.map((id) => {
-        const authority = input.draft.authorities[id];
-        return { id, citation: authority.citation, name: authority.name,
-          displayName: authority.displayName,
-          excluded: authority.excluded,
-          source: authority.source };
+      outputMode: draft.outputMode, insertIntoDocument: draft.insertIntoDocument,
+      settings: draft.settings, cover: draft.cover, bookParts: draft.bookParts, authorityOrder: draft.authorityOrder,
+      authorities: draft.authorityOrder.map((id) => {
+        const { citation, name, displayName, excluded, source } = draft.authorities[id];
+        return { id, citation, name, displayName, excluded, source };
       }) }) },
   };
   const artifacts = Object.fromEntries(built.map((item) => [item.role, { ...item,
     receipt: { schemaVersion: "beaver.work-product-build.v2", builtAt,
       workProduct: { ...input.workProduct, kind: "authorities" }, inputs, settings,
-      steps: item.role === "link-report" ? ["Listed citations needing manual PDF links"]
-        : item.role === "final-pdf" ? ["Combined the brief and complete Book of Authorities",
-          "Preserved book index links and bookmarks",
-          ...(input.draft.settings.linkTabs ? ["Linked citations to book tabs"] : []),
-          ...(input.draft.settings.linkPinpoints ? ["Linked verified PDF pinpoints"] : [])]
-        : item.role === "table" ? ["Rendered grouped Table of Authorities"]
-        : item.role.startsWith("book")
-          ? ["Combined attached PDFs", "Added index links and PDF bookmarks"]
-          : item.mimeType === "application/pdf"
-            ? ["Appended the linked Table of Authorities",
-              ...tableGroups.some(({ entries }) => entries.some(({ sourceUrl }) => !sourceUrl))
-                ? ["Appended unlinked authority PDFs with bookmarks"] : []]
-          : [...!input.draft.insertIntoDocument ? []
-            : input.draft.settings.tableDelivery === "linked-append"
-              ? ["Appended the linked Table of Authorities to the Word document"]
-            : input.draft.settings.tableDelivery === "ruled-append"
-              ? ["Appended the Table of Authorities to the Word document as a ruled table"]
-              : ["Marked citations with native Word TA fields",
-                ...input.draft.settings.tableDelivery === "native-marks" ? []
-                  : ["Added a native Word TOA field on a final page"]],
-            ...tabbed ? ["Added the tab reference after each citation"] : []],
+      steps: outputSteps(item.role, item.mimeType, draft.settings, draft.insertIntoDocument, tabbed, tableGroups),
       output: { role: item.role, filename: item.filename, mimeType: item.mimeType,
         pageCount: item.pageCount, sha256: item.sha256 } },
-  }])) as
-    AuthoritiesBuildResult["artifacts"];
+  }])) as AuthoritiesBuildResult["artifacts"];
   const outputs = Object.fromEntries(built.map(({ role, filename, mimeType, sha256, pageCount }) =>
     [role, { filename, mimeType, sha256, pageCount }])) as AuthoritiesBuildReceipt["outputs"];
-  const entries = (input.draft.outputMode === "table" ? tableGroups : bookGroups)
-    .flatMap(({ entries }) => entries);
+  const entries = (draft.outputMode === "table" ? tableGroups : bookGroups).flatMap(({ entries }) => entries);
   return { artifacts, receipt: {
     schemaVersion: "beaver.authorities-build.v1", builtAt,
     workProduct: { ...input.workProduct, kind: "authorities" }, inputs,
-    draft: { schemaVersion: input.draft.schemaVersion, outputMode: input.draft.outputMode,
-      settings: structuredClone(input.draft.settings),
-      cover: structuredClone(input.draft.cover),
-      bookParts: structuredClone(input.draft.bookParts),
-      insertIntoDocument: input.draft.insertIntoDocument,
-      document: input.draft.import.kind === "document" ? input.draft.import.snapshot : null },
+    draft: { schemaVersion: draft.schemaVersion, outputMode: draft.outputMode,
+      settings: draft.settings, cover: draft.cover, bookParts: draft.bookParts,
+      insertIntoDocument: draft.insertIntoDocument,
+      document: draft.import.kind === "document" ? draft.import.snapshot : null },
     authorities: entries.map(({ authority, name, tab }) => ({
       id: authority.id, key: authority.key, kind: authority.kind, citation: authority.citation,
-      name, tab, excluded: authority.excluded, source: structuredClone(authority.source),
-      sourceIdentity: structuredClone(authority.sourceIdentity),
-      evidenceIds: [...authority.evidenceIds], locators: structuredClone(authority.locators),
-      bindings: attachedAuthoritySources(authority.source).map(({ bindingRole }) =>
-        structuredClone(input.draft.bindings[bindingRole])),
+      name, tab, excluded: authority.excluded, source: authority.source,
+      sourceIdentity: authority.sourceIdentity,
+      evidenceIds: [...authority.evidenceIds], locators: authority.locators,
+      bindings: attachedAuthoritySources(authority.source).map(({ bindingRole }) => draft.bindings[bindingRole]),
     })),
     outputs,
     ...(linkWarnings && { linkWarnings }),

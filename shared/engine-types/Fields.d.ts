@@ -2,7 +2,6 @@
 import type { CitationSpan } from "./CitationSpan";
 import type { InlineReference } from "./InlineReference";
 import type { PinpointKind } from "./PinpointKind";
-import type { SourceCaseName } from "./SourceCaseName";
 import type { SourceEdition } from "./SourceEdition";
 
 /**
@@ -10,10 +9,6 @@ import type { SourceEdition } from "./SourceEdition";
  * on [`Authority`] and [`Format`].
  */
 export type Fields = { 
-/**
- * Pinned source name metadata, kept separately from the document's styled extent.
- */
-sourceCaseName?: SourceCaseName | null, 
 /**
  * Named fields from the source extractor, including unmatched optional groups.
  */
