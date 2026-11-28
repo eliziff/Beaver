@@ -346,6 +346,7 @@ export function previewEdit(product: AuthoritiesProduct, action: AuthoritiesActi
   if (action.type === "set-settings" && action.settings.sourceMode === undefined)
     return { ...product, state: { ...state, settings: { ...state.settings, ...action.settings } } };
   if (action.type === "set-document-output") return { ...product, state: { ...state, insertIntoDocument: action.enabled } };
+  if (action.type === "set-stage") return { ...product, state: { ...state, stage: action.stage } };
   if (action.type === "set-output-mode") return { ...product, state: { ...state, outputMode: action.outputMode } };
   if (action.type === "set-authority-excerpt") {
     const authority = state.authorities[action.authorityId];

@@ -199,8 +199,8 @@ export function WorkspaceModals({
     </Modal>
     <SourcesExplainer open={gather.explaining} missing={missingPdfs.length}
       onClose={gather.closeExplainer} onChooseFolder={gather.watchedFolder ? undefined : () => { gather.closeExplainer(); void gather.watchFolder(); }} />
-    <MissingPdfsModal dialog={dialog} draft={draft} draftRef={draftRef} missingPdfs={missingPdfs}
-      authorityTabs={authorityTabs} busy={busy} closeDialog={closeDialog} viewStep={viewStep} act={act} build={build} />
+    {dialog.kind === "missing" && <MissingPdfsModal dialog={dialog} draft={draft} draftRef={draftRef} missingPdfs={missingPdfs}
+      authorityTabs={authorityTabs} busy={busy} closeDialog={closeDialog} viewStep={viewStep} act={act} build={build} />}
     <PreviewAndLanguageModals dialog={dialog} draft={draft} host={host} gather={gather} closeDialog={closeDialog} />
   </>;
 }
