@@ -2,15 +2,15 @@
 # target, not once for each member's own subset (the parser's features differ by target, so each member names them).
 # The TypeScript derives (binding-types) are in every build, so exporting the types builds nothing a second way.
 [workspace.dependencies]
-legal-structure = { path = "legal-structure", features = ["structure-inference", "citator", "journal", "document-query", "binding-types"] }
-legal-structure-features = { path = "legal-structure/features", features = ["canada", "canlii", "citator", "document-query", "foreign-case", "structure-inference", "quote-verification", "binding-types"] }
+legal-structure = { path = "legal-structure", features = ["structure-inference", "citator", "journal", "document-query"] }
+legal-structure-features = { path = "legal-structure/features", features = ["canada", "canlii", "citator", "document-query", "foreign-case", "structure-inference", "quote-verification"] }
 legal-structure-model = { path = "legal-structure/model" }
 legal-citations = { path = "common-law-cite/crates/legal-citations" }
 # The citation engine's data, which only programs link (its src/lib.rs).
 legal-citations-data = { path = "common-law-cite/crates/legal-citations-data" }
 legal-citations-model = { path = "common-law-cite/crates/legal-citations-model" }
 legal-structure-stores = { path = "legal-structure/stores" }
-legal-structure-markup = { path = "legal-structure/markup", features = ["binding-types"] }
+legal-structure-markup = { path = "legal-structure/markup" }
 
 # The native consumers of the parser stack build as one workspace: one Cargo.lock resolves every
 # third-party crate once, so the addon and the grader share each dependency's

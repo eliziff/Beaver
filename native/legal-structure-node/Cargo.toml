@@ -19,9 +19,11 @@ required-features = ["binding-types"]
 # An engine is these features, and differs from another only in the crates they link: every crate below is built one
 # way. The full engine (Authorities, ALR) has them all; the lite page's has PDFs and Word documents; Authority Linker's,
 # Word documents alone (build-engine.mjs --lite, --word).
-default = ["legalpdf", "stores", "alr", "formats", "binding-types"]
+default = ["legalpdf", "stores", "alr", "formats", "binding-types", "spellcheck"]
 # Word documents, read by the parser's Word crate alone.
 docx = ["dep:legal-pdf-language"]
+# Hunspell dictionaries and spelling checks inside text operations (native builds only).
+spellcheck = ["legal-pdf-language?/spellcheck"]
 # PDFs, read by the whole parser.
 legalpdf = ["docx", "dep:legalpdf", "dep:legal-assembly"]
 # Optional pure-Rust DOC layout heads over legalpdf (wasm32 builds omit it by default).
@@ -34,7 +36,7 @@ alr = ["dep:alr-verifier", "stores"]
 formats = ["dep:document-formats"]
 # The TypeScript declarations of its wire types and the crates' it serves (src/bindings.rs, the export-types bin).
 binding-types = ["dep:ts-rs", "alr-verifier?/binding-types", "legal-structure/binding-types", "legal-structure-features/binding-types",
-    "legal-structure-stores?/binding-types", "legal-pdf-language?/binding-types", "legalpdf?/binding-types", "legal-assembly?/binding-types", "engine-bytes/binding-types"]
+    "legal-structure-markup/binding-types", "legal-structure-stores?/binding-types", "legal-pdf-language?/binding-types", "legalpdf?/binding-types", "legal-assembly?/binding-types", "engine-bytes/binding-types"]
 
 [dependencies]
 legal-citations.workspace = true
@@ -56,7 +58,7 @@ legal-assembly = { path = "../legal-assembly", optional = true }
 document-formats = { path = "../document-formats", optional = true }
 alr-verifier = { path = "../alr-verifier", optional = true }
 legal-structure-stores = { workspace = true, optional = true }
-legal-pdf-language = { path = "../../legal-pdf-parser/legal-pdf-language", optional = true }
+legal-pdf-language = { path = "../../legal-pdf-parser/legal-pdf-language", default-features = false, optional = true }
 
 # The Node addon links native OCR and layout runtimes.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
