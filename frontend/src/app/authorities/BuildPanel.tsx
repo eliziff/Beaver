@@ -21,6 +21,72 @@ import type { AuthoritiesAction, AuthoritiesBuildReceipt, AuthoritiesBuildSettin
 export type ActionHandler = (action: AuthoritiesAction,
   done?: (next: AuthoritiesProduct) => void | Promise<void>, failed?: () => void) => void;
 
+const TABLE_DELIVERIES: Record<NonNullable<AuthoritiesBuildSettings["tableDelivery"]>, string> = {
+  "native-marks": "each citation marked for Word’s Table of Authorities",
+  "linked-append": "a linked Table of Authorities on a new last page",
+  "ruled-append": "a Table of Authorities set out as a ruled table on a new last page",
+  "native-append": "each citation marked and Word’s Table of Authorities on a new last page",
+};
+
+function buildOutputRows(draft: AuthoritiesProduct, briefNote: string, onAction: ActionHandler,
+  onConfigure: (target: "word" | "final") => void): OutputRow[] {
+  const { state } = draft, settings = state.settings, profile = authoritiesProfile(settings.profileId);
+  const manual = state.import.kind === "manual";
+  const wordDocument = state.import.kind === "document" && state.import.fileType === "docx";
+  const book = state.outputMode !== "table", table = state.outputMode !== "book";
+  const lockedMode = profile.locked?.outputMode ? `${profile.label} takes a Table of Authorities, not a book.` : undefined;
+  const tabbed = (settings.citationSuffix ?? "none") !== "none";
+  const delivery = TABLE_DELIVERIES[settings.tableDelivery ?? "native-append"];
+  const wordParts = [...state.insertIntoDocument || !tabbed ? [delivery] : [], ...tabbed ? ["its tab after each citation"] : []];
+  const makeWord = (made: boolean) => {
+    onAction({ type: "set-document-output", enabled: made });
+    if (!made && tabbed) onAction({ type: "set-settings", settings: { citationSuffix: "none" } });
+    if (!made && table && !profile.locked?.outputMode) onAction({ type: "set-output-mode", outputMode: "book" });
+  };
+  return [
+    { key: "book", title: "Book of Authorities", roles: Object.keys(draft.outputs).filter((role) => /^book(?:-\d+)?$/u.test(role)),
+      made: manual ? undefined : book, madeLocked: !!profile.locked?.outputMode,
+      onMade: (made: boolean) => onAction({ type: "set-output-mode", outputMode: made ? table ? "both" : "book" : "table" }),
+      sentence: lockedMode ?? "Creates a PDF that contains the cover, the index and each authority behind its tab." },
+    ...manual ? [] : [wordDocument ? { key: "word", title: "Word copy", roles: ["annotated-document", "table"],
+      made: state.insertIntoDocument || tabbed || table, onMade: makeWord, onChange: () => onConfigure("word"),
+      sentence: [`Creates a copy of your brief with ${wordParts.join(", and ")}.`,
+        table ? "Creates a Table of Authorities as a separate Word document." : ""].join(" ").trim() }
+      : { key: "word", title: "Table of Authorities", roles: ["table", "annotated-document"],
+        made: table, madeLocked: !!profile.locked?.outputMode, onChange: () => onConfigure("word"),
+        onMade: (made: boolean) => onAction({ type: "set-output-mode", outputMode: made ? "both" : "book" }),
+        sentence: ["Creates a Table of Authorities as a Word document.",
+          state.insertIntoDocument ? "Creates a PDF that contains your brief followed by the table and the authorities." : ""].join(" ").trim() }],
+    { key: "final", title: "Final PDF", roles: ["final-pdf", "link-report"], made: !!settings.finalPdf,
+      onMade: (finalPdf: boolean) => onAction({ type: "set-settings", settings: { finalPdf } }), onChange: () => onConfigure("final"),
+      sentence: `Creates a PDF that contains your brief followed by the book.${briefNote}` },
+  ];
+}
+
+function ownPdfsPort(host: AuthoritiesHost, draft: AuthoritiesProduct, files: BookFiles, sourceIssues: Record<string, AuthoritiesSourceIssue>,
+  onRelink: (role: string) => void, sourceLabel?: string): OwnPdfs {
+  return {
+    attach: !!host.attachBookPdf || !!files.onLibrary,
+    choose: host.pickFiles ? async () => (await host.pickFiles!({ multiple: false, accept: "pdf" }).catch(() => []))[0] : undefined,
+    library: files.onLibrary ? { label: sourceLabel ?? "Library", open: (slot) => files.onLibrary!(slot) } : undefined,
+    kept: (slot) => {
+      const own = draft.state.bookParts[slot], issue = own ? sourceIssues[own.bindingRole] : undefined;
+      return own ? { filename: own.filename, role: own.bindingRole, issue: issue ? relinkable(issue) ? "denied" : "unavailable" : undefined } : undefined;
+    },
+    read: host.readSource ? (role) => host.readSource!(draft, role) : undefined,
+    relink: onRelink,
+  };
+}
+
+function federalCoverState(state: AuthoritiesProduct["state"], bookContents: boolean) {
+  const generated = bookContents && coverForm(state.settings.profileId) === "federal" && !state.bookParts.cover;
+  const coverReady = !generated || completeFederalCover(state.cover);
+  const roleReady = !generated || !!state.settings.bookRole;
+  const note = !coverReady ? "Add the cover details to build." : !roleReady ? "Choose who is filing to build." : "";
+  const coverDetail = generated && !(coverReady && roleReady) ? "Details required" : `Generated${state.cover.title ? ` · ${state.cover.title}` : ""}`;
+  return { note, coverDetail };
+}
+
 export function BuildPanel({ host, draft, busy, building, progress, jurisdictionOrder, onAction, sourceIssues,
   convertsWord, linkWarnings, onRelink, files, sourceLabel, onBuild, onCancel, onDownload, tabs, missing, finding = false, onReview }: {
   host: AuthoritiesHost; draft: AuthoritiesProduct; busy: boolean; building: boolean;
@@ -43,70 +109,22 @@ export function BuildPanel({ host, draft, busy, building, progress, jurisdiction
   const [output, setOutput] = useState<"word" | "final">();
   const { state } = draft, settings = state.settings;
   const profile = authoritiesProfile(settings.profileId);
-  const manual = state.import.kind === "manual";
   const wordDocument = state.import.kind === "document" && state.import.fileType === "docx";
-  const book = state.outputMode !== "table", table = state.outputMode !== "book";
+  const book = state.outputMode !== "table";
   const bookContents = book || !!settings.finalPdf;
-  const generatedFederalCover = bookContents && coverForm(settings.profileId) === "federal" && !state.bookParts.cover;
-  const coverDetailsReady = !generatedFederalCover || completeFederalCover(state.cover);
-  const filingRoleReady = !generatedFederalCover || !!settings.bookRole;
-  const indexShows = settings.indexShows ?? "tabs";
-  // Without a converter here, a Word brief reaches the final PDF as a PDF the user saved from Word.
+  const { note, coverDetail } = federalCoverState(state, bookContents);
   const briefSlot = wordDocument && convertsWord === false;
   const brief = state.bookParts.brief ?? undefined;
-  // What Build still needs is said beside it. A missing PDF is no such thing: the book builds without it.
-  const note = !coverDetailsReady ? "Add the cover details to build." : !filingRoleReady ? "Choose who is filing to build." : "";
   const lockedMode = profile.locked?.outputMode ? `${profile.label} takes a Table of Authorities, not a book.` : undefined;
-  const tabbed = (settings.citationSuffix ?? "none") !== "none";
-  const delivery = settings.tableDelivery === "native-marks" ? "each citation marked for Word’s Table of Authorities"
-    : settings.tableDelivery === "linked-append" ? "a linked Table of Authorities on a new last page"
-    : settings.tableDelivery === "ruled-append" ? "a Table of Authorities set out as a ruled table on a new last page"
-      : "each citation marked and Word’s Table of Authorities on a new last page";
-  const wordParts = [...state.insertIntoDocument || !tabbed ? [delivery] : [], ...tabbed ? ["its tab after each citation"] : []];
-  const wordMade = state.insertIntoDocument || tabbed || table;
-  // Turning the Word copy off makes none of it; on, the copy with its marks and table.
-  const makeWord = (made: boolean) => {
-    onAction({ type: "set-document-output", enabled: made });
-    if (!made && tabbed) onAction({ type: "set-settings", settings: { citationSuffix: "none" } });
-    if (!made && table && !profile.locked?.outputMode) onAction({ type: "set-output-mode", outputMode: "book" });
-  };
-  // The cover's and the index's own PDFs, chosen, viewed and let go in their steps.
-  const pdfs: OwnPdfs = { attach: !!host.attachBookPdf || !!files.onLibrary,
-    choose: host.pickFiles ? async () => (await host.pickFiles!({ multiple: false, accept: "pdf" }).catch(() => []))[0] : undefined,
-    library: files.onLibrary ? { label: sourceLabel ?? "Library", open: (slot) => files.onLibrary!(slot) } : undefined,
-    kept: (slot) => {
-      const own = state.bookParts[slot], issue = own ? sourceIssues[own.bindingRole] : undefined;
-      return own ? { filename: own.filename, role: own.bindingRole, issue: issue ? relinkable(issue) ? "denied" : "unavailable" : undefined } : undefined;
-    },
-    read: host.readSource ? (role) => host.readSource!(draft, role) : undefined,
-    relink: onRelink,
-  };
-  const rows: OutputRow[] = [
-    { key: "book", title: "Book of Authorities", roles: Object.keys(draft.outputs).filter((role) => /^book(?:-\d+)?$/u.test(role)),
-      made: manual ? undefined : book, madeLocked: !!profile.locked?.outputMode,
-      onMade: (made: boolean) => onAction({ type: "set-output-mode", outputMode: made ? table ? "both" : "book" : "table" }),
-      sentence: lockedMode ?? "Creates a PDF that contains the cover, the index and each authority behind its tab." },
-    ...manual ? [] : [wordDocument ? { key: "word", title: "Word copy", roles: ["annotated-document", "table"],
-      made: wordMade, onMade: makeWord, onChange: () => setOutput("word"),
-      sentence: [`Creates a copy of your brief with ${wordParts.join(", and ")}.`,
-        table ? "Creates a Table of Authorities as a separate Word document." : ""].join(" ").trim() }
-      : { key: "word", title: "Table of Authorities", roles: ["table", "annotated-document"],
-        made: table, madeLocked: !!profile.locked?.outputMode, onChange: () => setOutput("word"),
-        onMade: (made: boolean) => onAction({ type: "set-output-mode", outputMode: made ? "both" : "book" }),
-        sentence: ["Creates a Table of Authorities as a Word document.",
-          state.insertIntoDocument ? "Creates a PDF that contains your brief followed by the table and the authorities." : ""].join(" ").trim() }],
-    { key: "final", title: "Final PDF", roles: ["final-pdf", "link-report"], made: !!settings.finalPdf,
-      onMade: (finalPdf: boolean) => onAction({ type: "set-settings", settings: { finalPdf } }), onChange: () => setOutput("final"),
-      sentence: `Creates a PDF that contains your brief followed by the book.${briefSlot && !brief ? " Note: Requires you to upload your brief as a PDF." : ""}` },
-  ];
+  const pdfs = ownPdfsPort(host, draft, files, sourceIssues, onRelink, sourceLabel);
+  const rows = buildOutputRows(draft, briefSlot && !brief ? " Note: Requires you to upload your brief as a PDF." : "", onAction, setOutput);
   // The book on the left, the outputs and Build on the right, one above the other where narrow.
   return <section className="@container/build mt-3 rounded-xl border border-gray-300 bg-white p-4 shadow-sm">
     <div className="grid items-start gap-6 @min-[46rem]/build:grid-cols-[minmax(0,1fr)_minmax(0,24rem)]">
       <BookRows draft={draft} busy={busy} book={bookContents} lockedMode={lockedMode} pdfs={pdfs} onFront={setFront}
         jurisdictionOrder={jurisdictionOrder} onCourt={(profileId) => courtActions(state, profileId).forEach((action) => onAction(action))}
-        coverDetail={generatedFederalCover && !(coverDetailsReady && filingRoleReady) ? "Details required"
-          : `Generated${state.cover.title ? ` · ${state.cover.title}` : ""}`}
-        indexDetail={`Generated · ${indexShows === "tabs-and-pages" ? "tabs and pages" : "tabs"}`}
+        coverDetail={coverDetail}
+        indexDetail={`Generated · ${(settings.indexShows ?? "tabs") === "tabs-and-pages" ? "tabs and pages" : "tabs"}`}
         tabs={tabs} missing={missing} finding={finding} onReview={onReview} />
       <OutputDock draft={draft} rows={rows} busy={busy} building={building} progress={progress} note={note}
         linkWarnings={linkWarnings} onBuild={note ? () => setFront("Cover") : onBuild} onCancel={onCancel} onDownload={onDownload} />
@@ -116,22 +134,32 @@ export function BuildPanel({ host, draft, busy, building, progress, jurisdiction
       onClose={() => setFront(undefined)} onActions={(actions) => actions.forEach((action) => onAction(action))} />}
     {output && <OutputModal title={output === "word" ? rows[1].title : "Final PDF"} draft={draft} busy={busy}
       onClose={() => setOutput(undefined)} onActions={(actions) => actions.forEach((action) => onAction(action))}>
-      {(view, act) => output === "word" ? wordDocument ? <>
-        <AuthoritiesOutputOptions disabled={busy} value={{ ...view.state.settings, insertIntoDocument: view.state.insertIntoDocument }}
-          lockedDelivery={profile.locked?.settings?.tableDelivery} firstTab={tabLabel(1, settings.tabStyle, settings)}
-          onChange={({ insertIntoDocument, ...changed }) => {
-            if (insertIntoDocument !== undefined) act({ type: "set-document-output", enabled: insertIntoDocument });
-            if (Object.keys(changed).length) act({ type: "set-settings", settings: changed });
-          }} />
-        <TableOptions draft={view} busy={busy} onAction={act}
-          onMade={(made) => act({ type: "set-output-mode", outputMode: made ? book ? "both" : "table" : "book" })} />
-      </> : <TableOptions draft={view} busy={busy} onAction={act} pdfBrief
-          onMade={(made) => act({ type: "set-output-mode", outputMode: made ? book ? "both" : "table" : "book" })} />
-      : <FinalPdfOptions value={view.state.settings} disabled={busy} onChange={(changed) => act({ type: "set-settings", settings: changed })}
-          brief={briefSlot ? <BriefPdf draft={draft} busy={busy} part={brief}
-            onAction={onAction} onPick={files.onPick} onFiles={files.onFiles} /> : undefined} />}
+      {(view, act) => <OutputModalBody output={output} wordDocument={wordDocument} book={book} view={view} busy={busy}
+        firstTab={tabLabel(1, settings.tabStyle, settings)} lockedDelivery={profile.locked?.settings?.tableDelivery}
+        briefSlot={briefSlot} brief={brief} draft={draft} files={files} act={act} onAction={onAction} />}
     </OutputModal>}
   </section>;
+}
+
+function OutputModalBody({ output, wordDocument, book, view, busy, firstTab, lockedDelivery, briefSlot, brief, draft, files, act, onAction }: {
+  output: "word" | "final"; wordDocument: boolean; book: boolean; view: AuthoritiesProduct; busy: boolean;
+  firstTab: string; lockedDelivery?: AuthoritiesBuildSettings["tableDelivery"]; briefSlot: boolean;
+  brief?: NonNullable<AuthoritiesProduct["state"]["bookParts"]["brief"]>; draft: AuthoritiesProduct; files: BookFiles;
+  act: ActionHandler; onAction: ActionHandler;
+}) {
+  const onMade = (made: boolean) => act({ type: "set-output-mode", outputMode: made ? book ? "both" : "table" : "book" });
+  if (output === "final") return <FinalPdfOptions value={view.state.settings} disabled={busy}
+    onChange={(changed) => act({ type: "set-settings", settings: changed })}
+    brief={briefSlot ? <BriefPdf draft={draft} busy={busy} part={brief} onAction={onAction} onPick={files.onPick} onFiles={files.onFiles} /> : undefined} />;
+  if (!wordDocument) return <TableOptions draft={view} busy={busy} onAction={act} pdfBrief onMade={onMade} />;
+  return <>
+    <AuthoritiesOutputOptions disabled={busy} value={{ ...view.state.settings, insertIntoDocument: view.state.insertIntoDocument }}
+      lockedDelivery={lockedDelivery} firstTab={firstTab} onChange={({ insertIntoDocument, ...changed }) => {
+        if (insertIntoDocument !== undefined) act({ type: "set-document-output", enabled: insertIntoDocument });
+        if (Object.keys(changed).length) act({ type: "set-settings", settings: changed });
+      }} />
+    <TableOptions draft={view} busy={busy} onAction={act} onMade={onMade} />
+  </>;
 }
 
 /** An output's choices as the import's steps are: chosen here, and saved together. */

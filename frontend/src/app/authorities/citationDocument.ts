@@ -283,6 +283,40 @@ export function citationMarksChanged(root: Element) {
   const page = root.closest(PAGES);
   for (const changed of page ? [page] : [root, ...root.querySelectorAll(PAGES)]) remarked.add(changed);
 }
+function createOverlayBox(className: string, b: Box, data: Record<string, string> = {}) {
+  const element = Object.assign(document.createElement('div'), { className }), place = shapes(b);
+  element.style.cssText = place; placed.set(element, place);
+  Object.assign(element.dataset, data);
+  return element;
+}
+
+function resolveBandOverlaps(bands: Array<{ id: string } & Box>) {
+  // Bands never touch: neighbours on a line, and lines above one another, part around a gap.
+  bands.sort((a, b) => a.top - b.top || a.left - b.left);
+  for (let i = 0; i < bands.length; i++) for (let j = i + 1; j < bands.length && bands[j].top < bands[i].bottom + GAP; j++) {
+    const a = bands[i], b = bands[j], [l, r] = a.left <= b.left ? [a, b] : [b, a];
+    if (within(a, a.left, (b.top + b.bottom) / 2)) {
+      if (l.id !== r.id && r.left - l.right < GAP) {
+        const middle = (l.right + r.left) / 2; l.right = middle - GAP / 2; r.left = middle + GAP / 2;
+      }
+    } else if (r.left < l.right) {
+      const middle = (a.bottom + b.top) / 2; a.bottom = Math.min(a.bottom, middle - 1); b.top = Math.max(b.top, middle + 1);
+    }
+  }
+}
+
+function syncBandElements(layer: HTMLElement, bands: Array<{ id: string } & Box>) {
+  // A band that stays where it was keeps its element, so an edit redraws only the lines it changed;
+  // one that moves is drawn anew rather than slid across the text.
+  const kept = new Map([...layer.children as HTMLCollectionOf<HTMLElement>].map(band =>
+    [`${band.dataset.id} ${placed.get(band)}`, band]));
+  for (const band of bands) {
+    const key = `${band.id} ${shapes(band)}`, element = kept.get(key);
+    if (element) kept.delete(key); else layer.append(createOverlayBox('citation-band', band, { id: band.id }));
+  }
+  kept.forEach(band => band.remove());
+}
+
 /** One rounded band per line of each citation on the pages in view, drawn in an overlay that scrolls
  * with the text. A page is measured when it first comes into view and again once its marks change;
  * "layout" measures every page again (zoom or size changed). "active" redraws the active citation:
@@ -296,12 +330,12 @@ export function paintCitations(scroller: HTMLElement, { active, range, pins: pin
     return box.bottom > view.top - view.height && box.top < view.bottom + view.height;
   }) : [scroller];
   const shown = pages.map(page => all.indexOf(page)).join();
-  let overlay = scroller.querySelector<HTMLElement>(':scope>.citation-overlay');
-  if (!overlay) {
-    overlay = scroller.appendChild(Object.assign(document.createElement('div'), { className: 'citation-overlay' }));
-    overlay.dataset.citationUi = ''; overlay.setAttribute('aria-hidden', 'true');
-    overlay.append(document.createElement('div'), document.createElement('div'));
-  }
+  const overlay = scroller.querySelector<HTMLElement>(':scope>.citation-overlay') ?? (() => {
+    const created = scroller.appendChild(Object.assign(document.createElement('div'), { className: 'citation-overlay' }));
+    created.dataset.citationUi = ''; created.setAttribute('aria-hidden', 'true');
+    created.append(document.createElement('div'), document.createElement('div'));
+    return created;
+  })();
   const [layer, own] = overlay.children as unknown as [HTMLElement, HTMLElement];
   let pageLines = measured.get(overlay);
   if (!pageLines || mode === 'layout') measured.set(overlay, pageLines = new Map());
@@ -310,13 +344,6 @@ export function paintCitations(scroller: HTMLElement, { active, range, pins: pin
   if (mode === 'scroll' && !moved && !unmeasured.length) return;
   // Shapes are kept in content coordinates, which scrolling leaves alone: a grip drawn after a scroll
   // from bands measured before it lands on its citation's edge.
-  const box = (className: string, b: Box, data: Record<string, string> = {}) => {
-    const element = Object.assign(document.createElement('div'), { className }), place = shapes(b);
-    element.style.cssText = place; placed.set(element, place);
-    Object.assign(element.dataset, data);
-    return element;
-  };
-  /** A measured line, padded, in content coordinates. */
   const pad = (line: Box) => ({ left: line.left - 2 + x, right: line.right + 2 + x, top: line.top - 1 + y, bottom: line.bottom + 1 + y });
   for (const page of unmeasured) {
     remarked.delete(page);
@@ -330,27 +357,9 @@ export function paintCitations(scroller: HTMLElement, { active, range, pins: pin
   if (moved || unmeasured.length) {
     overlay.dataset.pages = shown;
     const bands = pages.flatMap(page => pageLines.get(page)!.map(band => ({ ...band })));
-    // Bands never touch: neighbours on a line, and lines above one another, part around a gap.
-    bands.sort((a, b) => a.top - b.top || a.left - b.left);
-    for (let i = 0; i < bands.length; i++) for (let j = i + 1; j < bands.length && bands[j].top < bands[i].bottom + GAP; j++) {
-      const a = bands[i], b = bands[j], [l, r] = a.left <= b.left ? [a, b] : [b, a];
-      if (within(a, a.left, (b.top + b.bottom) / 2)) {
-        if (l.id === r.id || r.left - l.right >= GAP) continue;
-        const middle = (l.right + r.left) / 2; l.right = middle - GAP / 2; r.left = middle + GAP / 2;
-      } else if (r.left < l.right) {
-        const middle = (a.bottom + b.top) / 2; a.bottom = Math.min(a.bottom, middle - 1); b.top = Math.max(b.top, middle + 1);
-      }
-    }
+    resolveBandOverlaps(bands);
     drawn.set(overlay, bands);
-    // A band that stays where it was keeps its element, so an edit redraws only the lines it changed;
-    // one that moves is drawn anew rather than slid across the text.
-    const kept = new Map([...layer.children as HTMLCollectionOf<HTMLElement>].map(band =>
-      [`${band.dataset.id} ${placed.get(band)}`, band]));
-    for (const band of bands) {
-      const key = `${band.id} ${shapes(band)}`, element = kept.get(key);
-      if (element) kept.delete(key); else layer.append(box('citation-band', band, { id: band.id }));
-    }
-    kept.forEach(band => band.remove());
+    syncBandElements(layer, bands);
   }
   for (const band of layer.children as HTMLCollectionOf<HTMLElement>) {
     band.toggleAttribute('data-active', band.dataset.id === active);
@@ -363,13 +372,13 @@ export function paintCitations(scroller: HTMLElement, { active, range, pins: pin
   // line and the end cap below. The hit area is 16px wide, mostly outside the text so a selection
   // can still start at its first letter, and a line plus its cap tall.
   const grips = lines.length ? [
-    box('citation-grip', { left: lines[0].left - 12, right: lines[0].left + 4,
+    createOverlayBox('citation-grip', { left: lines[0].left - 12, right: lines[0].left + 4,
       top: lines[0].top - 8, bottom: lines[0].bottom }, { grip: 'start', cap: 'top' }),
-    box('citation-grip', { left: lines.at(-1)!.right - 4, right: lines.at(-1)!.right + 12,
+    createOverlayBox('citation-grip', { left: lines.at(-1)!.right - 4, right: lines.at(-1)!.right + 12,
       top: lines.at(-1)!.top, bottom: lines.at(-1)!.bottom + 8 }, { grip: 'end', cap: 'bottom' }),
   ] : [];
-  const drawing = [...range ? lines.map(line => box('citation-band', line, { active: '' })) : [],
-    ...pins.map(pin => box('citation-pinpoint', pin, { id: active! })), ...grips];
+  const drawing = [...range ? lines.map(line => createOverlayBox('citation-band', line, { active: '' })) : [],
+    ...pins.map(pin => createOverlayBox('citation-pinpoint', pin, { id: active! })), ...grips];
   // The active citation's shapes are replaced only when one of them changed.
   const markup = drawing.map(shape => shape.outerHTML).join('');
   if (activeDrawn.get(own) !== markup) { own.replaceChildren(...drawing); activeDrawn.set(own, markup); }

@@ -34,6 +34,99 @@ export type Dialog = { kind: "none" } | { kind: "settings" } | { kind: "add" } |
   ({ kind: "preview" } & SourcePreview);
 export const NO_DIALOG: Dialog = { kind: "none" };
 
+function AccessModal({ accessOpen, unreadable, accessPrompt, dismissAccess, requestSourceAccess }: {
+  accessOpen: boolean; unreadable: Array<{ role: string; name: string }>;
+  accessPrompt?: { draftId: string; denied: boolean }; dismissAccess: () => void;
+  requestSourceAccess: () => Promise<void>;
+}) {
+  return <Modal open={accessOpen} size="md" breadcrumbs={["File access"]} fit onClose={dismissAccess}
+    secondaryAction={{ label: "Not now", onClick: dismissAccess }}
+    primaryAction={{ label: "Allow access", onClick: () => void requestSourceAccess() }}>
+    <p className="text-sm leading-6 text-gray-700">Chrome asks again before this draft can read
+      its files. Choose <strong>Allow on every visit</strong> so it won’t ask next time.</p>
+    <ul className="my-3 max-h-36 divide-y divide-gray-200 overflow-y-auto rounded-lg border border-gray-300 bg-gray-50 text-sm">
+      {unreadable.map(file => <li key={file.role} className="truncate px-3 py-2" title={file.name}>{file.name}</li>)}
+    </ul>
+    {accessPrompt?.denied && <p role="alert" className="pb-3 text-sm text-red-800">Chrome did not allow
+      access. Allow it again, or choose the file with Allow file access.</p>}
+  </Modal>;
+}
+
+function MissingPdfsModal({ dialog, draft, draftRef, missingPdfs, authorityTabs, busy, closeDialog, viewStep, act, build }: {
+  dialog: Dialog; draft?: AuthoritiesProduct; draftRef: MutableRefObject<AuthoritiesProduct | undefined>;
+  missingPdfs: AuthorityIdentity[]; authorityTabs: ReadonlyMap<string, string>; busy: boolean;
+  closeDialog: () => void; viewStep: (step: Step) => void; act: ActionHandler;
+  build: (given?: AuthoritiesProduct, force?: boolean) => Promise<void>;
+}) {
+  const beforeBuild = dialog.kind === "missing" && dialog.before === "build";
+  return <Modal open={dialog.kind === "missing"} onClose={closeDialog} size="lg"
+    breadcrumbs={["Authorities without a PDF"]} fit
+    secondaryAction={beforeBuild ? { label: "Review sources", disabled: busy, onClick: () => {
+      closeDialog(); viewStep("sources");
+    } } : { label: "Close", onClick: closeDialog }}
+    primaryAction={beforeBuild ? { label: "Build", disabled: busy, onClick: () => {
+      closeDialog();
+      if (!draftRef.current?.state.settings.allowIncomplete)
+        act({ type: "set-settings", settings: { allowIncomplete: true } });
+      void build(undefined, true);
+    } } : { label: "Go to Sources", onClick: () => { closeDialog(); viewStep("sources"); } }}>
+    <p className="text-sm leading-6 text-gray-700">{missingPdfs.length === 1 ? "One authority has" : `${missingPdfs.length} authorities have`} no
+      PDF. {draft && missingPdfs.some(({ id }) => !authorityReproducedInBook({
+        ...draft.state,
+        settings: { ...draft.state.settings, allowIncomplete: true },
+      }, draft.state.authorities[id]))
+        ? `The book is built without ${missingPdfs.length === 1 ? "it" : "them"}, and every tab keeps its number.`
+        : `${missingPdfs.length === 1 ? "It keeps" : "Each keeps"} its tab, with a page naming it where its PDF goes.`}</p>
+    {draft && authoritiesProfile(draft.state.settings.profileId).options?.missingSourcePolicy &&
+      <OptionCards legend="In the book" value={draft.state.settings.missingSourcePolicy} columns className="mt-3"
+        disabled={busy} options={[{ value: "placeholder", label: "Keep their tabs", detail: "A page naming the authority takes its place." },
+          { value: "omit", label: "Leave out of the book", detail: "The other tabs keep their numbers." }]}
+        onChange={(missingSourcePolicy) => act({ type: "set-settings", settings: { missingSourcePolicy } })} />}
+    <ul className="mb-5 mt-3 divide-y divide-gray-200 rounded-lg border border-gray-300">
+      {missingPdfs.map(item => <li key={item.id} className="grid min-h-11 grid-cols-[3.5rem_minmax(0,3fr)_minmax(0,2fr)] items-center gap-3 px-3 py-1.5">
+        <span className="truncate text-[0.8125rem] font-medium tabular-nums text-gray-600">{authorityTabs.get(item.id)}</span>
+        <span className="truncate text-sm font-medium text-gray-950" title={draft ? authorityCitationText(draft.state, item) : authorityLabel(item)}>{draft && authorityNameItalic(draft.state, item)
+          ? <i>{authorityName(item)}</i> : authorityName(item)}</span>
+        <span className="truncate text-[0.8125rem] text-gray-500">{draft && authorityCitationLine(draft.state, item)}</span>
+      </li>)}
+    </ul>
+  </Modal>;
+}
+
+function PreviewAndLanguageModals({ dialog, draft, host, gather, closeDialog }: {
+  dialog: Dialog; draft?: AuthoritiesProduct; host: AuthoritiesHost;
+  gather: ReturnType<typeof useSourceGathering>; closeDialog: () => void;
+}) {
+  return <>
+    <Modal open={dialog.kind === "preview"} size="2xl" breadcrumbs={[dialog.kind === "preview" ? dialog.name : "Source PDF"]}
+      className="h-[min(900px,calc(100dvh-2rem))]" bodyClassName="pb-5"
+      onClose={closeDialog}>
+      <div className="flex min-h-60 flex-1">
+        {dialog.kind === "preview" && <PdfCanvas bytes={dialog.pdf.status === "read" ? dialog.pdf.bytes : undefined}
+          loading={dialog.pdf.status === "reading"}
+          recognizedText={dialog.recognizedText} pageLabels={sourcePageLabels(draft, dialog.role)}
+          error={dialog.pdf.status === "failed" ? dialog.pdf.error : undefined} quoteFocusKey={dialog.quote}
+          quotes={dialog.quote ? [{ quote: dialog.quote }] : undefined}
+          locateQuotes={draft && host.sourceQuotes ? async (quotes, signal) =>
+            host.sourceQuotes!(draft, dialog.role, quotes, signal) : undefined} />}
+      </div>
+    </Modal>
+    <Modal open={dialog.kind === "language"} size="md" fit breadcrumbs={["PDF language"]} onClose={closeDialog}
+      secondaryAction={{ label: "Cancel", onClick: closeDialog }}>
+      <div className="grid gap-2 pb-4">
+        <p className="mb-1 text-sm text-gray-700">The court files statutes in English and French. Choose the language
+          of {dialog.kind === "language" ? pdfChoiceName(dialog.selected) : "this PDF"}.</p>
+        {SOURCE_LANGUAGE_OPTIONS.map((option) => <OptionCard key={option.value} name="authorities-pdf-language" checked={false}
+          label={option.label} detail={option.description} onChange={() => {
+            if (dialog.kind !== "language") return;
+            const { authorityId, selected } = dialog; closeDialog();
+            gather.attach(authorityId, selected, option.value);
+          }} />)}
+      </div>
+    </Modal>
+  </>;
+}
+
 export function WorkspaceModals({
   host, draft, draftRef, dialog, closeDialog, pendingImport, importKey, cancelImport, finishImport,
   preferences, jurisdictionOrder, projectId, sourceLabel, busy, LibraryPicker, chooseLibrary,
@@ -94,17 +187,8 @@ export function WorkspaceModals({
         act({ type: "edit-authority", authorityId: dialog.authority.id, kind, citation, name });
         closeDialog();
       }} />}
-    <Modal open={accessOpen} size="md" breadcrumbs={["File access"]} fit onClose={dismissAccess}
-      secondaryAction={{ label: "Not now", onClick: dismissAccess }}
-      primaryAction={{ label: "Allow access", onClick: () => void requestSourceAccess() }}>
-      <p className="text-sm leading-6 text-gray-700">Chrome asks again before this draft can read
-        its files. Choose <strong>Allow on every visit</strong> so it won’t ask next time.</p>
-      <ul className="my-3 max-h-36 divide-y divide-gray-200 overflow-y-auto rounded-lg border border-gray-300 bg-gray-50 text-sm">
-        {unreadable.map(file => <li key={file.role} className="truncate px-3 py-2" title={file.name}>{file.name}</li>)}
-      </ul>
-      {accessPrompt?.denied && <p role="alert" className="pb-3 text-sm text-red-800">Chrome did not allow
-        access. Allow it again, or choose the file with Allow file access.</p>}
-    </Modal>
+    <AccessModal accessOpen={accessOpen} unreadable={unreadable} accessPrompt={accessPrompt}
+      dismissAccess={dismissAccess} requestSourceAccess={requestSourceAccess} />
     <Modal open={!!gather.folderAccess?.open} size="md" breadcrumbs={["Folder access"]} fit
       onClose={() => gather.folderAccess?.close()}
       secondaryAction={{ label: "Not now", onClick: () => gather.folderAccess?.deny() }}
@@ -115,63 +199,8 @@ export function WorkspaceModals({
     </Modal>
     <SourcesExplainer open={gather.explaining} missing={missingPdfs.length}
       onClose={gather.closeExplainer} onChooseFolder={gather.watchedFolder ? undefined : () => { gather.closeExplainer(); void gather.watchFolder(); }} />
-    <Modal open={dialog.kind === "missing"} onClose={closeDialog} size="lg"
-      breadcrumbs={["Authorities without a PDF"]} fit
-      secondaryAction={dialog.kind === "missing" && dialog.before === "build" ? { label: "Review sources", disabled: busy, onClick: () => {
-        closeDialog(); viewStep("sources");
-      } } : { label: "Close", onClick: closeDialog }}
-      primaryAction={dialog.kind === "missing" && dialog.before === "build" ? { label: "Build", disabled: busy, onClick: () => {
-        closeDialog();
-        if (!draftRef.current?.state.settings.allowIncomplete)
-          act({ type: "set-settings", settings: { allowIncomplete: true } });
-        void build(undefined, true);
-      } } : { label: "Go to Sources", onClick: () => { closeDialog(); viewStep("sources"); } }}>
-      <p className="text-sm leading-6 text-gray-700">{missingPdfs.length === 1 ? "One authority has" : `${missingPdfs.length} authorities have`} no
-        PDF. {draft && missingPdfs.some(({ id }) => !authorityReproducedInBook({
-          ...draft.state,
-          settings: { ...draft.state.settings, allowIncomplete: true },
-        }, draft.state.authorities[id]))
-          ? `The book is built without ${missingPdfs.length === 1 ? "it" : "them"}, and every tab keeps its number.`
-          : `${missingPdfs.length === 1 ? "It keeps" : "Each keeps"} its tab, with a page naming it where its PDF goes.`}</p>
-      {draft && authoritiesProfile(draft.state.settings.profileId).options?.missingSourcePolicy &&
-        <OptionCards legend="In the book" value={draft.state.settings.missingSourcePolicy} columns className="mt-3"
-          disabled={busy} options={[{ value: "placeholder", label: "Keep their tabs", detail: "A page naming the authority takes its place." },
-            { value: "omit", label: "Leave out of the book", detail: "The other tabs keep their numbers." }]}
-          onChange={(missingSourcePolicy) => act({ type: "set-settings", settings: { missingSourcePolicy } })} />}
-      <ul className="mb-5 mt-3 divide-y divide-gray-200 rounded-lg border border-gray-300">
-        {missingPdfs.map(item => <li key={item.id} className="grid min-h-11 grid-cols-[3.5rem_minmax(0,3fr)_minmax(0,2fr)] items-center gap-3 px-3 py-1.5">
-          <span className="truncate text-[0.8125rem] font-medium tabular-nums text-gray-600">{authorityTabs.get(item.id)}</span>
-          <span className="truncate text-sm font-medium text-gray-950" title={draft ? authorityCitationText(draft.state, item) : authorityLabel(item)}>{draft && authorityNameItalic(draft.state, item)
-            ? <i>{authorityName(item)}</i> : authorityName(item)}</span>
-          <span className="truncate text-[0.8125rem] text-gray-500">{draft && authorityCitationLine(draft.state, item)}</span>
-        </li>)}
-      </ul>
-    </Modal>
-    <Modal open={dialog.kind === "preview"} size="2xl" breadcrumbs={[dialog.kind === "preview" ? dialog.name : "Source PDF"]}
-      className="h-[min(900px,calc(100dvh-2rem))]" bodyClassName="pb-5"
-      onClose={closeDialog}>
-      <div className="flex min-h-60 flex-1">
-        {dialog.kind === "preview" && <PdfCanvas bytes={dialog.pdf.status === "read" ? dialog.pdf.bytes : undefined}
-          loading={dialog.pdf.status === "reading"}
-          recognizedText={dialog.recognizedText} pageLabels={sourcePageLabels(draft, dialog.role)}
-          error={dialog.pdf.status === "failed" ? dialog.pdf.error : undefined} quoteFocusKey={dialog.quote}
-          quotes={dialog.quote ? [{ quote: dialog.quote }] : undefined}
-          locateQuotes={draft && host.sourceQuotes ? async (quotes, signal) =>
-            host.sourceQuotes!(draft, dialog.role, quotes, signal) : undefined} />}
-      </div>
-    </Modal>
-    <Modal open={dialog.kind === "language"} size="md" fit breadcrumbs={["PDF language"]} onClose={closeDialog}
-      secondaryAction={{ label: "Cancel", onClick: closeDialog }}>
-      <div className="grid gap-2 pb-4">
-        <p className="mb-1 text-sm text-gray-700">The court files statutes in English and French. Choose the language
-          of {dialog.kind === "language" ? pdfChoiceName(dialog.selected) : "this PDF"}.</p>
-        {SOURCE_LANGUAGE_OPTIONS.map((option) => <OptionCard key={option.value} name="authorities-pdf-language" checked={false}
-          label={option.label} detail={option.description} onChange={() => {
-            if (dialog.kind !== "language") return;
-            const { authorityId, selected } = dialog; closeDialog();
-            gather.attach(authorityId, selected, option.value);
-          }} />)}
-      </div>
-    </Modal>
+    <MissingPdfsModal dialog={dialog} draft={draft} draftRef={draftRef} missingPdfs={missingPdfs}
+      authorityTabs={authorityTabs} busy={busy} closeDialog={closeDialog} viewStep={viewStep} act={act} build={build} />
+    <PreviewAndLanguageModals dialog={dialog} draft={draft} host={host} gather={gather} closeDialog={closeDialog} />
   </>;
 }

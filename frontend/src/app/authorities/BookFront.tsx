@@ -476,6 +476,32 @@ export function FrontStep({ slot, host, draft, actions, value, pdfs, disabled, o
   </FrontLayout>;
 }
 
+const frontSourceDetail = (value: OwnFront, kept: KeptPdf | undefined, name: string) =>
+  value.chosen ? "Added to the book when you save."
+    : kept?.issue === "denied" ? "File access was denied. Allow access to use it."
+    : kept?.issue === "unavailable" ? "This PDF is unavailable. Upload it again."
+    : kept ? `The book's ${name} now.` : `Upload the ${name} as a PDF.`;
+
+function FrontSourceActions({ slot, value, kept, pdfs, disabled, onChange }: {
+  slot: FrontSlot; value: OwnFront; kept?: KeptPdf; pdfs: OwnPdfs; disabled?: boolean;
+  onChange: (value: OwnFront) => void;
+}) {
+  const name = NAME[slot], label = value.chosen || kept ? "Replace" : "Upload";
+  const control = "h-8 shrink-0 gap-1.5 border-gray-300 px-2.5 text-[0.8125rem] font-medium text-gray-800 [&_svg]:size-3.5";
+  const choose = async () => { const chosen = await pdfs.choose?.(); if (chosen) onChange({ own: true, chosen }); };
+  return <span className="flex items-center gap-1.5">
+    {kept?.issue === "denied" && !value.chosen && pdfs.relink && <Button type="button" variant="outline" className={control}
+      disabled={disabled} onClick={() => pdfs.relink!(kept.role)}>Allow file access</Button>}
+    {pdfs.choose ? <Button type="button" variant="outline" className={control} disabled={disabled}
+      aria-label={`${label} the ${name} PDF`} onClick={() => void choose()}><Upload />{label}</Button>
+      : <FileInputButton multiple={false} disabled={!!disabled} label={label} ariaLabel={`${label} the ${name} PDF`}
+        accept=".pdf,application/pdf" variant="outline" compact icon={<Upload />} className={control}
+        onFiles={([file]) => file && onChange({ own: true, chosen: { file } })} />}
+    {pdfs.library && <Button type="button" variant="outline" className={control} disabled={disabled}
+      onClick={() => pdfs.library!.open(slot)}><FolderSearch />{pdfs.library.label}</Button>}
+  </span>;
+}
+
 function FrontSource({ slot, value, pdfs, disabled, onChange, children, own }: {
   slot: FrontSlot; value: OwnFront; pdfs: OwnPdfs; disabled?: boolean; onChange: (value: OwnFront) => void;
   /** The step's fields for a generated page. */
@@ -483,15 +509,8 @@ function FrontSource({ slot, value, pdfs, disabled, onChange, children, own }: {
   /** What the step still asks with a PDF of the user's own. */
   own?: ReactNode;
 }) {
-  const kept = pdfs.kept?.(slot), name = NAME[slot];
-  const choose = async () => { const chosen = await pdfs.choose?.(); if (chosen) onChange({ own: true, chosen }); };
+  const kept = pdfs.kept?.(slot);
   if (!pdfs.attach && !kept) return children;
-  const label = value.chosen ? "Replace" : kept ? "Replace" : "Upload";
-  const control = "h-8 shrink-0 gap-1.5 border-gray-300 px-2.5 text-[0.8125rem] font-medium text-gray-800 [&_svg]:size-3.5";
-  const detail = value.chosen ? "Added to the book when you save."
-    : kept?.issue === "denied" ? "File access was denied. Allow access to use it."
-    : kept?.issue === "unavailable" ? "This PDF is unavailable. Upload it again."
-    : kept ? `The book's ${name} now.` : `Upload the ${name} as a PDF.`;
   return <>
     <OptionCards legend={slot === "cover" ? "Cover" : "Index"} columns value={value.own ? "own" : "generated"} disabled={disabled}
       options={[{ value: "generated", label: "Generated", detail: slot === "cover" ? "Made from the details below." : "Made from the choices below." },
@@ -499,18 +518,8 @@ function FrontSource({ slot, value, pdfs, disabled, onChange, children, own }: {
       onChange={(choice) => onChange({ ...value, own: choice === "own" })} />
     {value.own ? <>
       <FileCard disabled={disabled}
-        label={value.chosen?.file.name ?? kept?.filename ?? "Not added yet"} detail={detail}
-        action={<span className="flex items-center gap-1.5">
-          {kept?.issue === "denied" && !value.chosen && pdfs.relink && <Button type="button" variant="outline" className={control}
-            disabled={disabled} onClick={() => pdfs.relink!(kept.role)}>Allow file access</Button>}
-          {pdfs.choose ? <Button type="button" variant="outline" className={control} disabled={disabled}
-            aria-label={`${label} the ${name} PDF`} onClick={() => void choose()}><Upload />{label}</Button>
-            : <FileInputButton multiple={false} disabled={!!disabled} label={label} ariaLabel={`${label} the ${name} PDF`}
-              accept=".pdf,application/pdf" variant="outline" compact icon={<Upload />} className={control}
-              onFiles={([file]) => file && onChange({ own: true, chosen: { file } })} />}
-          {pdfs.library && <Button type="button" variant="outline" className={control} disabled={disabled}
-            onClick={() => pdfs.library!.open(slot)}><FolderSearch />{pdfs.library.label}</Button>}
-        </span>} />
+        label={value.chosen?.file.name ?? kept?.filename ?? "Not added yet"} detail={frontSourceDetail(value, kept, NAME[slot])}
+        action={<FrontSourceActions slot={slot} value={value} kept={kept} pdfs={pdfs} disabled={disabled} onChange={onChange} />} />
       {own}
     </> : children}
   </>;

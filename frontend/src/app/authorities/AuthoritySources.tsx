@@ -166,7 +166,213 @@ type RowCalls = { action: (action: AuthoritiesAction) => void; relink: (role: st
 const sourceRecognition = (authority: AuthorityIdentity, ocr?: SourceOcrPanel) =>
   (authority.source.kind === "attached" ? authority.source.sources : [])
     .flatMap(({ bindingRole }) => ocr?.tracked[bindingRole] ?? []).find(({ state }) => state !== "done");
+type AttachedAuthoritySource = Extract<AuthorityIdentity["source"], { kind: "attached" }>["sources"][number];
+type RowMark = { Icon: typeof Loader2; tone: string; label: string } | null;
+
+function rowMissingLabel(authority: AuthorityIdentity, sources: AttachedAuthoritySource[], issue: AttachedAuthoritySource | undefined,
+  sourceIssues: Record<string, AuthoritiesSourceIssue>, publisherUrl: string | undefined, needsPdf: boolean): string {
+  const lookup = !sources.length ? authority.sourceLookupFailure : undefined;
+  const missingIssue = sources.map(({ bindingRole }) => sourceIssues[bindingRole]).find(Boolean);
+  const uploadHint = needsPdf && !sources.length && !authority.sourceIdentity && !publisherUrl &&
+    authority.source.kind !== "pending-canlii" && authority.citationFormat
+    ? (authority.citationFormat === "database" ? "Database citation. Upload a PDF of the decision." : "Unreported decision. Upload a PDF of the decision.")
+    : null;
+  if (issue) return "File access was denied. Allow access to this PDF to use it.";
+  if (lookup) return `${lookupReason(lookup)}, so this authority wasn't checked. ${lookup.reason === "rate-limited" ? "The app will try again" : "Retry"}, or upload the PDF.`;
+  if (missingIssue?.status === "changed") return "The PDF changed. Its source is being refreshed.";
+  if (missingIssue?.status === "missing" && missingIssue.reason === "deleted") return "The PDF could not be found. Upload it again.";
+  if (publisherUrl) return publisherReason(authority);
+  if (authority.source.kind === "pending-canlii") return "CanLII doesn't allow automatic downloads. Download the PDF from CanLII, then upload it here.";
+  if (sources.length) return "This PDF is unavailable. Upload it again.";
+  return uploadHint ?? "No PDF attached. Upload a PDF for this authority.";
+}
+
+function rowMark(authority: AuthorityIdentity, sources: AttachedAuthoritySource[], issue: AttachedAuthoritySource | undefined,
+  sourceIssues: Record<string, AuthoritiesSourceIssue>, publisherUrl: string | undefined, publisher: string | undefined,
+  missing: boolean, loaded: boolean, finding: boolean, fromText: boolean, needsPdf: boolean): RowMark {
+  const lookup = !sources.length ? authority.sourceLookupFailure : undefined;
+  const looking = finding && missing && !issue && !lookup && !publisherUrl && authority.source.kind !== "pending-canlii";
+  if (looking) return { Icon: Loader2, tone: "animate-spin text-gray-500 motion-reduce:animate-none", label: "Looking for a PDF" };
+  if (missing) return {
+    Icon: issue ? LockKeyhole : lookup || publisherUrl || authority.source.kind === "pending-canlii" ? CircleAlert : FileX2,
+    tone: lookup ? "text-amber-700" : "text-red-700",
+    label: rowMissingLabel(authority, sources, issue, sourceIssues, publisherUrl, needsPdf),
+  };
+  if (fromText) return { Icon: FileType2, tone: "text-indigo-700",
+    label: !loaded ? "Will be built from source text" : `Built from source text${publisher ? `. ${publisherReason(authority)}` : ""}` };
+  return loaded ? { Icon: FileCheck2, tone: "text-green-700",
+    label: sources.map(({ filename }) => filename).join("\n") || "PDF loaded" } : null;
+}
+
+function RowPrimaryLink({ authority, title, needsPdf, loaded, publisherUrl, sources, sourceIssues, issue, busy, onRelink, onOpen }: {
+  authority: AuthorityIdentity; title: string; needsPdf: boolean; loaded: boolean;
+  publisherUrl?: string; sources: AttachedAuthoritySource[]; sourceIssues: Record<string, AuthoritiesSourceIssue>;
+  issue?: AttachedAuthoritySource; busy: boolean; onRelink: (role: string) => void;
+  onOpen?: (role: string) => void;
+}) {
+  const sourceLink = <a href={authority.sourceUrl} target="_blank" rel="noopener noreferrer"
+    title={authority.sourceUrl} aria-label={`Open the link for ${title}`} className={rowControl}>
+    <ExternalLink /><span className={rowLabel}>Link</span></a>;
+  if (!needsPdf) return authority.sourceUrl ? sourceLink : null;
+  if (publisherUrl) return <a href={publisherUrl} target="_blank" rel="noopener noreferrer"
+    title="Download the PDF from the publisher, then upload it here." aria-label={`Open publisher for ${title}`}
+    className={cn(rowControl, "@min-[44rem]/sources:w-auto")}>
+    <ExternalLink className="h-3.5 w-3.5" /><span className={rowLabel}>Open publisher</span></a>;
+  if (authority.source.kind === "pending-canlii") return <a href={authority.source.pageUrl} target="_blank" rel="noopener noreferrer"
+    aria-label={`CanLII page for ${title}`} className={rowControl}>
+    <img src={canliiLogo} alt="" className="h-4 w-4" /><span className={rowLabel}>CanLII</span></a>;
+  if (issue) return <Button type="button" variant="ghost" className={cn(rowControl, "text-red-800")}
+    disabled={busy} onClick={() => onRelink(issue.bindingRole)}><FilePlus2 />
+    <span className="truncate">Allow file access</span></Button>;
+  if (sources.length && !loaded) return <span className={cn(rowControl, "text-red-800 hover:bg-transparent")}>Unavailable</span>;
+  if (sources.length && onOpen) return sources.length === 1
+    ? <Button type="button" variant="ghost" className={rowControl} disabled={busy || !loaded}
+        aria-label={`View PDF for ${title}`} title="View" onClick={() => onOpen(sources[0].bindingRole)}><Eye /><span className={rowLabel}>View</span></Button>
+    : <ActionMenu label={`View PDFs for ${title}`} triggerClassName={rowControl}
+        items={sources.map((source) => ({ label: sourceLanguageLabel(source.language),
+          disabled: busy || !!sourceIssues[source.bindingRole], onSelect: () => onOpen(source.bindingRole) }))}>
+        <Eye className="h-3.5 w-3.5" /><span className={rowLabel}>View</span></ActionMenu>;
+  return authority.sourceUrl ? sourceLink : null;
+}
+
+function rowOptionsMenuItems({ authority, tab, sources, sourceIssues, editableIdentity, removable, publisherUrl, publisher, fromText,
+  busy, onEditIdentity, setInlineEdit, onRetry, onOpen, onAction }: {
+  authority: AuthorityIdentity; tab?: string; sources: AttachedAuthoritySource[];
+  sourceIssues: Record<string, AuthoritiesSourceIssue>; editableIdentity: boolean; removable: boolean;
+  publisherUrl?: string; publisher?: string; fromText: boolean; busy: boolean;
+  onEditIdentity: () => void; setInlineEdit: (mode: "name" | "link" | "tabLabel" | null) => void;
+  onRetry?: () => void; onOpen?: (role: string) => void; onAction: (action: AuthoritiesAction) => void;
+}) {
+  const retryable = (publisherUrl || fromText && publisher) && onRetry && authority.sourceDownloadFailure !== "refused";
+  return [
+    { label: editableIdentity ? "Edit details" : "Edit title", disabled: busy,
+      onSelect: () => { if (editableIdentity) onEditIdentity(); else setInlineEdit("name"); } },
+    { label: authority.sourceUrl ? "Change link" : "Add link", disabled: busy, onSelect: () => setInlineEdit("link") },
+    ...(tab && !authority.excluded ? [{ label: "Change tab label", disabled: busy, onSelect: () => setInlineEdit("tabLabel") }] : []),
+    ...(retryable ? [{ label: "Retry download", disabled: busy, onSelect: onRetry! }] : []),
+    ...(publisher && !publisherUrl ? [{ label: "Open publisher", onSelect: () => window.open(publisher, "_blank", "noopener,noreferrer") }] : []),
+    ...(publisherUrl && onOpen ? sources.map(source => ({ label: `View ${sourceLanguageLabel(source.language)} PDF`,
+      disabled: busy || !!sourceIssues[source.bindingRole], onSelect: () => onOpen(source.bindingRole) })) : []),
+    ...(sources.length ? [{ label: sources.length === 1 ? "Remove PDF" : "Remove PDFs", disabled: busy,
+      onSelect: () => onAction({ type: "clear-authority-source", authorityId: authority.id }) }] : []),
+    { label: authority.excluded ? "Include in book" : "Leave out of book", disabled: busy,
+      onSelect: () => onAction({ type: "exclude-authority", authorityId: authority.id, excluded: !authority.excluded }) },
+    { label: "Delete entry", disabled: busy || !removable,
+      onSelect: () => onAction({ type: "remove-authority", authorityId: authority.id }) },
+  ];
+}
+
+function rowPublisherUrl(authority: AuthorityIdentity, needsPdf: boolean, sourcesCount: number, missingLanguage: boolean) {
+  const external = authority.sourceIdentity?.externalUrl;
+  const publisher = needsPdf ? (/\/robocop\/captcha\//iu.test(authority.sourceVerificationUrl ?? "")
+    ? (external && /^https?:\/\//iu.test(external) ? external : authority.sourceUrl) : authority.sourceVerificationUrl) : undefined;
+  return { publisher, publisherUrl: !sourcesCount || missingLanguage ? publisher : undefined };
+}
+
+function RowIdentityCell({ name, nameLabel, citationLine, title, tab, authority, busy, italicName, subline, recognition, ocr,
+  inlineEdit, setInlineEdit, commit }: {
+  name: string; nameLabel: string; citationLine: string; title: string; tab?: string;
+  authority: AuthorityIdentity; busy: boolean; italicName: boolean; subline: string;
+  recognition?: SourceOcrStatus; ocr?: Omit<SourceOcrPanel, "tracked">;
+  inlineEdit: "name" | "link" | "tabLabel" | null;
+  setInlineEdit: (mode: "name" | "link" | "tabLabel" | null) => void;
+  commit: (changed: boolean, action: AuthoritiesAction) => void;
+}) {
+  const save = (value: string) => commit(value.trim() !== name, { type: "rename-authority", authorityId: authority.id, displayName: value.trim() || null });
+  const saveLink = (value: string) => {
+    const url = value.trim() && (/^https?:\/\//iu.test(value.trim()) ? value.trim() : `https://${value.trim()}`);
+    commit((url || null) !== (authority.sourceUrl ?? null), { type: "set-authority-link", authorityId: authority.id, url: url || null });
+  };
+  const saveLabel = (value: string) => commit(value.trim() !== (authority.tabLabel ?? ""),
+    { type: "set-authority-tab-label", authorityId: authority.id, label: value.trim() || null });
+  const labelText = name ? (italicName ? <i>{name}</i> : name) : citationLine;
+  return <div className="min-w-0 @min-[44rem]/sources:grid @min-[44rem]/sources:grid-cols-[minmax(0,3fr)_minmax(0,2fr)] @min-[44rem]/sources:items-center @min-[44rem]/sources:gap-4">
+    <div className={cn("flex min-h-8 min-w-0 items-center gap-1", !subline && !recognition && "@min-[44rem]/sources:col-span-2")}>
+      {inlineEdit === "name" ? <AuthorityName value={name} label={nameLabel} onSave={save} onCancel={() => setInlineEdit(null)} />
+        : inlineEdit === "link" ? <AuthorityName value={authority.sourceUrl ?? ""} label="Link" onSave={saveLink} onCancel={() => setInlineEdit(null)} />
+        : inlineEdit === "tabLabel" ? <AuthorityName value={authority.tabLabel ?? ""} label="Tab label" placeholder={tab} onSave={saveLabel}
+          onCancel={() => setInlineEdit(null)} /> : <>
+        <h3 className="truncate text-sm font-medium text-gray-950" title={title}>{labelText}</h3>
+        <button type="button" disabled={busy} onClick={() => setInlineEdit("name")} aria-label={`Edit ${nameLabel.toLocaleLowerCase()} for ${title}`}
+          className="shrink-0 rounded p-1 text-gray-500 opacity-0 hover:bg-gray-100 focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-accent-600 group-hover/row:opacity-100">
+          <Pencil className="h-3.5 w-3.5" /></button></>}
+    </div>
+    {recognition && ocr ? <SourceOcrInline status={recognition} ocr={ocr} className="w-full max-w-sm" />
+      : subline && <p className="line-clamp-2 text-[0.8125rem] leading-5 text-gray-500" title={subline}>{subline}</p>}
+  </div>;
+}
+
+function rowDerivedState(authority: AuthorityIdentity, needsPdf: boolean, requireLanguages: boolean, sourceIssues: Record<string, AuthoritiesSourceIssue>,
+  rebuildsFromText: boolean, finding: boolean, citationLine: string, citedIn?: string) {
+  const name = authority.displayName || authority.name || authority.mentionedAs || "";
+  const nameLabel = authority.kind === "case" ? "Style of cause" : "Title";
+  const sources = authority.source.kind === "attached" ? authority.source.sources : [];
+  const title = authorityName(authority);
+  const issue = sources.find(({ bindingRole }) => relinkable(sourceIssues[bindingRole]));
+  const loaded = !!sources.length && sources.every(({ bindingRole }) => !sourceIssues[bindingRole]);
+  const missingLanguage = requireLanguages && !sources.some(source => source.language === "bilingual") &&
+    !(sources.some(source => source.language === "en") && sources.some(source => source.language === "fr"));
+  const replacement = sources.length && !missingLanguage ? "Replace" : "Upload";
+  const { publisher, publisherUrl } = rowPublisherUrl(authority, needsPdf, sources.length, missingLanguage);
+  const fromText = sources.length ? sources.every(({ origin }) => origin === "reconstructed")
+    : rebuildsFromText && authority.source.kind === "resolved";
+  const mark = rowMark(authority, sources, issue, sourceIssues, publisherUrl, publisher, needsPdf && !loaded, loaded, finding, fromText, needsPdf);
+  const subline = [name ? citationLine : "", citedIn && `Cited in ${citedIn}`].filter(Boolean).join(" · ");
+  return { name, nameLabel, sources, title, issue, loaded, replacement, publisher, publisherUrl, fromText, mark, subline };
+}
+
+function RowActionsCell({ authority, tab, title, needsPdf, choosing, copy, choice, loaded, publisherUrl, publisher,
+  fromText, sources, sourceIssues, issue, busy, replacement, onLibrary, sourceLabel, editableIdentity, removable,
+  onPick, onRelink, onOpen, onEditIdentity, setInlineEdit, onRetry, onAction }: {
+  authority: AuthorityIdentity; tab?: string; title: string; needsPdf: boolean; choosing: boolean; copy?: SourceCopy;
+  choice: ReactNode; loaded: boolean; publisherUrl?: string; publisher?: string; fromText: boolean;
+  sources: AttachedAuthoritySource[]; sourceIssues: Record<string, AuthoritiesSourceIssue>;
+  issue?: AttachedAuthoritySource; busy: boolean; replacement: string; onLibrary?: () => void;
+  sourceLabel: string; editableIdentity: boolean; removable: boolean;
+  onPick: () => void; onRelink: (role: string) => void; onOpen?: (role: string) => void;
+  onEditIdentity: () => void; setInlineEdit: (mode: "name" | "link" | "tabLabel" | null) => void;
+  onRetry?: () => void; onAction: (action: AuthoritiesAction) => void;
+}) {
+  return <div className="col-span-3 row-start-1 flex items-center justify-end gap-1 @min-[30rem]/sources:col-span-1 @min-[30rem]/sources:col-start-5">
+    {choosing && <span className="contents @min-[30rem]/sources:hidden">{copy?.choosable ? choice : <span className="w-10" />}</span>}
+    <RowPrimaryLink authority={authority} title={title} needsPdf={needsPdf} loaded={loaded} publisherUrl={publisherUrl}
+      sources={sources} sourceIssues={sourceIssues} issue={issue} busy={busy} onRelink={onRelink} onOpen={onOpen} />
+    {needsPdf && (onLibrary
+      ? <ActionMenu label={`${replacement} PDF for ${title}`} triggerClassName={rowControl}
+          items={[{ label: "Upload from computer", disabled: busy, onSelect: onPick },
+            { label: `Choose from ${sourceLabel}`, disabled: busy, onSelect: onLibrary }]}>
+          <Upload className="h-3.5 w-3.5" /><span className={rowLabel}>{replacement}</span></ActionMenu>
+      : <Button type="button" variant="ghost" className={rowControl} disabled={busy}
+          aria-label={`${replacement} PDF for ${title}`} title={replacement} onClick={onPick}>
+          <Upload /><span className={rowLabel}>{replacement}</span></Button>)}
+    <MoreActionsMenu label={`Options for ${title}`} triggerClassName="flex h-8 w-8 items-center justify-center rounded-md text-gray-500 hover:bg-gray-100 focus-visible:ring-2 focus-visible:ring-accent-600"
+      items={rowOptionsMenuItems({ authority, tab, sources, sourceIssues, editableIdentity, removable, publisherUrl,
+        publisher, fromText, busy, onEditIdentity, setInlineEdit, onRetry, onOpen, onAction })} />
+  </div>;
+}
+
 const AuthorityRow = memo(Row);
+function RowExcerptChoice({ title, kind, busy, copy, onChoose }: {
+  title: string; kind: AuthorityIdentity["kind"]; busy: boolean; copy?: SourceCopy;
+  onChoose: (excerpt: boolean) => void;
+}) {
+  return <ActionMenu label={`${title} in the book`} triggerClassName={rowControl}
+    items={[{ label: kind === "legislation" ? "Cited provisions only" : "Cited passages only",
+      disabled: busy || copy?.excerpt === true || copy?.cited === false, onSelect: () => onChoose(true) },
+      { label: kind === "legislation" ? "Whole statute" : kind === "case" ? "Whole case" : "Whole document",
+        disabled: busy || copy?.excerpt === false, onSelect: () => onChoose(false) }]}>
+    <ScrollText /><span className={rowLabel}>{copy?.excerpt === false ? "Whole" : "Excerpt"}</span></ActionMenu>;
+}
+
+function RowCaseWarning({ name, caseWarning }: { name: string; caseWarning?: AuthorityIdentity["citedCase"] }) {
+  if (!caseWarning) return null;
+  return <p role="status" className="col-span-full text-sm text-amber-800">
+    {name ? <>The manuscript names <i>{name}</i>, but {caseWarning.citation} is <i>{caseWarning.name}</i>.</>
+      : <>{caseWarning.citation} is <i>{caseWarning.name}</i>, not the case the manuscript names.</>}
+    {caseWarning.named ? <> <i>{caseWarning.named.name}</i> is {caseWarning.named.citation}.</> : null} Check the citation.
+  </p>;
+}
+
 function Row({ authority, tab, citationLine, italicName, busy, needsPdf, requireLanguages, sourceIssues,
   editableIdentity, rebuildsFromText, removable, sourceLabel, calls, hasLibrary, canOpen, canRetry,
   order, ocr, recognition, copy, choosing, finding = false, citedIn, caseWarning }: {
@@ -179,85 +385,13 @@ function Row({ authority, tab, citationLine, italicName, busy, needsPdf, require
   ocr?: Omit<SourceOcrPanel, "tracked">;
   recognition?: SourceOcrStatus;
 }) {
-  const onAction = calls.action, onRelink = calls.relink;
-  const onOpen = canOpen ? calls.open : undefined, onRetry = canRetry ? () => calls.retry(authority.id) : undefined;
-  const onPick = () => calls.pick(authority.id), onAttach = (file?: File) => calls.attach(authority.id, file);
-  const onLibrary = hasLibrary ? () => calls.library(authority.id) : undefined, onEditIdentity = () => calls.edit(authority.id);
-  // A case the note cites by its citation alone is known by the name the sentence it hangs from gives it.
-  const name = authority.displayName || authority.name || authority.mentionedAs || "";
-  const nameLabel = authority.kind === "case" ? "Style of cause" : "Title";
-  const [inlineEdit, setInlineEdit] = useState<"name" | "link" | "tabLabel" | null>(null);
-  const sources = authority.source.kind === "attached" ? authority.source.sources : [];
-  const title = authorityName(authority);
-  const issue = sources.find(({ bindingRole }) => relinkable(sourceIssues[bindingRole]));
-  const loaded = sources.length && sources.every(({ bindingRole }) => !sourceIssues[bindingRole]);
-  const missingLanguage = requireLanguages && !sources.some(source => source.language === "bilingual") &&
-    !(sources.some(source => source.language === "en") && sources.some(source => source.language === "fr"));
-  // A court that files both languages takes another PDF until it has them; then a PDF replaces.
-  const replacement = sources.length && !missingLanguage ? "Replace" : "Upload";
-  // The original the publisher's download did not bring: its row opens the publisher while the PDF
-  // is missing, and its options do beside a PDF built from source text. A source's own address opens only as a web page.
-  const external = authority.sourceIdentity?.externalUrl;
-  const publisher = needsPdf ? /\/robocop\/captcha\//iu.test(authority.sourceVerificationUrl ?? "")
-    ? (external && /^https?:\/\//iu.test(external) ? external : authority.sourceUrl) : authority.sourceVerificationUrl : undefined;
-  const publisherUrl = !sources.length || missingLanguage ? publisher : undefined;
-  const fromText = sources.length ? sources.every(({ origin }) => origin === "reconstructed")
-    : rebuildsFromText && authority.source.kind === "resolved";
-  const missing = needsPdf && !loaded;
-  const uploadHint = missing && !authority.sourceIdentity && !publisherUrl &&
-    authority.source.kind !== "pending-canlii" && authority.citationFormat
-    ? authority.citationFormat === "database"
-      ? "Database citation. Upload a PDF of the decision."
-      : "Unreported decision. Upload a PDF of the decision."
-    : null;
-  const missingIssue = sources.map(({ bindingRole }) => sourceIssues[bindingRole]).find(Boolean);
-  const lookup = !sources.length ? authority.sourceLookupFailure : undefined;
-  const missingLabel = issue ? "File access was denied. Allow access to this PDF to use it."
-    : lookup ? `${lookupReason(lookup)}, so this authority wasn't checked. ${lookup.reason === "rate-limited"
-      ? "The app will try again" : "Retry"}, or upload the PDF.`
-    : missingIssue?.status === "changed" ? "The PDF changed. Its source is being refreshed."
-    : missingIssue?.status === "missing" && missingIssue.reason === "deleted"
-      ? "The PDF could not be found. Upload it again."
-    : publisherUrl ? publisherReason(authority)
-    : authority.source.kind === "pending-canlii"
-      ? "CanLII doesn't allow automatic downloads. Download the PDF from CanLII, then upload it here."
-    : sources.length ? "This PDF is unavailable. Upload it again."
-    : uploadHint ?? "No PDF attached. Upload a PDF for this authority.";
-  // Still being gathered: its PDF may yet arrive, so it is not called missing.
-  const looking = finding && missing && !issue && !lookup && !publisherUrl && authority.source.kind !== "pending-canlii";
-  const mark = looking ? { Icon: Loader2, tone: "animate-spin text-gray-500 motion-reduce:animate-none", label: "Looking for a PDF" }
-    : missing ? { Icon: issue ? LockKeyhole
-      : lookup || publisherUrl || authority.source.kind === "pending-canlii" ? CircleAlert : FileX2,
-      tone: lookup ? "text-amber-700" : "text-red-700", label: missingLabel }
-    : fromText ? { Icon: FileType2, tone: "text-indigo-700",
-      label: !loaded ? "Will be built from source text"
-        : `Built from source text${publisher ? `. ${publisherReason(authority)}` : ""}` }
-    : loaded ? { Icon: FileCheck2, tone: "text-green-700",
-      label: sources.map(({ filename }) => filename).join("\n") || "PDF loaded" } : null;
-  const subline = recognition ? "" : [name ? citationLine : "", citedIn && `Cited in ${citedIn}`].filter(Boolean).join(" · ");
+  const onAction = calls.action, [inlineEdit, setInlineEdit] = useState<"name" | "link" | "tabLabel" | null>(null);
+  const { name, nameLabel, sources, title, issue, loaded, replacement, publisher, publisherUrl, fromText, mark, subline } =
+    rowDerivedState(authority, needsPdf, requireLanguages, sourceIssues, rebuildsFromText, finding, citationLine, citedIn);
   const commit = (changed: boolean, action: AuthoritiesAction) => { setInlineEdit(null); if (changed) onAction(action); };
-  const save = (value: string) => commit(value.trim() !== name,
-    { type: "rename-authority", authorityId: authority.id, displayName: value.trim() || null });
-  // A link the sources found none for, or a better one; written without its scheme, it is a web address.
-  const saveLink = (value: string) => {
-    const url = value.trim() && (/^https?:\/\//iu.test(value.trim()) ? value.trim() : `https://${value.trim()}`);
-    commit((url || null) !== (authority.sourceUrl ?? null), { type: "set-authority-link", authorityId: authority.id, url: url || null });
-  };
-  // The tab this authority is filed under: its own, or (left empty) the numbering's.
-  const saveLabel = (value: string) => commit(value.trim() !== (authority.tabLabel ?? ""),
-    { type: "set-authority-tab-label", authorityId: authority.id, label: value.trim() || null });
-  // The authority in the book as an excerpt or whole, chosen among the row's actions.
-  const choose = (excerpt: boolean) => onAction({ type: "set-authority-excerpt", authorityId: authority.id, excerpt });
-  const statute = authority.kind === "legislation";
-  const choice = <ActionMenu label={`${title} in the book`} triggerClassName={rowControl}
-    items={[{ label: statute ? "Cited provisions only" : "Cited passages only",
-      disabled: busy || copy?.excerpt === true || copy?.cited === false, onSelect: () => choose(true) },
-      { label: statute ? "Whole statute" : authority.kind === "case" ? "Whole case" : "Whole document",
-        disabled: busy || copy?.excerpt === false, onSelect: () => choose(false) }]}>
-    <ScrollText /><span className={rowLabel}>{copy?.excerpt === false ? "Whole" : "Excerpt"}</span></ActionMenu>;
-  const sourceLink = <a href={authority.sourceUrl} target="_blank" rel="noopener noreferrer"
-    title={authority.sourceUrl} aria-label={`Open the link for ${title}`} className={rowControl}>
-    <ExternalLink /><span className={rowLabel}>Link</span></a>;
+  const choice = <RowExcerptChoice title={title} kind={authority.kind} busy={busy} copy={copy}
+    onChoose={(excerpt) => onAction({ type: "set-authority-excerpt", authorityId: authority.id, excerpt })} />;
+  const tabShort = tab?.startsWith("Tab ") ? <><span className={rowLabel}>{tab}</span><span className="@min-[44rem]/sources:hidden">{tab.slice(4)}</span></> : tab;
   return <article role="listitem" data-authority-id={authority.id}
     className={cn("group/row col-span-full grid min-h-14 min-w-0 grid-cols-subgrid items-center gap-y-1 border-t border-gray-200 px-3 py-2 first:border-t-0 hover:bg-gray-50 [p+&]:border-t-0",
       authority.excluded && "opacity-65")}
@@ -267,106 +401,32 @@ function Row({ authority, tab, citationLine, italicName, busy, needsPdf, require
       const id = event.dataTransfer.getData("application/x-authority");
       if (!busy && order.includes(id)) { event.preventDefault(); event.stopPropagation();
         onAction({ type: "move-authority", authorityId: id, toIndex: order.indexOf(authority.id) }); return; }
-      if (!event.dataTransfer.files.length) return;
-      event.preventDefault(); event.stopPropagation();
-      if (!busy && needsPdf) onAttach(event.dataTransfer.files[0]);
+      if (!busy && needsPdf && event.dataTransfer.files.length) {
+        event.preventDefault(); event.stopPropagation(); calls.attach(authority.id, event.dataTransfer.files[0]);
+      }
     }}>
     <button type="button" draggable={!busy} disabled={busy} title="Drag to reorder, or use arrow keys"
       aria-label={`Reorder ${title}`} className="min-w-6 cursor-grab truncate rounded py-2 text-left text-[0.8125rem] font-medium tabular-nums text-gray-600 focus-visible:ring-2 focus-visible:ring-accent-600"
       onDragStart={event => event.dataTransfer.setData("application/x-authority", authority.id)}
-      onKeyDown={event => { if (!["ArrowUp", "ArrowDown"].includes(event.key)) return;
+      onKeyDown={event => { if (["ArrowUp", "ArrowDown"].includes(event.key)) {
         event.preventDefault(); onAction({ type: "move-authority", authorityId: authority.id,
-          toIndex: Math.max(0, Math.min(order.length - 1, order.indexOf(authority.id) + (event.key === "ArrowUp" ? -1 : 1))) }); }}>{tab?.startsWith("Tab ") ? <><span className={rowLabel}>{tab}</span><span className="@min-[44rem]/sources:hidden">{tab.slice(4)}</span></> : tab}</button>
+          toIndex: Math.max(0, Math.min(order.length - 1, order.indexOf(authority.id) + (event.key === "ArrowUp" ? -1 : 1))) }); } }}>{tabShort}</button>
     <span className="flex h-4 w-4 items-center justify-center">
-      {mark && <mark.Icon role="img" aria-label={mark.label} className={cn("h-4 w-4", mark.tone)}>
-        <title>{mark.label}</title></mark.Icon>}
+      {mark && <mark.Icon role="img" aria-label={mark.label} className={cn("h-4 w-4", mark.tone)}><title>{mark.label}</title></mark.Icon>}
     </span>
-    {/* Name and citation side by side where the list is wide, the citation under the name where not.
-        Editing the name, or a scan being recognized, takes its own place in the same cells, so the
-        row never changes size or moves its actions. */}
-    <div className="min-w-0 @min-[44rem]/sources:grid @min-[44rem]/sources:grid-cols-[minmax(0,3fr)_minmax(0,2fr)] @min-[44rem]/sources:items-center @min-[44rem]/sources:gap-4">
-      <div className={cn("flex min-h-8 min-w-0 items-center gap-1", !subline && !recognition && "@min-[44rem]/sources:col-span-2")}>
-        {inlineEdit === "name" ? <AuthorityName value={name} label={nameLabel} onSave={save} onCancel={() => setInlineEdit(null)} />
-          : inlineEdit === "link" ? <AuthorityName value={authority.sourceUrl ?? ""} label="Link" onSave={saveLink} onCancel={() => setInlineEdit(null)} />
-          : inlineEdit === "tabLabel" ? <AuthorityName value={authority.tabLabel ?? ""} label="Tab label" placeholder={tab} onSave={saveLabel}
-            onCancel={() => setInlineEdit(null)} /> : <>
-          <h3 className="truncate text-sm font-medium text-gray-950" title={title}>{name ? italicName ? <i>{name}</i> : name : citationLine}</h3>
-          <button type="button" disabled={busy} onClick={() => setInlineEdit("name")} aria-label={`Edit ${nameLabel.toLocaleLowerCase()} for ${title}`}
-            className="shrink-0 rounded p-1 text-gray-500 opacity-0 hover:bg-gray-100 focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-accent-600 group-hover/row:opacity-100">
-            <Pencil className="h-3.5 w-3.5" /></button></>}
-      </div>
-      {recognition && ocr ? <SourceOcrInline status={recognition} ocr={ocr} className="w-full max-w-sm" />
-        : subline && <p className="line-clamp-2 text-[0.8125rem] leading-5 text-gray-500" title={subline}>{subline}</p>}
-    </div>
-    {/* Excerpt or Whole has its own column, so it sits in one place on every row whatever actions follow it; the actions
-        end at the row's edge, so the options menu sits in one place on every row however many actions come before it. */}
+    <RowIdentityCell name={name} nameLabel={nameLabel} citationLine={citationLine} title={title} tab={tab}
+      authority={authority} busy={busy} italicName={italicName} subline={recognition ? "" : subline} recognition={recognition} ocr={ocr}
+      inlineEdit={inlineEdit} setInlineEdit={setInlineEdit} commit={commit} />
     {choosing && <div className="hidden @min-[30rem]/sources:col-start-4 @min-[30rem]/sources:row-start-1 @min-[30rem]/sources:flex">
       {copy?.choosable && choice}</div>}
-    <div className="col-span-3 row-start-1 flex items-center justify-end gap-1 @min-[30rem]/sources:col-span-1 @min-[30rem]/sources:col-start-5">
-      {choosing && <span className="contents @min-[30rem]/sources:hidden">{copy?.choosable ? choice : <span className="w-10" />}</span>}
-      {!needsPdf && authority.sourceUrl && sourceLink}
-      {needsPdf && (publisherUrl
-        ? <a href={publisherUrl} target="_blank" rel="noopener noreferrer"
-              title="Download the PDF from the publisher, then upload it here."
-              aria-label={`Open publisher for ${title}`}
-              // One line, as wide as its words where the row shows them; the actions stay right-aligned.
-              className={cn(rowControl, "@min-[44rem]/sources:w-auto")}>
-              <ExternalLink className="h-3.5 w-3.5" /><span className={rowLabel}>Open publisher</span></a>
-        : authority.source.kind === "pending-canlii"
-        ? <a href={authority.source.pageUrl} target="_blank" rel="noopener noreferrer"
-            aria-label={`CanLII page for ${title}`}
-            className={rowControl}>
-            <img src={canliiLogo} alt="" className="h-4 w-4" /><span className={rowLabel}>CanLII</span></a>
-        : issue ? <Button type="button" variant="ghost" className={cn(rowControl, "text-red-800")}
-            disabled={busy} onClick={() => onRelink(issue.bindingRole)}><FilePlus2 />
-            <span className="truncate">Allow file access</span></Button>
-        : sources.length && !loaded ? <span className={cn(rowControl, "text-red-800 hover:bg-transparent")}>Unavailable</span>
-        : sources.length && onOpen ? (sources.length === 1
-          ? <Button type="button" variant="ghost" className={rowControl} disabled={busy || !loaded}
-              aria-label={`View PDF for ${title}`} title="View" onClick={() => onOpen(sources[0].bindingRole)}><Eye /><span className={rowLabel}>View</span></Button>
-          : <ActionMenu label={`View PDFs for ${title}`} triggerClassName={rowControl}
-              items={sources.map((source) => ({ label: sourceLanguageLabel(source.language),
-                disabled: busy || !!sourceIssues[source.bindingRole], onSelect: () => onOpen(source.bindingRole) }))}>
-              <Eye className="h-3.5 w-3.5" /><span className={rowLabel}>View</span></ActionMenu>)
-        // A citation that prints its own link (a news story, a report online) opens it, as CanLII's do.
-        : authority.sourceUrl ? sourceLink : null)}
-      {/* A lookup can change the source while this chooser is open. Its actions depend on the host,
-          so the same chooser stays mounted; one available action needs no menu. */}
-      {needsPdf && (onLibrary
-        ? <ActionMenu label={`${replacement} PDF for ${title}`}
-        triggerClassName={rowControl}
-        items={[{ label: "Upload from computer", disabled: busy, onSelect: onPick },
-          { label: `Choose from ${sourceLabel}`, disabled: busy, onSelect: onLibrary }]}>
-        <Upload className="h-3.5 w-3.5" /><span className={rowLabel}>{replacement}</span></ActionMenu>
-        : <Button type="button" variant="ghost" className={rowControl} disabled={busy}
-            aria-label={`${replacement} PDF for ${title}`} title={replacement} onClick={onPick}>
-            <Upload /><span className={rowLabel}>{replacement}</span></Button>)}
-      <MoreActionsMenu label={`Options for ${title}`} triggerClassName="flex h-8 w-8 items-center justify-center rounded-md text-gray-500 hover:bg-gray-100 focus-visible:ring-2 focus-visible:ring-accent-600"
-        items={[{ label: editableIdentity ? "Edit details" : "Edit title", disabled: busy,
-          onSelect: () => { if (editableIdentity) onEditIdentity(); else setInlineEdit("name"); } },
-          { label: authority.sourceUrl ? "Change link" : "Add link", disabled: busy, onSelect: () => setInlineEdit("link") },
-          ...(tab && !authority.excluded ? [{ label: "Change tab label", disabled: busy, onSelect: () => setInlineEdit("tabLabel") }] : []),
-          // A PDF built from source text in place of the publisher's original asks for the original again.
-          ...((publisherUrl || fromText && publisher) && onRetry && authority.sourceDownloadFailure !== "refused"
-            ? [{ label: "Retry download", disabled: busy, onSelect: onRetry }] : []),
-          ...(publisher && !publisherUrl ? [{ label: "Open publisher",
-            onSelect: () => window.open(publisher, "_blank", "noopener,noreferrer") }] : []),
-          ...(publisherUrl && onOpen ? sources.map(source => ({
-            label: `View ${sourceLanguageLabel(source.language)} PDF`, disabled: busy || !!sourceIssues[source.bindingRole],
-            onSelect: () => onOpen(source.bindingRole),
-          })) : []),
-          ...(sources.length ? [{ label: sources.length === 1 ? "Remove PDF" : "Remove PDFs", disabled: busy,
-            onSelect: () => onAction({ type: "clear-authority-source", authorityId: authority.id }) }] : []),
-          { label: authority.excluded ? "Include in book" : "Leave out of book", disabled: busy,
-            onSelect: () => onAction({ type: "exclude-authority", authorityId: authority.id, excluded: !authority.excluded }) },
-          { label: "Delete entry", disabled: busy || !removable,
-            onSelect: () => onAction({ type: "remove-authority", authorityId: authority.id }) }]} />
-    </div>
-    {caseWarning && <p role="status" className="col-span-full text-sm text-amber-800">
-      {name ? <>The manuscript names <i>{name}</i>, but {caseWarning.citation} is <i>{caseWarning.name}</i>.</>
-        : <>{caseWarning.citation} is <i>{caseWarning.name}</i>, not the case the manuscript names.</>}
-      {caseWarning.named ? <> <i>{caseWarning.named.name}</i> is {caseWarning.named.citation}.</> : null} Check the citation.
-    </p>}
+    <RowActionsCell authority={authority} tab={tab} title={title} needsPdf={needsPdf} choosing={choosing} copy={copy} choice={choice}
+      loaded={loaded} publisherUrl={publisherUrl} publisher={publisher} fromText={fromText} sources={sources}
+      sourceIssues={sourceIssues} issue={issue} busy={busy} replacement={replacement} sourceLabel={sourceLabel}
+      editableIdentity={editableIdentity} removable={removable} onPick={() => calls.pick(authority.id)}
+      onLibrary={hasLibrary ? () => calls.library(authority.id) : undefined} onRelink={calls.relink}
+      onOpen={canOpen ? calls.open : undefined} onEditIdentity={() => calls.edit(authority.id)}
+      setInlineEdit={setInlineEdit} onRetry={canRetry ? () => calls.retry(authority.id) : undefined} onAction={onAction} />
+    <RowCaseWarning name={name} caseWarning={caseWarning} />
   </article>;
 }
 

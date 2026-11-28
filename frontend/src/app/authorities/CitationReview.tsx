@@ -254,8 +254,252 @@ function AuthorityPicker({ options, current, currentLabel, currentItalic = 0, bu
   </div>;
 }
 
+type ReviewKeyActions = {
+  busy: boolean; hasSelected: boolean; flushNudge: () => void; onHistory: (back: boolean) => boolean;
+  readSelection: () => (CitationSelection & { unitId: string }) | null;
+  intentOf: (span: (CitationSelection & { unitId: string }) | null) => 'active' | 'other' | 'new' | null;
+  pinTarget: (span?: (CitationSelection & { unitId: string }) | null) => (CitationSelection & { unitId: string }) | null;
+  nudgeEdge: (side: 'start' | 'end', direction: 1 | -1) => void;
+  step: (delta: number, focus?: boolean) => void;
+  setActiveRange: (span: { start: number; end: number }) => void;
+  addCitation: (span: CitationSelection & { unitId: string }) => void;
+  addPinpoint: (span: CitationSelection & { unitId: string }) => void;
+  remove: () => void;
+};
+
+function runHistoryShortcut(event: React.KeyboardEvent, actions: ReviewKeyActions): boolean {
+  if (!(event.ctrlKey || event.metaKey)) return false;
+  if (!event.altKey && /^[zy]$/iu.test(event.key) && !actions.busy) {
+    actions.flushNudge();
+    if (actions.onHistory(event.key.toLowerCase() === 'z' && !event.shiftKey)) event.preventDefault();
+  }
+  return true;
+}
+
+function handleReviewKeyDown(event: React.KeyboardEvent, actions: ReviewKeyActions) {
+  const element = event.target as Element, key = event.key;
+  if (element.closest('input,textarea,select,[role=dialog]') || runHistoryShortcut(event, actions)) return;
+  if (element.closest('.docx-view-container,.citation-fallback') && (key.length === 1 || ['Backspace', 'Delete', 'Enter'].includes(key)))
+    event.preventDefault();
+  const now = actions.readSelection(), meaning = actions.intentOf(now);
+  if (event.shiftKey && (key === 'ArrowLeft' || key === 'ArrowRight') && !now) {
+    event.preventDefault();
+    if (!actions.busy) actions.nudgeEdge(event.altKey ? 'start' : 'end', key === 'ArrowRight' ? 1 : -1);
+    return;
+  }
+  if (event.altKey || (event.shiftKey && (key.startsWith('Arrow') || key === 'Enter')) || (actions.busy && !key.startsWith('Arrow'))) return;
+  if (runReviewShortcut(key, element, now, meaning, actions)) event.preventDefault();
+}
+
+function runReviewShortcut(key: string, element: Element, now: (CitationSelection & { unitId: string }) | null,
+  meaning: 'active' | 'other' | 'new' | null, actions: ReviewKeyActions): boolean {
+  const listed = element.getAttribute('role') === 'option';
+  if (key === 'ArrowUp' || key === 'ArrowDown') { actions.step(key === 'ArrowDown' ? 1 : -1, listed); return true; }
+  if (listed && (key === 'Home' || key === 'End')) { actions.step(key === 'Home' ? -Infinity : Infinity, true); return true; }
+  if (key === 'Enter' && meaning === 'active' && now && actions.hasSelected && !element.closest('button')) {
+    actions.setActiveRange(now); return true;
+  }
+  if ((key === 'Enter' && !element.closest('button') || key === 'n' || key === 'N') && meaning === 'new' && now) {
+    actions.addCitation(now); return true;
+  }
+  if ((key === 'p' || key === 'P') && actions.pinTarget(now)) { actions.addPinpoint(now!); return true; }
+  if (key === 'Delete') { actions.remove(); return true; }
+  return false;
+}
+
+function reviewQuoteIssueLabel(finding?: Finding) {
+  if (!finding) return { label: 'No quote issue', title: 'No quote issue' };
+  if (finding.kind === 'wrong_pinpoint') return { label: 'Pinpoint may be wrong', title: 'Pinpoint may be wrong: open it' };
+  if (finding.kind === 'different_case') return { label: 'Citation names a different case', title: 'Citation names a different case: open it' };
+  return { label: 'Quote differs from source', title: 'Quote differs from source: open it' };
+}
+
+function ReviewFindingsBanner({ check, discrepancies, onReview }: {
+  check: 'running' | 'done' | 'unavailable' | 'failed';
+  discrepancies: Finding[]; onReview: (id: string) => void;
+}) {
+  return <div className="citation-findings" role="status">
+    {check === 'running' ? <span>Checking quotations and citations…</span> : discrepancies.length
+      ? <><span>{discrepancies.length} to review</span>
+        <button type="button" onClick={event => { event.stopPropagation(); onReview(discrepancies[0].id); }}>Review</button></>
+      : <span>{check === 'failed' ? 'Quotations not checked: the sources could not be looked up'
+        : check === 'unavailable' ? 'No citation to review'
+        : 'No quotation or citation to review'}</span>}
+  </div>;
+}
+
+function ReviewBottomPanel({ index, total, busy, selected, intent, unitText, reference, options, linked,
+  productState, review, finding, canAddPinpoint, pinHint, onStep, onAddCitation, onRemove, onLink, onReview, onSetPinpoints, onAddPinpoint }: {
+  index: number; total: number; busy: boolean; selected?: AuthorityOccurrence;
+  intent: 'active' | 'other' | 'new' | null; unitText: string; reference: boolean;
+  options: AuthorityOption[]; linked?: AuthorityIdentity; productState: AuthoritiesProduct['state'];
+  review: boolean; finding?: Finding; canAddPinpoint: boolean; pinHint: string;
+  onStep: (delta: number) => void; onAddCitation: () => void; onRemove: () => void;
+  onLink: (authorityId: string | null) => void; onReview: (id: string) => void;
+  onSetPinpoints: (pinpoints: ReturnType<typeof edit>) => void; onAddPinpoint: () => void;
+}) {
+  const quoteLabel = reviewQuoteIssueLabel(finding);
+  const currentLabel = linked ? authorityCitationText(productState, linked)
+    : reference && !options.length ? 'No earlier citation' : reference ? 'None' : undefined;
+  return <div className="citation-panel">
+    <div role="group" aria-label="Citations" className="citation-nav">
+      <Button variant="ghost" size="icon-sm" aria-label="Previous citation" title="Previous citation (↑)"
+        aria-keyshortcuts="ArrowUp" disabled={index < 1} onClick={() => onStep(-1)}><ChevronLeft /></Button>
+      <Button variant="ghost" size="icon-sm" aria-label="Next citation" title="Next citation (↓)" aria-keyshortcuts="ArrowDown"
+        disabled={index >= total - 1} onClick={() => onStep(1)}><ChevronRight /></Button>
+      <span>{total ? index + 1 : 0} of {total}</span>
+    </div>
+    <div role="group" aria-label="Edit citation" className="citation-edit">
+      <button type="button" disabled={busy || intent !== 'new'} onClick={onAddCitation} aria-keyshortcuts="N"
+        title={intent === 'other' ? 'The selection overlaps another citation' : 'Add the selected text as a citation (N)'}>Add citation</button>
+      <button type="button" disabled={busy || !selected} onClick={onRemove} aria-keyshortcuts="Delete"
+        title="Not a citation (Delete). Ctrl+Z puts it back">Remove</button>
+    </div>
+    <span id="citation-refers" className="citation-label" data-row="1">{reference ? 'Refers to' : 'Source'}</span>
+    <AuthorityPicker options={options} current={linked} currentItalic={linked ? authorityItalic(productState, linked) : 0}
+      currentLabel={currentLabel} busy={busy || !reference || !options.length && !linked} onPick={onLink} />
+    {(review || finding) && <button type="button" className="citation-quote" disabled={!finding}
+      aria-label={quoteLabel.label} title={quoteLabel.title}
+      onClick={() => finding && onReview(finding.id)}><TextQuote aria-hidden="true" /></button>}
+    <span className="citation-label" data-row="2" aria-hidden="true">Pinpoints</span>
+    <PinpointChips occurrence={selected} unitText={unitText} adding={canAddPinpoint} hint={pinHint}
+      onSet={onSetPinpoints} onAdd={onAddPinpoint} />
+  </div>;
+}
+
+function buildReferenceOptions(units: AuthoritiesProduct['state']['units'], occurrences: AuthoritiesProduct['state']['occurrences'],
+  selected: AuthorityOccurrence | undefined, authorityById: Map<string, AuthorityIdentity>,
+  unitById: Map<string, AuthoritiesProduct['state']['units'][number]>, labels: ReturnType<typeof noteLabels>,
+  state: AuthoritiesProduct['state']): AuthorityOption[] {
+  if (!selected || selected.kind !== 'reference') return [];
+  return [...new Map(readingOrder(units, occurrences, selected.id).flatMap(row => {
+    const authority = row.kind !== 'reference' && authorityById.get(row.authorityId ?? ''), place = unitById.get(row.unitId);
+    if (!authority || !place) return [];
+    const note = place.kind === 'footnote' ? labels.get(place.id) : undefined;
+    return [[`${note}\0${authority.id}`, { authorityId: authority.id, section: note ? 'Footnotes' : 'In-text', note,
+      label: authorityName(authority), description: authorityCitationLine(state, authority),
+      italic: authorityItalic(state, authority) > 0 && !!(authority.displayName || authority.name) } as AuthorityOption]] as const;
+  })).values()];
+}
+
+function ReviewFallback({ unit, error, sourceReady, located, ready, fallbackRef }: {
+  unit?: AuthoritiesProduct['state']['units'][number]; error: string; sourceReady: boolean;
+  located: boolean; ready: number; fallbackRef: React.RefObject<HTMLDivElement | null>;
+}) {
+  if (!unit || !(error || (sourceReady && !located && ready > 0))) return null;
+  return <div className="citation-fallback" data-full={error ? '' : undefined}>
+    <p>{error || 'This passage could not be located in the document.'}</p>
+    <div ref={fallbackRef} contentEditable suppressContentEditableWarning role="textbox" aria-readonly="true"
+      aria-multiline="true" aria-label={`${unit.kind === 'footnote' ? 'Footnote' : 'In-text citation'} context`}
+      spellCheck={false}>{unit.text}</div>
+  </div>;
+}
+
+function ReviewDocumentPane({ documentRef, fallbackRef, source, pdf, error, located, ready, busy, unit, drawPage,
+  restoreScroll, decorate, onError, onReady, onHover, onGrab, onClearHot, onFocusReview, onRememberSelection,
+  onReadOnly, onChoose }: {
+  documentRef: React.RefObject<HTMLDivElement | null>; fallbackRef: React.RefObject<HTMLDivElement | null>;
+  source?: { buffer: ArrayBuffer; pdf: Uint8Array }; pdf: boolean; error: string; located: boolean;
+  ready: number; busy: boolean; unit?: AuthoritiesProduct['state']['units'][number];
+  drawPage: React.MutableRefObject<((page: number) => Promise<boolean>) | null>;
+  restoreScroll: () => void; decorate: (root: HTMLElement, page?: number) => void;
+  onError: (message: string) => void; onReady: () => void;
+  onHover: (event: ReactPointerEvent) => void; onGrab: (event: ReactPointerEvent) => boolean;
+  onClearHot: () => void; onFocusReview: () => void; onRememberSelection: () => void;
+  onReadOnly: (event: React.SyntheticEvent) => void; onChoose: (id: string) => void;
+}) {
+  const documentView = !source ? (!error && <p className="citation-source-status" role="status">Opening document…</p>)
+    : pdf ? <PdfCanvas bytes={source.pdf} rounded={false} ariaLabel="Source document" drawPage={drawPage}
+        initialView={unit?.pageNumbers[0] ? { pageNumber: unit.pageNumbers[0] } : undefined}
+        onUnavailable={() => onError('The document preview could not be opened.')}
+        onTextReady={(page, element) => decorate(element.querySelector<HTMLElement>('.pdf-text-layer') ?? element, page)} />
+    : <DocxCanvas bytes={source.buffer} maxZoom={1.25} onReady={() => { restoreScroll(); onReady(); }}
+        onUnavailable={() => onError('The document preview could not be opened.')} />;
+  return <div ref={documentRef} className="citation-document"
+    onPointerMove={onHover} onPointerDown={event => { if (!onGrab(event)) onFocusReview(); }}
+    onPointerLeave={onClearHot} onMouseUp={onRememberSelection} onKeyUp={onRememberSelection}
+    onBeforeInput={onReadOnly} onPaste={onReadOnly} onDrop={onReadOnly}
+    onClick={event => {
+      if (!window.getSelection()?.isCollapsed || busy) return;
+      const mark = (event.target as Element).closest<HTMLElement>('[data-citation-id]');
+      if (mark?.dataset.citationId) { event.preventDefault(); onChoose(mark.dataset.citationId); }
+    }}>
+    {documentView}
+    <ReviewFallback unit={unit} error={error} sourceReady={!!source} located={located} ready={ready} fallbackRef={fallbackRef} />
+  </div>;
+}
+
 /** While unseen it is not drawn again: what changed meanwhile is marked when it is shown. */
 export const CitationReview = memo(Review, (before, after) => !!before.hidden && !!after.hidden);
+function selectionIntent(span: (CitationSelection & { unitId: string }) | null,
+  unitById: Map<string, AuthoritiesProduct['state']['units'][number]>,
+  occurrences: AuthoritiesProduct['state']['occurrences'], selected?: AuthorityOccurrence) {
+  if (!span) return null;
+  const touched = (unitById.get(span.unitId)?.occurrenceIds ?? []).filter(id => {
+    const item = occurrences[id];
+    return item && item.start < span.end && span.start < item.end;
+  });
+  return selected && touched.includes(selected.id) ? 'active' : touched.length ? 'other' : 'new';
+}
+
+function pinpointIssue(span: (CitationSelection & { unitId: string }) | null | undefined,
+  selected: AuthorityOccurrence | undefined, pins: ReturnType<typeof placedPins>) {
+  if (!selected) return 'Choose a citation to add its pinpoints';
+  if (!span || span.end <= span.start) return 'Select the pinpoint in the text, then add it (P)';
+  if (span.unitId !== selected.unitId) return 'Select the pinpoint in this citation’s paragraph or footnote';
+  if (span.start < selected.authoritySpan.end && selected.authoritySpan.start < span.end)
+    return 'Select the pinpoint without the authority';
+  if (pins.some(pin => pin.start < span.end && span.start < pin.end)) return 'This text is already a pinpoint';
+  return pins.length >= PINPOINTS ? 'A citation takes up to three pinpoints' : null;
+}
+
+function remarkDocumentLocations(units: AuthoritiesProduct['state']['units'],
+  occurrences: AuthoritiesProduct['state']['occurrences'], locations: LocatedUnit[], marked: Map<string, string>) {
+  const current = new Map(units.map(unit => [unit.id, unit]));
+  const changed = new Map(units.flatMap(unit => {
+    const before = marked.get(unit.id), after = marking(unit, occurrences);
+    return before === undefined || before === after ? [] : [[unit.id, new Set(remarked(before, after))] as const];
+  }));
+  const touched = new Set(locations.filter(item => changed.has(item.unit.id)).map(item => item.root));
+  const nextLocations = locations.filter(item => item.root.isConnected).map(item => {
+    const now = current.get(item.unit.id) ?? item.unit;
+    if (changed.has(now.id)) clearCitationMarks(item.root, now.id, changed.get(now.id));
+    return touched.has(item.root) ? { ...item, unit: now } : Object.assign(item, { unit: now });
+  });
+  if (!changed.size) return { locations: nextLocations, changed: false };
+  const ids = new Set([...changed.values()].flatMap(set => [...set]));
+  markCitations(nextLocations.filter(item => changed.has(item.unit.id)),
+    Object.fromEntries(Object.entries(occurrences).filter(([id]) => ids.has(id))));
+  touched.forEach(citationMarksChanged);
+  for (const id of changed.keys()) marked.set(id, marking(current.get(id)!, occurrences));
+  return { locations: nextLocations, changed: true };
+}
+
+function reviewSelectionState(product: AuthoritiesProduct, sourceVersion: number,
+  occurrences: AuthorityOccurrence[], authorities: AuthorityIdentity[], discrepancies: Finding[],
+  selected?: AuthorityOccurrence) {
+  const { units } = product.state, imported = product.state.import;
+  const pdf = imported.kind === 'document' && imported.fileType === 'pdf';
+  const sourceKey = JSON.stringify([product.id, product.state.bindings.source, sourceVersion]);
+  const unitById = new Map(units.map(unit => [unit.id, unit]));
+  const authorityById = new Map(authorities.map(authority => [authority.id, authority]));
+  const unit = selected && unitById.get(selected.unitId);
+  const navigation = [...occurrences.filter(row => unitById.get(row.unitId)?.kind === 'body'), ...units.flatMap(item =>
+    item.kind === 'footnote' ? item.occurrenceIds.map(id => product.state.occurrences[id]).filter(Boolean) : [])];
+  const occurrenceIndex = new Map(navigation.map((row, i) => [row.id, i]));
+  const index = occurrenceIndex.get(selected?.id ?? '') ?? 0;
+  const pins = selected ? placedPins(selected) : [];
+  const pinKey = selected && JSON.stringify(pins.map(({ start, end }) => [start, end]));
+  const reference = selected?.kind === 'reference';
+  const referenceKind = selected?.reference?.kind ?? selected?.referenceKind ?? (reference ? 'short' : undefined);
+  const linked = authorityById.get(selected?.reference?.targetAuthorityId ?? selected?.authorityId ?? '');
+  const finding = selected && discrepancies.find(item => item.occurrenceId === selected.id);
+  return {
+    units, imported, pdf, sourceKey, unitById, authorityById, unit, navigation, index,
+    pins, pinKey, reference, referenceKind, linked, finding,
+  };
+}
+
 function Review({ product, host, sourceVersion, occurrences, selected, authorities, discrepancies, check = 'done',
   busy, hidden = false, reveal = 0, review = true, onSelect, onAction, onHistory, onReview, onFocusChange }: {
   product: AuthoritiesProduct; host: AuthoritiesHost; sourceVersion: number;
@@ -302,19 +546,13 @@ function Review({ product, host, sourceVersion, occurrences, selected, authoriti
   const scrollPending = useRef(true);
   // Draws a PDF page and its text before the view goes to it (set by the PDF view once it opens).
   const drawPage = useRef<((page: number) => Promise<boolean>) | null>(null);
-  const { units } = product.state, imported = product.state.import;
-  const pdf = imported.kind === 'document' && imported.fileType === 'pdf';
-  const sourceKey = JSON.stringify([product.id, product.state.bindings.source, sourceVersion]);
+  const {
+    units, imported, pdf, sourceKey, unitById, authorityById, unit, navigation, index,
+    pins, pinKey, reference, referenceKind, linked, finding,
+  } = reviewSelectionState(product, sourceVersion, occurrences, authorities, discrepancies, selected);
   // The document is marked from scratch only when its text changes; edits mark their own units.
   const textKey = useMemo(() => units.map(unit => `${unit.id}:${unit.text.length}`).join(), [units]);
-  const unitById = new Map(units.map(unit => [unit.id, unit]));
   const labels = useMemo(() => noteLabels(units), [units]);
-  const authorityById = new Map(authorities.map(authority => [authority.id, authority]));
-  const unit = selected && unitById.get(selected.unitId);
-  const navigation = [...occurrences.filter(row => unitById.get(row.unitId)?.kind === 'body'), ...units.flatMap(unit =>
-    unit.kind === 'footnote' ? unit.occurrenceIds.map(id => product.state.occurrences[id]).filter(Boolean) : [])];
-  const occurrenceIndex = new Map(navigation.map((row, i) => [row.id, i]));
-  const index = occurrenceIndex.get(selected?.id ?? '') ?? 0;
   // Choosing the selected citation again from the list brings it back into view.
   const choose = (id: string, scroll: boolean) => {
     if (id !== selected?.id) { scrollPending.current = scroll; onSelect(id); }
@@ -453,24 +691,9 @@ function Review({ product, host, sourceVersion, occurrences, selected, authoriti
   }, [ready, source, textKey]); // eslint-disable-line react-hooks/exhaustive-deps
   // An edit marks again only the citations it changed; its bands are drawn with the frame.
   useLayoutEffect(() => {
-    const { occurrences } = product.state, current = new Map(units.map(unit => [unit.id, unit]));
-    const changed = new Map(units.flatMap(unit => {
-      const before = marked.current.get(unit.id), after = marking(unit, occurrences);
-      return before === undefined || before === after ? [] : [[unit.id, new Set(remarked(before, after))] as const];
-    }));
-    // Unmarking joins the text nodes around a unit's marks, so every unit sharing that root is read afresh.
-    const touched = new Set(locations.current.filter(item => changed.has(item.unit.id)).map(item => item.root));
-    locations.current = locations.current.filter(item => item.root.isConnected).map(item => {
-      const now = current.get(item.unit.id) ?? item.unit;
-      if (changed.has(now.id)) clearCitationMarks(item.root, now.id, changed.get(now.id));
-      return touched.has(item.root) ? { ...item, unit: now } : Object.assign(item, { unit: now });
-    });
-    if (!changed.size) return;
-    const ids = new Set([...changed.values()].flatMap(set => [...set]));
-    markCitations(locations.current.filter(item => changed.has(item.unit.id)),
-      Object.fromEntries(Object.entries(occurrences).filter(([id]) => ids.has(id))));
-    touched.forEach(citationMarksChanged);
-    for (const id of changed.keys()) marked.current.set(id, marking(current.get(id)!, occurrences));
+    const result = remarkDocumentLocations(units, product.state.occurrences, locations.current, marked.current);
+    locations.current = result.locations;
+    if (!result.changed) return;
     activate(); repaint('active');
   }, [units, product.state.occurrences]); // eslint-disable-line react-hooks/exhaustive-deps
   // A finding opened on its citation shows it in the brief, as a choice from the list does, once the card below
@@ -495,7 +718,6 @@ function Review({ product, host, sourceVersion, occurrences, selected, authoriti
     marksOf(root, selected.id).forEach(mark => { mark.dataset.active = ''; });
     repaint('active');
   }, [error, located, ready, source, selected?.id, units, product.state.occurrences]); // eslint-disable-line react-hooks/exhaustive-deps
-  const pinKey = selected && JSON.stringify(placedPins(selected).map(({ start, end }) => [start, end]));
   useEffect(() => { if (!busy) preview.current = {}; repaint('active'); }, [busy, pinKey]); // eslint-disable-line react-hooks/exhaustive-deps
   // Bands follow the text through scrolling, zoom and layout changes.
   useEffect(() => {
@@ -573,22 +795,10 @@ function Review({ product, host, sourceVersion, occurrences, selected, authoriti
   };
   // What a selection means: a new citation where it touches none, the active citation's own range
   // where it touches that one, and nothing where it touches another.
-  const intentOf = (span: typeof selection) => {
-    const touched = span ? (unitById.get(span.unitId)?.occurrenceIds ?? []).filter(id => {
-      const item = product.state.occurrences[id];
-      return item && item.start < span.end && span.start < item.end;
-    }) : [];
-    return !span ? null : selected && touched.includes(selected.id) ? 'active' : touched.length ? 'other' : 'new';
-  };
+  const intentOf = (span: typeof selection) => selectionIntent(span, unitById, product.state.occurrences, selected);
   const intent = intentOf(selection);
-  const pins = selected ? placedPins(selected) : [];
   /** Why `span` cannot be added as a pinpoint of the active citation, or null when valid. */
-  const pinIssue = (span = selection) => !selected ? 'Choose a citation to add its pinpoints'
-    : !span || span.end <= span.start ? 'Select the pinpoint in the text, then add it (P)'
-    : span.unitId !== selected.unitId ? 'Select the pinpoint in this citation’s paragraph or footnote'
-    : span.start < selected.authoritySpan.end && selected.authoritySpan.start < span.end ? 'Select the pinpoint without the authority'
-    : pins.some(pin => pin.start < span.end && span.start < pin.end) ? 'This text is already a pinpoint'
-    : pins.length >= PINPOINTS ? 'A citation takes up to three pinpoints' : null;
+  const pinIssue = (span = selection) => pinpointIssue(span, selected, pins);
   const pinTarget = (span = selection) => !pinIssue(span) ? span! : null;
   const pinHint = (span = selection) => pinIssue(span) ?? 'Add the selected text as a pinpoint (P)';
   /** Show the selection immediately; the save reads its kind from the surrounding words. */
@@ -677,153 +887,44 @@ function Review({ product, host, sourceVersion, occurrences, selected, authoriti
     root.addEventListener('pointercancel', cancel); addEventListener('keydown', escape, true);
     return true;
   };
-  const keys = (event: React.KeyboardEvent) => {
-    const element = event.target as Element, key = event.key;
-    if (element.closest('input,textarea,select,[role=dialog]')) return;
-    // Ctrl+Z takes back the last review edit, and Ctrl+Shift+Z or Ctrl+Y makes it again.
-    if ((event.ctrlKey || event.metaKey) && !event.altKey && /^[zy]$/iu.test(key)) {
-      const back = key.toLowerCase() === 'z' && !event.shiftKey;
-      // A nudge still resting is an edit too: it is saved first, so Ctrl+Z takes it back.
-      if (!busy) { flushNudge(); if (onHistory(back)) event.preventDefault(); }
-      return;
-    }
-    if (event.ctrlKey || event.metaKey) return;
-    // The document is focusable for selection only; it is never edited.
-    if (element.closest('.docx-view-container,.citation-fallback') && (key.length === 1 || ['Backspace', 'Delete', 'Enter'].includes(key)))
-      event.preventDefault();
-    const now = readSelection(), meaning = intentOf(now);
-    if (event.shiftKey && (key === 'ArrowLeft' || key === 'ArrowRight') && !now) {
-      event.preventDefault();
-      if (!busy) nudgeEdge(event.altKey ? 'start' : 'end', key === 'ArrowRight' ? 1 : -1);
-      return;
-    }
-    if (event.altKey || event.shiftKey && (key.startsWith('Arrow') || key === 'Enter') || busy && !key.startsWith('Arrow')) return;
-    const listed = element.getAttribute('role') === 'option';
-    if (key === 'ArrowUp' || key === 'ArrowDown') step(key === 'ArrowDown' ? 1 : -1, listed);
-    else if (listed && (key === 'Home' || key === 'End')) step(key === 'Home' ? -Infinity : Infinity, true);
-    else if (key === 'Enter' && meaning === 'active' && now && selected && !element.closest('button'))
-      submit({ type: 'set-citation-range', occurrenceId: selected.id, start: now.start, end: now.end });
-    else if ((key === 'Enter' && !element.closest('button') || key === 'n' || key === 'N') && meaning === 'new') addCitation(now);
-    else if ((key === 'p' || key === 'P') && pinTarget(now)) addPinpoint(now);
-    else if (key === 'Delete') remove();
-    else return;
-    event.preventDefault();
-  };
+  const keys = (event: React.KeyboardEvent) => handleReviewKeyDown(event, {
+    busy, hasSelected: !!selected, flushNudge, onHistory, readSelection, intentOf, pinTarget, nudgeEdge, step,
+    setActiveRange: (span) => selected && submit({ type: 'set-citation-range', occurrenceId: selected.id, start: span.start, end: span.end }),
+    addCitation, addPinpoint, remove,
+  });
   const readOnly = (event: React.SyntheticEvent) => {
     if ((event.target as Element).closest('.docx-view-container,.citation-fallback')) event.preventDefault();
   };
-  // Only a supra, ibid or short form names its authority by reference, so only it is asked what it
-  // refers to; a full citation's authority is read from its own text.
-  // A bare name ("Jordan at para 46") is a short form too, though the engine reads it as a reference.
-  const reference = selected?.kind === 'reference', referenceKind = selected?.reference?.kind ?? selected?.referenceKind ?? (reference ? 'short' : undefined);
-  const linked = authorityById.get(selected?.reference?.targetAuthorityId ?? selected?.authorityId ?? '');
-  // It can refer only to an authority cited in full before it, in the order the brief is read.
-  const earlier = reference && selected ? readingOrder(units, product.state.occurrences, selected.id) : [];
-  const options = [...new Map(earlier.flatMap(row => {
-    const authority = row.kind !== 'reference' && authorityById.get(row.authorityId ?? ''), place = unitById.get(row.unitId);
-    if (!authority || !place) return [];
-    const note = place.kind === 'footnote' ? labels.get(place.id) : undefined;
-    return [[`${note}\0${authority.id}`, { authorityId: authority.id, section: note ? 'Footnotes' : 'In-text', note,
-      label: authorityName(authority), description: authorityCitationLine(product.state, authority),
-      italic: authorityItalic(product.state, authority) > 0 && !!(authority.displayName || authority.name) } as AuthorityOption]] as const;
-  })).values()];
+  const options = buildReferenceOptions(units, product.state.occurrences, selected, authorityById, unitById, labels, product.state);
   const link = (authorityId: string | null) => referenceKind && selected && submit({ type: 'set-reference', occurrenceId: selected.id,
     reference: authorityId ? { kind: referenceKind, targetAuthorityId: authorityId } : null });
-  const finding = selected && discrepancies.find(item => item.occurrenceId === selected.id);
+  const focusReview = () => { if (!reviewRef.current?.contains(document.activeElement)) reviewRef.current?.focus({ preventScroll: true }); };
+  const clearHot = () => { hot.current = undefined; documentRef.current?.querySelectorAll('[data-hot]').forEach(band => band.removeAttribute('data-hot')); };
   return <div ref={reviewRef} className="authorities-review citation-review" tabIndex={-1} onKeyDown={keys}
     onFocus={event => { focused.current = event.target as HTMLElement; }}
     onMouseDown={event => {
-      // A click on the bar's controls (or Restore) leaves the keys with the review: the button it
-      // pressed may go or be disabled by the edit, and the focus would fall out of the review.
       if (!(event.target as Element).closest('.citation-panel button,.citation-dismissed button') ||
         (event.target as Element).closest('.citation-authority')) return;
-      event.preventDefault();
-      if (!reviewRef.current?.contains(document.activeElement)) reviewRef.current?.focus({ preventScroll: true });
+      event.preventDefault(); focusReview();
     }}>
     <div ref={listRef} className="citation-outline" role="listbox" aria-label="Citations" onClick={event => {
       const id = (event.target as Element).closest<HTMLElement>('[role=option]')?.dataset.id;
       if (id) choose(id, true);
     }}>
-      {/* What the quotation and citation check found, on a line always there, so the list never moves. */}
-      {(review || discrepancies.length > 0) && <div className="citation-findings" role="status">
-        {check === 'running' ? <span>Checking quotations and citations…</span> : discrepancies.length
-          ? <><span>{discrepancies.length} to review</span>
-            <button type="button" onClick={event => { event.stopPropagation(); onReview(discrepancies[0].id); }}>Review</button></>
-          : <span>{check === 'failed' ? 'Quotations not checked: the sources could not be looked up'
-            // Without a cited decision whose text it reads, the review checks the citations alone.
-            : check === 'unavailable' ? 'No citation to review'
-            : 'No quotation or citation to review'}</span>}
-      </div>}
-      {/* With none found, the brief still shows, so citations can be added from it by hand. */}
+      {(review || discrepancies.length > 0) && <ReviewFindingsBanner check={check} discrepancies={discrepancies} onReview={onReview} />}
       {!navigation.length && <p className="citation-none">No citations were found. Select one in the brief and choose Add citation.</p>}
       <Outline product={product} occurrences={occurrences} findings={findings} busy={busy} onRestore={restore} />
     </div>
-    <div ref={documentRef} className="citation-document"
-      onPointerMove={hover} onPointerDown={event => {
-        if (grab(event)) return;
-        // Keep keyboard review alive after a click in the text, which the PDF layer keeps unfocused.
-        if (!reviewRef.current?.contains(document.activeElement)) reviewRef.current?.focus({ preventScroll: true });
-      }}
-      onPointerLeave={() => {
-        hot.current = undefined;
-        documentRef.current?.querySelectorAll('[data-hot]').forEach(band => band.removeAttribute('data-hot'));
-      }}
-      onMouseUp={rememberSelection} onKeyUp={rememberSelection} onBeforeInput={readOnly} onPaste={readOnly} onDrop={readOnly}
-      onClick={event => {
-        if (!window.getSelection()?.isCollapsed || busy) return;
-        const mark = (event.target as Element).closest<HTMLElement>('[data-citation-id]');
-        if (mark?.dataset.citationId) { event.preventDefault(); choose(mark.dataset.citationId, false); }
-      }}>
-      {source ? pdf ? <PdfCanvas bytes={source.pdf} rounded={false} ariaLabel="Source document" drawPage={drawPage}
-        initialView={unit?.pageNumbers[0] ? { pageNumber: unit.pageNumbers[0] } : undefined}
-        onUnavailable={() => setError('The document preview could not be opened.')}
-        onTextReady={(page, element) => decorate(element.querySelector<HTMLElement>('.pdf-text-layer') ?? element, page)} />
-        : <DocxCanvas bytes={source.buffer} maxZoom={1.25} onReady={() => { restoreScroll(); setReady(value => value + 1); }}
-          onUnavailable={() => setError('The document preview could not be opened.')} />
-        : !error && <p className="citation-source-status" role="status">Opening document…</p>}
-      {unit && (error || source && !located && ready > 0) && <div className="citation-fallback" data-full={error ? '' : undefined}>
-        <p>{error || 'This passage could not be located in the document.'}</p>
-        <div ref={fallbackRef} contentEditable suppressContentEditableWarning role="textbox" aria-readonly="true"
-          aria-multiline="true" aria-label={`${unit.kind === 'footnote' ? 'Footnote' : 'In-text citation'} context`}
-          spellCheck={false}>{unit.text}</div>
-      </div>}
-    </div>
-    {/* Under the page and as wide as it, in three columns: where you are; the citation's authority
-        and its quotation over its pinpoints; the edits. Every control is always there, greyed where a
-        citation has no use for it, so nothing moves from one citation to the next. */}
-    <div className="citation-panel">
-      <div role="group" aria-label="Citations" className="citation-nav">
-        <Button variant="ghost" size="icon-sm" aria-label="Previous citation" title="Previous citation (↑)"
-          aria-keyshortcuts="ArrowUp" disabled={index < 1} onClick={() => step(-1)}><ChevronLeft /></Button>
-        <Button variant="ghost" size="icon-sm" aria-label="Next citation" title="Next citation (↓)" aria-keyshortcuts="ArrowDown"
-          disabled={index >= navigation.length - 1} onClick={() => step(1)}><ChevronRight /></Button>
-        <span>{navigation.length ? index + 1 : 0} of {navigation.length}</span>
-      </div>
-      <div role="group" aria-label="Edit citation" className="citation-edit">
-        <button type="button" disabled={busy || intent !== 'new'} onClick={() => addCitation()} aria-keyshortcuts="N"
-          title={intent === 'other' ? 'The selection overlaps another citation' : 'Add the selected text as a citation (N)'}>Add citation</button>
-        <button type="button" disabled={busy || !selected} onClick={remove} aria-keyshortcuts="Delete"
-          title="Not a citation (Delete). Ctrl+Z puts it back">Remove</button>
-      </div>
-      {/* Every citation shows its authority; only a supra, ibid or short form can be pointed at another. */}
-      <span id="citation-refers" className="citation-label" data-row="1">{reference ? 'Refers to' : 'Source'}</span>
-      <AuthorityPicker options={options} current={linked} currentItalic={linked ? authorityItalic(product.state, linked) : 0}
-        currentLabel={linked ? authorityCitationText(product.state, linked)
-          : reference && !options.length ? 'No earlier citation' : reference ? 'None' : undefined}
-        busy={busy || !reference || !options.length && !linked} onPick={link} />
-      {/* What the quote check found for this citation: lit when there is something, opening the brief's
-          words beside the source's. */}
-      {(review || finding) && <button type="button" className="citation-quote" disabled={!finding}
-        aria-label={!finding ? 'No quote issue' : finding.kind === 'wrong_pinpoint' ? 'Pinpoint may be wrong'
-          : finding.kind === 'different_case'
-            ? 'Citation names a different case' : 'Quote differs from source'}
-        title={!finding ? 'No quote issue' : finding.kind === 'wrong_pinpoint' ? 'Pinpoint may be wrong: open it'
-          : finding.kind === 'different_case'
-            ? 'Citation names a different case: open it' : 'Quote differs from source: open it'}
-        onClick={() => finding && onReview(finding.id)}><TextQuote aria-hidden="true" /></button>}
-      <span className="citation-label" data-row="2" aria-hidden="true">Pinpoints</span>
-      <PinpointChips occurrence={selected} unitText={unit?.text ?? ''} adding={!!pinTarget()} hint={pinHint()}
-        onSet={pinpoints => selected && submit({ type: 'set-pinpoints', occurrenceId: selected.id, pinpoints })} onAdd={() => addPinpoint()} />
-    </div>
+    <ReviewDocumentPane documentRef={documentRef} fallbackRef={fallbackRef} source={source} pdf={pdf} error={error}
+      located={located} ready={ready} busy={busy} unit={unit} drawPage={drawPage} restoreScroll={restoreScroll}
+      decorate={decorate} onError={setError} onReady={() => setReady(value => value + 1)} onHover={hover}
+      onGrab={grab} onClearHot={clearHot} onFocusReview={focusReview} onRememberSelection={rememberSelection}
+      onReadOnly={readOnly} onChoose={(id) => choose(id, false)} />
+    <ReviewBottomPanel index={index} total={navigation.length} busy={busy} selected={selected} intent={intent}
+      unitText={unit?.text ?? ''} reference={reference} options={options} linked={linked} productState={product.state}
+      review={review} finding={finding} canAddPinpoint={!!pinTarget()} pinHint={pinHint()}
+      onStep={step} onAddCitation={() => addCitation()} onRemove={remove} onLink={link} onReview={onReview}
+      onSetPinpoints={pinpoints => selected && submit({ type: 'set-pinpoints', occurrenceId: selected.id, pinpoints })}
+      onAddPinpoint={() => addPinpoint()} />
   </div>;
 }
