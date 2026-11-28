@@ -1219,14 +1219,14 @@ operations! { progress;
     now "a2ajCourts" (store: PathBuf) -> Option<Vec<a2aj::Court>> { a2aj::courts(&store)? }
     /// The store's documents with these ids, of a kind, each in the language asked for where it has text in it, else
     /// the other, derived as a2ajDocument derives one: what experiments sample the store by.
-    #[cfg(feature = "stores")]
+    #[cfg(all(feature = "stores", feature = "gold-store"))]
     off "a2ajStoreDocuments" (store: PathBuf, ids: Vec<i64>, doc_type: Option<String>, language: Option<legal_structure_stores::a2aj::Language>)
         -> Option<Vec<StoreDocument>> {
         a2aj::documents(&store, &ids, doc_type.as_deref().unwrap_or("cases"), self::language(language), NativeDocument::reading)?
             .map(|found| found.into_iter().map(|(id, found)| StoreDocument::of(Some(id), found)).collect())
     }
     /// The same documents' text and provisions as the store holds them, for experiments that read the text itself.
-    #[cfg(feature = "stores")]
+    #[cfg(all(feature = "stores", feature = "gold-store"))]
     now "a2ajReads" (store: PathBuf, ids: Vec<i64>, doc_type: Option<String>, language: Option<legal_structure_stores::a2aj::Language>)
         -> Option<Vec<a2aj::StoreRead>> {
         a2aj::reads(&store, &ids, doc_type.as_deref().unwrap_or("cases"), self::language(language))?

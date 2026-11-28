@@ -273,7 +273,7 @@ pub fn quote_locate_document(document: &NativeDocument, source: &legal_structure
         };
         #[cfg(not(feature = "courtlistener"))]
         let link = legal_structure_features::quote_link(&document.query, document.structure(), document.canlii.as_deref(), source,
-            None, &located.found, &item.quote);
+            &located.found, &item.quote);
         if !compare {
             return LocatedQuotation { located, errors: None, link };
         }
