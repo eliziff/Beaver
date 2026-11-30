@@ -44,21 +44,6 @@ unsafe impl GlobalAlloc for Ahead {
 #[global_allocator]
 static ALLOCATOR: Ahead = Ahead;
 
-extern "C" {
-    fn __wasm_call_ctors();
-}
-
-/// The engine's constructors, run once by its host (wasi.mjs's `initialize`). Naming them here keeps the linker from
-/// wrapping every export in a run of the constructors and the exit handlers, which an engine called many times runs
-/// once.
-///
-/// # Safety
-/// Called once, before any other export.
-#[no_mangle]
-pub unsafe extern "C" fn _initialize() {
-    __wasm_call_ctors();
-}
-
 #[no_mangle]
 pub extern "C" fn authorities_alloc(length: usize) -> *mut u8 {
     let mut buffer = vec![0u8; length].into_boxed_slice();
