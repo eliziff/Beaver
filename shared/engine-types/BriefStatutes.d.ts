@@ -2,6 +2,6 @@
 import type { StatuteCandidate } from "./StatuteCandidate";
 
 /**
- * A brief read (`reading`, its number for briefReview) and the statutes it names whose pages A2AJ is to confirm.
+ * A brief read (`reading`, its number for `briefReview`) and the statutes it names whose pages A2AJ is to confirm.
  */
 export type BriefStatutes = { reading: number, statutes: Array<StatuteCandidate>, };

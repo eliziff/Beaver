@@ -58,12 +58,55 @@ fn prf<T: Hash + Eq>(expected: &[T], actual: &[T]) -> Metric {
     }
 }
 
-#[derive(Default, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct TextScore {
     pub exact_units: usize,
     pub units: usize,
     pub matched_characters: usize,
     pub characters: usize,
+    pub reference_characters: usize,
+    pub predicted_characters: usize,
+    pub character_edits: usize,
+    pub reference_words: usize,
+    pub predicted_words: usize,
+    pub word_edits: usize,
+}
+
+fn error_rate(edits: usize, reference: usize, predicted: usize) -> f64 {
+    if reference > 0 {
+        edits as f64 / reference as f64
+    } else if predicted == 0 {
+        0.0
+    } else {
+        1.0
+    }
+}
+
+impl TextScore {
+    pub fn add(&mut self, other: &TextScore) {
+        self.exact_units += other.exact_units;
+        self.units += other.units;
+        self.matched_characters += other.matched_characters;
+        self.characters += other.characters;
+        self.reference_characters += other.reference_characters;
+        self.predicted_characters += other.predicted_characters;
+        self.character_edits += other.character_edits;
+        self.reference_words += other.reference_words;
+        self.predicted_words += other.predicted_words;
+        self.word_edits += other.word_edits;
+    }
+
+    pub fn cer(&self) -> f64 {
+        error_rate(
+            self.character_edits,
+            self.reference_characters,
+            self.predicted_characters,
+        )
+    }
+
+    pub fn wer(&self) -> f64 {
+        error_rate(self.word_edits, self.reference_words, self.predicted_words)
+    }
 }
 
 pub struct Score {
@@ -888,6 +931,14 @@ pub fn compare_as(reference: &Side, predicted: &Side, unmarked: bool) -> Result<
     })
 }
 
+#[derive(Default)]
+struct ComponentText {
+    ref_chars: Vec<char>,
+    pred_chars: Vec<char>,
+    ref_words: Vec<String>,
+    pred_words: Vec<String>,
+}
+
 /// Connected components let recognition ignore line splits/merges without hiding extra text.
 fn recognition(
     reference: &Side,
@@ -903,13 +954,13 @@ fn recognition(
         }
     }
     let mut component = vec![usize::MAX; edges.len()];
-    let mut texts: Vec<(Vec<char>, Vec<char>)> = Vec::new();
+    let mut texts: Vec<ComponentText> = Vec::new();
     for start in 0..edges.len() {
         if component[start] != usize::MAX {
             continue;
         }
         let key = texts.len();
-        texts.push((Vec::new(), Vec::new()));
+        texts.push(ComponentText::default());
         component[start] = key;
         let mut stack = vec![start];
         while let Some(n) = stack.pop() {
@@ -937,20 +988,138 @@ fn recognition(
         let mut order: Vec<usize> = (0..state.lines.len()).collect();
         order.sort_by(|&a, &b| key(a).partial_cmp(&key(b)).unwrap());
         for n in order {
-            let pair = &mut texts[component[if candidate { count + n } else { n }]];
-            let out = if candidate { &mut pair.1 } else { &mut pair.0 };
-            out.extend(state.lines[n].text.iter().copied().filter(|&ch| ch != '\n'));
+            let entry = &mut texts[component[if candidate { count + n } else { n }]];
+            let (chars, words) = if candidate {
+                (&mut entry.pred_chars, &mut entry.pred_words)
+            } else {
+                (&mut entry.ref_chars, &mut entry.ref_words)
+            };
+            chars.extend(state.lines[n].text.iter().copied().filter(|&ch| ch != '\n'));
+            let line_text: String = state.lines[n].text.iter().copied().collect();
+            words.extend(line_text.split_whitespace().map(str::to_owned));
         }
     }
     let mut text = TextScore::default();
-    for (wanted, got) in texts {
-        text.matched_characters += text_diff::matching_blocks(&wanted, &got)?
+    for item in texts {
+        text.matched_characters += text_diff::matching_blocks(&item.ref_chars, &item.pred_chars)?
             .iter()
             .map(|b| b.2)
             .sum::<usize>();
-        text.characters += wanted.len().max(got.len());
-        text.exact_units += usize::from(wanted == got);
+        text.characters += item.ref_chars.len().max(item.pred_chars.len());
+        text.reference_characters += item.ref_chars.len();
+        text.predicted_characters += item.pred_chars.len();
+        text.character_edits += text_diff::char_edit_distance(&item.ref_chars, &item.pred_chars)?;
+        text.reference_words += item.ref_words.len();
+        text.predicted_words += item.pred_words.len();
+        text.word_edits += text_diff::word_edit_distance(&item.ref_words, &item.pred_words)?;
+        text.exact_units += usize::from(item.ref_chars == item.pred_chars);
         text.units += 1;
     }
     Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::side::{Line, Side};
+
+    fn side_with_lines(items: &[(&str, &str)]) -> Side {
+        let lines: Vec<Line> = items
+            .iter()
+            .enumerate()
+            .map(|(n, (id, text))| Line {
+                id: (*id).to_owned(),
+                page: 1,
+                text: text.chars().collect(),
+                spatial: (1, n as f64, 0.0),
+            })
+            .collect();
+        let index: HashMap<String, usize> = lines
+            .iter()
+            .enumerate()
+            .map(|(n, l)| (l.id.clone(), n))
+            .collect();
+        let reading_order: Vec<usize> = (0..lines.len()).collect();
+        let positions = reading_order.clone();
+        Side {
+            lines,
+            index,
+            reading_order,
+            positions,
+            span_rank: HashMap::new(),
+            blocks: Vec::new(),
+            notes: Vec::new(),
+            tables: Vec::new(),
+            documents: Vec::new(),
+            links: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn text_score_rates_and_add() {
+        let empty = TextScore::default();
+        assert_eq!(empty.cer(), 0.0);
+        assert_eq!(empty.wer(), 0.0);
+
+        let inserted_only = TextScore {
+            predicted_characters: 5,
+            character_edits: 5,
+            predicted_words: 1,
+            word_edits: 1,
+            ..TextScore::default()
+        };
+        assert_eq!(inserted_only.cer(), 1.0);
+        assert_eq!(inserted_only.wer(), 1.0);
+
+        let mut pooled = TextScore {
+            reference_characters: 10,
+            predicted_characters: 10,
+            character_edits: 1,
+            reference_words: 4,
+            predicted_words: 4,
+            word_edits: 1,
+            ..TextScore::default()
+        };
+        pooled.add(&TextScore {
+            reference_characters: 30,
+            predicted_characters: 30,
+            character_edits: 3,
+            reference_words: 6,
+            predicted_words: 6,
+            word_edits: 1,
+            ..TextScore::default()
+        });
+        assert_eq!(pooled.reference_characters, 40);
+        assert_eq!(pooled.character_edits, 4);
+        assert!((pooled.cer() - 0.1).abs() < 1e-12);
+        assert!((pooled.wer() - 0.2).abs() < 1e-12);
+    }
+
+    #[test]
+    fn recognition_line_join_preserves_word_boundaries() {
+        // Two reference lines without trailing spaces map onto one predicted line with a space.
+        let reference = side_with_lines(&[("r0", "First line"), ("r1", "second line")]);
+        let predicted = side_with_lines(&[("p0", "First line second line")]);
+        let score = compare(&reference, &predicted).unwrap();
+        assert_eq!(score.text.reference_words, 4);
+        assert_eq!(score.text.predicted_words, 4);
+        assert_eq!(score.text.word_edits, 0);
+        assert_eq!(score.text.wer(), 0.0);
+    }
+
+    #[test]
+    fn recognition_computes_cer_and_wer_on_edits() {
+        let reference = side_with_lines(&[("l0", "the statute governs here")]);
+        let predicted = side_with_lines(&[("l0", "the statufe governs")]);
+        let score = compare(&reference, &predicted).unwrap();
+        // Reference has 24 chars, 4 words; "statute"->"statufe" (1 char) + deleted " here" (5 chars) = 6 char edits, 2 word edits.
+        assert_eq!(score.text.reference_characters, 24);
+        assert_eq!(score.text.predicted_characters, 19);
+        assert_eq!(score.text.character_edits, 6);
+        assert_eq!(score.text.reference_words, 4);
+        assert_eq!(score.text.predicted_words, 3);
+        assert_eq!(score.text.word_edits, 2);
+        assert!((score.text.cer() - 0.25).abs() < 1e-12);
+        assert!((score.text.wer() - 0.5).abs() < 1e-12);
+    }
 }

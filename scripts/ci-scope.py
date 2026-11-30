@@ -40,9 +40,7 @@ AUTHORITIES_PATHS = (
 )
 
 FRONTEND_TEST_INPUTS = {
-    'backend/src/lib/authoritiesDomain.ts',
-    'backend/src/lib/authoritiesActionContract.ts',
-    'backend/src/lib/authoritiesActions.ts',
+    'backend/src/lib/authoritiesDraft.ts',
     'backend/src/lib/applicationError.ts',
     'backend/src/lib/hash.ts',
     'backend/src/lib/text.ts',

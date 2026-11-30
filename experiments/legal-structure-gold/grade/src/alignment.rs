@@ -73,6 +73,49 @@ pub fn align(reference: &Side, candidate: &Side) -> Result<Alignment, String> {
             }
         }
     }
+    // Split `-n` line-label witnesses (from gold_lines) map directly onto the number stretch of their base line on the same page.
+    for (c, line) in candidate.lines.iter().enumerate() {
+        if !mappings[c].is_empty() {
+            continue;
+        }
+        let Some(base_id) = line.id.strip_suffix("-n") else {
+            continue;
+        };
+        let Some(&r) = reference.index.get(base_id) else {
+            continue;
+        };
+        let target = &reference.lines[r];
+        let rchars = &reference_text[r];
+        let cchars = &candidate_text[c];
+        let len = cchars.len();
+        if target.page != line.page || cchars.is_empty() || rchars.len() <= len {
+            continue;
+        }
+        if rchars.starts_with(cchars) && rchars[len].is_whitespace() {
+            mappings[c].push((0, len, r, 0, len));
+            if let Some(&bc) = candidate.index.get(base_id) {
+                if mappings[bc].is_empty() && candidate.lines[bc].page == target.page {
+                    let rest = (len..rchars.len()).find(|&k| !rchars[k].is_whitespace()).unwrap_or(rchars.len());
+                    if candidate_text[bc] == rchars[rest..] {
+                        mappings[bc].push((0, candidate.lines[bc].text.len(), r, rest, rchars.len()));
+                        used.insert(r);
+                    }
+                }
+            }
+        } else if rchars.ends_with(cchars) && rchars[rchars.len() - len - 1].is_whitespace() {
+            let r_start = rchars.len() - len;
+            mappings[c].push((0, len, r, r_start, rchars.len()));
+            if let Some(&bc) = candidate.index.get(base_id) {
+                if mappings[bc].is_empty() && candidate.lines[bc].page == target.page {
+                    let rest = (0..r_start).rfind(|&k| !rchars[k].is_whitespace()).map_or(r_start, |k| k + 1);
+                    if candidate_text[bc] == rchars[..rest] {
+                        mappings[bc].push((0, candidate.lines[bc].text.len(), r, 0, rest));
+                        used.insert(r);
+                    }
+                }
+            }
+        }
+    }
     let mut pages: BTreeMap<usize, (Vec<usize>, Vec<usize>)> = BTreeMap::new();
     for (r, line) in reference.lines.iter().enumerate() {
         if !used.contains(&r) {

@@ -1,18 +1,28 @@
 //! Legal structure and PDF operations for Authorities and Beaver.
-//! `engine` holds every operation and `dispatch` names them (the local A2AJ store is legal_structure_features'
-//! a2aj_store); `node` binds that one call for Node-API and `wasi` for the browser's WebAssembly runtime.
+//! `engine` holds core document operations, domain `*_ops` modules expose RPC operations over `rpc`,
+//! `node` binds `rpc::call` for Node-API and `wasi` binds it for the browser WebAssembly runtime.
 
 // The citation engine's data (legal-citations-data): this program runs the citation engine, whose data the program supplies.
-use legal_citations_data as _;
 use legal_citations as _;
-#[cfg(feature = "legalpdf")]
-pub mod assembly;
+use legal_citations_data as _;
+
+#[cfg(feature = "alr")]
+mod alr_ops;
 #[cfg(feature = "binding-types")]
 pub mod bindings;
-mod dispatch;
+mod citation_ops;
+mod document_ops;
+#[cfg(feature = "docx")]
+mod docx_ops;
 pub mod engine;
 #[cfg(not(target_arch = "wasm32"))]
 mod node;
+#[cfg(feature = "legalpdf")]
+mod pdf_ops;
+#[cfg(feature = "beaver")]
+mod research_ops;
+pub mod rpc;
 pub mod source;
+mod store_ops;
 #[cfg(target_arch = "wasm32")]
 mod wasi;

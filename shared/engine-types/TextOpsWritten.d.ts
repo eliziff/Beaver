@@ -4,7 +4,4 @@ import type { EditError } from "./EditError";
 import type { EditMode } from "./EditMode";
 import type { TextOpReport } from "./TextOpReport";
 
-/**
- * A Word document the assistant's text ops were written into, with each op's report.
- */
 export type TextOpsWritten = { bytes: Buffer, reports: Array<TextOpReport>, replacementCount: number, changes: Array<AppliedChange>, errors: Array<EditError>, emissionMode: EditMode, };

@@ -3,7 +3,4 @@ import type { AlrQuestion } from "./AlrQuestion";
 import type { AlrReferences } from "./AlrReferences";
 import type { AlrRow } from "./AlrRow";
 
-/**
- * Where an ALR verifier run stands: asking its host (`run` resumes it), or its workbook written.
- */
 export type AlrStep = { "step": "ask", run: number, question: AlrQuestion, } | { "step": "done", name: string, workbook: Buffer, rows: Array<AlrRow>, references: AlrReferences, signature: string | null, };

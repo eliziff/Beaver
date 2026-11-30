@@ -7,7 +7,7 @@
 // what it delivers as its reader would: PDFs read back and rendered, each .docx in invisible Word.
 //
 //   node scripts/test-authorities-stress.mjs [--skip-build] [--html=path] [--out=dir] [--only=a,b]
-//     [--fixtures=dir] [--repeat=1..10] [--no-word] [--keep-outputs] [--headed] [--list]
+//     [--fixtures=dir] [--repeat=1..10] [--no-word] [--keep-outputs] [--headed] [--profile] [--list]
 // No request reaches a live service: A2AJ and the publisher service answer from the stub or a
 // recorded HAR. Cases whose local fixture (a gitignored folder, --fixtures, default
 // benchmarks/local-data/authorities-stress) is absent are skipped and say so.
@@ -98,7 +98,7 @@ for (const item of selected.flatMap(item => Array.from({ length: repeats }, (_, 
   const from = Date.now();
   const browser = await launch(), renderer = await pdfRenderer(browser);
   // Each case opens fresh profiles through `open`, closed whatever happens.
-  const apps = [], open = async (options = {}) => { const app = await openApp(record, { browser, html, serve, ...options }); apps.push(app); return app; };
+  const apps = [], open = async (options = {}) => { const app = await openApp(record, { browser, html, serve, profile: !!args.profile, ...options }); apps.push(app); return app; };
   try { await item.run({ ...shared, browser, renderer, record, open }); }
   catch (error) {
     record.check(false, "the case stopped", error.stack?.split("\n").slice(0, 8).join("\n"));

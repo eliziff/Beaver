@@ -2,7 +2,7 @@ import type { LibraryKind } from "./normalize";
 import type { EditDiffSegment } from "mike/shared/engine-types/EditDiffSegment";
 import type { ApplicationScope } from "./applicationError";
 import type { WorkProductBuildReceipt } from "./workProduct";
-import type { AuthorityCitationLedger } from "./authoritiesDomain";
+import type { AuthorityCitationLedger } from "./authoritiesDraft";
 import { jsonRecord } from "./value";
 import type { PdfStatus } from "mike/shared/engine-types/PdfStatus";
 
@@ -10,7 +10,6 @@ export type DocumentScope = ApplicationScope;
 export type LegalPdfOcrProvider = "indra";
 export type LegalPdfProfile = {
   ocr?: { provider: LegalPdfOcrProvider; settings: Record<string, unknown> };
-  layout?: { provider: "ppdoc"; settings: Record<string, unknown> };
   structure?: { provider: "doc"; settings: Record<string, unknown> };
   /** What the parser reads the document as, where its reader knows (PdfRequest's `profile`): a legislation
    *  authority's PDF is an instrument, its numbered provisions its sections. Part of the parse's cache key. */
@@ -63,7 +62,7 @@ export type DocumentRollback = { documentId: string; versionId?: string;
 export type DocumentSource = Readonly<{
   documentId: string; versionId: string; fileType: string; sourceSha256: string;
   pdfProfile?: PdfProfileSelection; provenance?: DocumentProvenance;
-  readBytes: () => Buffer | Promise<Buffer>;
+  readBytes: () => Uint8Array | Promise<Uint8Array>;
   // Repository-backed sources may avoid rereading an already verified blob only
   // after rechecking access and the exact captured version. Raw sources omit this.
   assertAvailable?: () => Promise<void>;

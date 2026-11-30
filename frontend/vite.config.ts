@@ -72,7 +72,7 @@ export default defineConfig(async ({ mode, command }): Promise<UserConfig> => {
                 output: {
                     strictExecutionOrder: true,
                     // Keep routes, viewers and libraries readable; shorten internal import URLs.
-                    chunkFileNames: chunk => chunk.isDynamicEntry || /^(?:platform|pdf-library|docx-renderer|class-merging|schema-library|court-profiles|authorities-presets|common-icons|icon-runtime|ui-primitives|shared-icons|DocxCanvas|createLucideIcon)$/.test(chunk.name)
+                    chunkFileNames: chunk => chunk.isDynamicEntry || /^(?:platform|docx-renderer|class-merging|schema-library|court-profiles|authorities-presets|common-icons|icon-runtime|ui-primitives|shared-icons|DocxCanvas|createLucideIcon)$/.test(chunk.name)
                         ? "assets/[name]-[hash].js"
                         : "assets/[hash].js",
                     // Identical CSS from separate entry graphs shares one payload.
@@ -85,12 +85,6 @@ export default defineConfig(async ({ mode, command }): Promise<UserConfig> => {
                             name: "platform",
                             test: /node_modules[\\/](?:react|react-dom|scheduler)[\\/]/,
                             priority: 30,
-                            includeDependenciesRecursively: false,
-                        }, {
-                            // The app and standalone assemblers use the same PDF library.
-                            name: "pdf-library",
-                            test: /node_modules[\\/](?:pdf-lib|@pdf-lib[\\/](?:standard-fonts|upng)|pako|tslib)[\\/]/,
-                            priority: 20,
                             includeDependenciesRecursively: false,
                         }, {
                             // Both document viewers use the same DOCX renderer.

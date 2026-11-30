@@ -11,10 +11,13 @@ import {
   withStoreLock,
 } from "./contentStore";
 import { boundRemoteResponse, guardedRemoteFetch, normalizeRemoteHttpsUrl } from "./remoteUrlSafety";
-import { publisherChallengeUrl, publisherPdfCandidate, rankedPublisherPdfLinks } from "./legalSourcePresentation";
+import { publisherChallengeUrl, rankedPublisherPdfLinks } from "./legalSourcePresentation";
+import { PublisherDownloadFailure, publisherOriginalUrls, type ProviderOriginalPdfRequest } from "./publisherOriginal";
+export { PublisherDownloadFailure, publisherOriginalUrls, type ProviderOriginalPdfRequest };
 import { sha256 } from "./hash";
 import type { RemoteLegalSourceDocument } from "./legalSources/foreign";
-import { legalSourceReferenceSchema, type LegalSourceReference } from "./legalSources";
+import type { LegalSourceReference } from "./legalSources";
+import { closed, maybe, nullable, oneOf } from "./value";
 import { resourceReference } from "mike/shared/runtime/resourceReferences.mjs";
 import { structureNative } from "./structureNative";
 import type { PdfStatus } from "mike/shared/engine-types/PdfStatus";
@@ -101,17 +104,39 @@ function withoutApiKey(url: URL) {
 }
 const sourceUrl = (raw: string) => withoutApiKey(publicUrl(raw));
 
+const tf = (max: number) => (value: unknown) => typeof value === "string" && value.trim().length > 0 && value.trim().length <= max;
+const validRefUrl = (value: unknown) => {
+  if (typeof value !== "string" || value.length > 4_000) return false;
+  try { new URL(value); return true; } catch { return false; }
+};
+const legalSourceReferenceCheck = closed<LegalSourceReference>({
+  provider: tf(100), family: maybe(tf(1_000)), id: tf(500), part: maybe(tf(1_000)),
+  kind: oneOf(["case", "legislation", "journal", "hansard"]),
+  title: maybe(nullable(tf(1_000))), citation: maybe(nullable(tf(1_000))),
+  alternateCitation: maybe(nullable(tf(1_000))), date: maybe(nullable(tf(1_000))),
+  collection: maybe(nullable(tf(1_000))), language: maybe(oneOf(["en", "fr"])),
+  url: maybe(nullable(validRefUrl)),
+});
+function parseLegalSourceReference(raw: unknown): LegalSourceReference | null {
+  if (!legalSourceReferenceCheck(raw)) return null;
+  const trimmed: Record<string, unknown> = { ...raw };
+  for (const key of ["provider", "family", "id", "part", "title", "citation", "alternateCitation", "date", "collection"] as const) {
+    if (typeof trimmed[key] === "string") trimmed[key] = trimmed[key].trim();
+  }
+  return trimmed as LegalSourceReference;
+}
+
 function safeRequest(input: ProviderPdfAttachment): SafeRequest {
   if (!/^[a-z][a-z0-9-]{0,31}$/u.test(input.provider))
     throw new Error("Source provider is invalid");
   const identity = text(input.identity, 500);
   if (!identity) throw new Error("Source PDF identity is invalid");
-  const source = legalSourceReferenceSchema.safeParse(input.source);
-  if (!source.success || source.data.provider !== input.provider)
+  const source = parseLegalSourceReference(input.source);
+  if (!source || source.provider !== input.provider)
     throw new Error("Source PDF legal reference is invalid");
   const request = {
-    source: { ...source.data,
-      ...(source.data.url ? { url: withoutApiKey(new URL(source.data.url)).toString() } : {}) },
+    source: { ...source,
+      ...(source.url ? { url: withoutApiKey(new URL(source.url)).toString() } : {}) },
     provider: input.provider,
     identity,
     url: sourceUrl(input.url).toString(),
@@ -193,21 +218,6 @@ async function download(request: SafeRequest, signal?: AbortSignal) {
   return { path: found.path, digest: found.digest };
 }
 
-type ProviderOriginalPdfRequest = Omit<ProviderPdfAttachment,
-  "url" | "canonicalUrl" | "requestReference"> & {
-  sourceUrl?: string | null;
-  pdfUrl?: string | null;
-};
-
-/** Why a publisher's original was not downloaded: the publisher blocked the download, the
- *  download service refused this page's address, or the publisher or service did not answer.
- *  `pdfUrl` is the PDF the service named, when it named one. */
-export class PublisherDownloadFailure extends Error {
-  constructor(readonly pageUrl: string, readonly reason: "blocked" | "refused" | "failed" = "blocked",
-    readonly pdfUrl?: string) {
-    super(`Automatic download ${reason}.`);
-  }
-}
 const verificationPage = (value: string) =>
   /\/robocop\/captcha\//iu.test(value);
 /** A publisher or download service that did not answer, unlike one that answered with no PDF. */
@@ -268,13 +278,6 @@ async function inspectPublisherSource(request: SafeRequest, signal?: AbortSignal
   });
 }
 
-/** The addresses a publisher's original is asked for at, in turn: the PDF a source names, the route
- *  the publisher prints its PDFs at, and the decision's own page. */
-export function publisherOriginalUrls(sourceUrl?: string | null, pdfUrl?: string | null) {
-  const candidate = sourceUrl && publisherPdfCandidate(sourceUrl);
-  return [...new Set([pdfUrl, candidate, sourceUrl].filter((value): value is string => Boolean(value)))];
-}
-
 /** Finds and validates an A2AJ publisher's original PDF without ever requesting CanLII. */
 export async function downloadProviderOriginalPdf(
   input: ProviderOriginalPdfRequest,
@@ -283,8 +286,8 @@ export async function downloadProviderOriginalPdf(
   const { sourceUrl: rawSource, pdfUrl, ...attachment } = input;
   let canonicalUrl: string | null = null;
   try { canonicalUrl = rawSource ? sourceUrl(rawSource).toString() : null; } catch { /* blocked */ }
-  const candidate = rawSource && publisherPdfCandidate(rawSource);
   const queue = publisherOriginalUrls(rawSource, pdfUrl);
+  const candidate = queue.find((url) => url !== pdfUrl && url !== rawSource);
   const seen = new Set<string>();
   let candidateChallenge: PublisherDownloadFailure | null = null;
   let candidateAdvertised = false, failed = false;

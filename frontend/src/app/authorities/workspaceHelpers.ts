@@ -5,7 +5,7 @@ import { attachedAuthoritySources, authoritiesInputPlan, authorityPdfRequired, a
 import { PAGE_STORE } from "@/app/lib/pageStore";
 import { errorMessage } from "@/app/lib/utils";
 import type { Document } from "@/app/lib/api/documents";
-import { PASSAGE_OPTIONS } from "./AuthoritiesHighlightEditor";
+import { PASSAGE_OPTIONS } from "./BookFront";
 import { SOURCE_OPTIONS, type Remembered } from "./ImportWizard";
 import type { AuthoritiesFile, AuthoritiesHost, AuthoritiesLibraryPdfTarget, AuthoritiesSourceIssue } from "./host";
 import { AUTHORITY_PROFILE_BY_ID, authoritiesProfile } from "./profiles";
@@ -205,6 +205,15 @@ export const sourceIssueKey = (draft?: AuthoritiesProduct) => draft
   ? canonicalJson([draft.id, draft.state.bindings]) : "";
 
 export const errorText = (error: unknown) => errorMessage(error, "Authorities could not be updated.");
+export const isAbortError = (caught: unknown) => (caught as { name?: string })?.name === "AbortError";
+export const pickSinglePdf = (host: AuthoritiesHost) =>
+  host.pickFiles ? async () => (await host.pickFiles!({ multiple: false, accept: "pdf" }).catch(() => []))[0] : undefined;
+export const filterSettingsActions = (state: AuthoritiesProduct["state"], actions: AuthoritiesAction[]): AuthoritiesAction[] =>
+  actions.flatMap((action): AuthoritiesAction[] => {
+    if (action.type !== "set-settings") return [action];
+    const settings = changedSettings(state, action.settings);
+    return Object.keys(settings).length ? [{ ...action, settings }] : [];
+  });
 
 export const lastDraftKey = (projectId: string | undefined, mode: AuthoritiesHost["mode"]) =>
   `${PAGE_STORE}.authorities.${mode === "standalone" ? "standalone." : ""}last.${projectId ?? "library"}`;

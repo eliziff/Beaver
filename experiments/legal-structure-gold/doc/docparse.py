@@ -173,7 +173,10 @@ class PairHead(nn.Module):
         queries and keys, and each pair's term (`far` beyond the window, the engine passing only the pairs within)."""
         i, j, r = pairs
         near = ((j.long() - i.long()).abs() <= ORDER_WINDOW[0]) | (r[:, -1] > 0.5)
-        term = self.r(r).squeeze(-1)
+        if self.training and torch.is_grad_enabled() and r.shape[0] > 100_000:
+            term = torch.utils.checkpoint.checkpoint(lambda t: self.r(t).squeeze(-1), r, use_reentrant=False)
+        else:
+            term = self.r(r).squeeze(-1)
         return self.q(x) / self.link_dim ** 0.5, self.k(x), torch.where(near, term, self.far.to(term.dtype))
 
 
@@ -533,7 +536,7 @@ class Layer(nn.Module):
         even, odd = t[..., 0::2], t[..., 1::2]
         return torch.stack([even * cos - odd * sin, even * sin + odd * cos], dim=-1).flatten(-2)
 
-    def forward(self, x, valid=None, rope=None, block_mask=None):
+    def forward(self, x, valid=None, rope=None, block_mask=None, attn_bias=None):
         """x (L, d) one sequence, or (B, L, d) a batch with `valid` (B, L) its real places; `rope` its places' angles
         (its module's, read once for all its layers); or with `block_mask` one sequence whose places see only those the
         mask lets them (FlexAttention: a pack's pages each its own sequence, in one call; no attention dropout there)."""
@@ -549,7 +552,12 @@ class Layer(nn.Module):
         if block_mask is not None:
             y = FLEX["attention"](q, k, v, block_mask=block_mask)
         else:
-            mask = None if valid is None else valid[:, None, None, :]
+            if attn_bias is not None:
+                mask = attn_bias.to(q.dtype)
+                if valid is not None:
+                    mask = mask.masked_fill(~valid[:, None, None, :], -1e4)
+            else:
+                mask = None if valid is None else valid[:, None, None, :]
             y = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, dropout_p=self.dropout if self.training else 0.0)
         x = x + self.drop(lin(self.out, y.transpose(1, 2).reshape(b, n, -1)))
         x = x + self.drop(feed(self, self.norm2(x)))
@@ -632,17 +640,110 @@ class SpatialBlockLayer(Layer):
         return x + self.drop(feed(self, self.norm2(x)))
 
 
+class TokenSeqEncoder(nn.Module):
+    """Lightweight sequence encoder over each line's Unigram token embeddings: bottleneck projection,
+    line-boundary-masked depthwise k=3 and k=5 convolutions, 4-head attention pooling, and prefix/suffix
+    means, added residually to Detect's text branch."""
+
+    def __init__(self, text_dim, d, hidden=64):
+        super().__init__()
+        self.hidden = hidden
+        self.d = d
+        self.heads = 4
+        self.proj = nn.Linear(text_dim, hidden)
+        self.conv3_w = nn.Parameter(torch.zeros(3, hidden))
+        self.conv3_b = nn.Parameter(torch.zeros(hidden))
+        self.conv5_w = nn.Parameter(torch.zeros(5, hidden))
+        self.conv5_b = nn.Parameter(torch.zeros(hidden))
+        with torch.no_grad():
+            self.conv3_w[1].fill_(1.0)
+            self.conv5_w[2].fill_(1.0)
+        self.pw = nn.Linear(2 * hidden, hidden)
+        self.attn = nn.Linear(hidden, self.heads)
+        self.out = nn.Sequential(nn.LayerNorm(3 * hidden), nn.Linear(3 * hidden, d))
+        nn.init.zeros_(self.out[1].weight)
+        nn.init.zeros_(self.out[1].bias)
+
+    def _run(self, tokens, token_lines, token_counts, table, drop_mask):
+        n, t_len, h_dim = token_counts.shape[0], tokens.shape[0], self.hidden
+        dtype = self.proj.weight.dtype
+        if t_len == 0:
+            return torch.zeros(n, self.d, device=table.device, dtype=dtype)
+        vecs = table[tokens.long()]
+        if drop_mask is not None:
+            vecs = vecs * (~drop_mask).to(vecs.dtype)[:, None]
+        x0 = F.silu(self.proj(vecs.to(dtype)))
+        tl = token_lines.long()
+        idx = torch.arange(t_len, device=x0.device)
+
+        def dw_conv(offsets, weight, bias):
+            acc = bias.to(x0.dtype)[None, :].expand(t_len, -1).clone()
+            for k_idx, off in enumerate(offsets):
+                if off == 0:
+                    acc = acc + x0 * weight[k_idx].to(x0.dtype)
+                else:
+                    src = (idx + off).clamp(0, t_len - 1)
+                    same = ((idx + off) >= 0) & ((idx + off) < t_len) & (tl[src] == tl)
+                    acc = acc + torch.where(same[:, None], x0[src], 0.0) * weight[k_idx].to(x0.dtype)
+            return acc
+
+        c3 = dw_conv((-1, 0, 1), self.conv3_w, self.conv3_b)
+        c5 = dw_conv((-2, -1, 0, 1, 2), self.conv5_w, self.conv5_b)
+        h = x0 + F.silu(self.pw(torch.cat([c3, c5], dim=-1)))
+
+        logits = self.attn(h).float()
+        tl_h = tl[:, None].expand(-1, self.heads)
+        top = torch.full((n, self.heads), -1e9, device=h.device, dtype=torch.float32).scatter_reduce(
+            0, tl_h, logits, reduce="amax", include_self=True
+        )
+        w = torch.exp(logits - top[tl])
+        w_sum = torch.zeros(n, self.heads, device=h.device, dtype=torch.float32).scatter_add(0, tl_h, w).clamp(min=1e-9)
+        w_norm = w / w_sum[tl]
+        head_dim = h_dim // self.heads
+        weighted = (h.float().view(t_len, self.heads, head_dim) * w_norm[:, :, None]).reshape(t_len, h_dim)
+        tl_full = tl[:, None].expand(-1, h_dim)
+        attn_pool = torch.zeros(n, h_dim, device=h.device, dtype=torch.float32).scatter_add(0, tl_full, weighted)
+
+        cnt = token_counts.long()
+        ends = cnt.cumsum(0)
+        starts = ends - cnt
+        pos = idx - starts[tl]
+        line_cnt = cnt[tl]
+        p_mask = (pos < 3).float()
+        s_mask = (pos >= (line_cnt - 2)).float()
+        hf = h.float()
+        p_sum = torch.zeros(n, h_dim, device=h.device, dtype=torch.float32).scatter_add(0, tl_full, hf * p_mask[:, None])
+        p_cnt = torch.zeros(n, device=h.device, dtype=torch.float32).scatter_add(0, tl, p_mask).clamp(min=1.0)
+        s_sum = torch.zeros(n, h_dim, device=h.device, dtype=torch.float32).scatter_add(0, tl_full, hf * s_mask[:, None])
+        s_cnt = torch.zeros(n, device=h.device, dtype=torch.float32).scatter_add(0, tl, s_mask).clamp(min=1.0)
+
+        feats = torch.cat([attn_pool, p_sum / p_cnt[:, None], s_sum / s_cnt[:, None]], dim=-1)
+        out = self.out(feats.to(dtype))
+        return out * (cnt > 0)[:, None].to(dtype)
+
+    def forward(self, tokens, token_lines, token_counts, table, drop_mask=None):
+        if self.training and torch.is_grad_enabled() and tokens.shape[0] > 120_000:
+            return torch.utils.checkpoint.checkpoint(
+                lambda tk, tl, tc, tb, dm: self._run(tk, tl, tc, tb, dm),
+                tokens, token_lines, token_counts, table, drop_mask,
+                use_reentrant=False,
+            )
+        return self._run(tokens, token_lines, token_counts, table, drop_mask)
+
+
 class Detect(nn.Module):
-    def __init__(self, width, text_dim, d, ffn_mult=4, line_block=LINE_BLOCK):
+    def __init__(self, width, text_dim, d, ffn_mult=4, line_block=LINE_BLOCK, pre_layers=1, post_layers=1,
+                 text_raw_dim=None, tok_seq_dim=0, has_role_crf=False):
         super().__init__()
         self.text = nn.Sequential(nn.Linear(text_dim, d), nn.ReLU(), nn.LayerNorm(d))
+        self.tok_seq = TokenSeqEncoder(text_raw_dim, d, hidden=tok_seq_dim) if tok_seq_dim > 0 and text_raw_dim else None
         self.position = nn.Sequential(nn.Linear(6, d), nn.ReLU(), nn.Linear(d, d), nn.ReLU(), nn.LayerNorm(d))
         self.look = nn.Sequential(nn.Linear(width, d), nn.ReLU(), nn.LayerNorm(d))
         self.anchor = nn.Embedding(ANCHORS, d)
         self.decided = nn.Sequential(nn.Linear(T0, d), nn.ReLU(), nn.LayerNorm(d))
         self.fuse = nn.Linear(5 * d, d)
-        self.pre = SpatialBlockLayer(d, 8, rotary=True, block=line_block, ffn_mult=ffn_mult)
-        self.post = SpatialBlockLayer(d, 8, rotary=True, block=line_block, ffn_mult=ffn_mult)
+        self.pre = SpatialBlockLayer(d, 8, rotary=True, block=line_block, ffn_mult=ffn_mult) if pre_layers == 1 else nn.ModuleList([SpatialBlockLayer(d, 8, rotary=True, block=line_block, ffn_mult=ffn_mult) for _ in range(pre_layers)])
+        self.post = SpatialBlockLayer(d, 8, rotary=True, block=line_block, ffn_mult=ffn_mult) if post_layers == 1 else nn.ModuleList([SpatialBlockLayer(d, 8, rotary=True, block=line_block, ffn_mult=ffn_mult) for _ in range(post_layers)])
         self.trans_geom = nn.Sequential(nn.Linear(12, d), nn.SiLU(), nn.Linear(d, d))
         self.trans_fuse = nn.Sequential(nn.LayerNorm(3 * d), nn.Linear(3 * d, d), nn.SiLU(), nn.Linear(d, d))
         nn.init.zeros_(self.trans_fuse[-1].weight)
@@ -650,13 +751,22 @@ class Detect(nn.Module):
         link_dim = min(d, 64)
         self.successor, self.predecessor = RelationHead(d, link_dim=link_dim), RelationHead(d, link_dim=link_dim)
         self.role = nn.Linear(d, CLASSES)
+        if has_role_crf:
+            self.role_crf = nn.Parameter(torch.zeros(CLASSES, CLASSES))
+            self.role_crf_start = nn.Parameter(torch.zeros(CLASSES))
+        else:
+            self.register_parameter("role_crf", None)
+            self.register_parameter("role_crf_start", None)
         self.flags = nn.Linear(d, 2)
         self.table_col = nn.Linear(d, TABLE_COLS)
         self.speaker = nn.Linear(d, 1)
 
-    def embed(self, features, text, boxes, anchors, t0):
+    def embed(self, features, text, boxes, anchors, t0, tok_seq=None):
         size = (boxes[..., 2:] - boxes[..., :2]).clamp(min=0)
-        return self.fuse(torch.cat([self.text(text), self.position(torch.cat([boxes, size], dim=-1)), self.look(features), self.anchor(anchors),
+        txt = self.text(text)
+        if tok_seq is not None:
+            txt = txt + tok_seq.to(txt.dtype)
+        return self.fuse(torch.cat([txt, self.position(torch.cat([boxes, size], dim=-1)), self.look(features), self.anchor(anchors),
                                     self.decided(t0)], dim=-1))
 
     def refine(self, x, boxes, pages, valid=None, doc_ids=None):
@@ -698,8 +808,11 @@ class Detect(nn.Module):
         return x + self.trans_fuse(torch.cat([dp, dn, g], dim=-1))
 
     def run_stream(self, u, boxes, pages, line_doc, line_pos, templates_fn):
-        """Run Detect's pre-layer, stylesheet, and post-layer once over flat pack lines, sharing RoPE and spatial features."""
-        n, blk = u.shape[0], self.pre.block
+        """Run Detect's pre-layers, stylesheet, and post-layers once over flat pack lines, sharing RoPE and spatial features."""
+        pre_list = self.pre if isinstance(self.pre, nn.ModuleList) else [self.pre]
+        post_list = self.post if isinstance(self.post, nn.ModuleList) else [self.post]
+        first = pre_list[0]
+        n, blk = u.shape[0], first.block
         if n == 0:
             return u
         pad = (-n) % blk
@@ -712,12 +825,28 @@ class Detect(nn.Module):
         else:
             u_p, b_p, pg_p, ld_p, lp_p = u, boxes, pages, line_doc, line_pos
         valid = torch.arange(n + pad, device=u.device) < n
-        rope = rotary(n + pad, self.pre.size, u.device, lp_p.long())
-        feats, seen_2d = spatial_window_features(valid, b_p, pg_p, self.pre.block, self.pre.self_mask, doc_ids=ld_p)
-        x = self.pre(u_p, valid, b_p, pg_p, doc_ids=ld_p, rope=rope, feats=feats, seen_2d=seen_2d)
+        rope = rotary(n + pad, first.size, u.device, lp_p.long())
+        feats, seen_2d = spatial_window_features(valid, b_p, pg_p, blk, first.self_mask, doc_ids=ld_p)
+        x = u_p
+        ckpt = self.training and torch.is_grad_enabled() and n > 4_000
+        for layer in pre_list:
+            if ckpt:
+                x = torch.utils.checkpoint.checkpoint(
+                    lambda inp, l=layer: l(inp, valid, b_p, pg_p, doc_ids=ld_p, rope=rope, feats=feats, seen_2d=seen_2d),
+                    x, use_reentrant=False,
+                )
+            else:
+                x = layer(x, valid, b_p, pg_p, doc_ids=ld_p, rope=rope, feats=feats, seen_2d=seen_2d)
         s = templates_fn(x[:n] if pad else x)
-        s_p = F.pad(s, (0, 0, 0, pad)) if pad else s
-        post = self.post(s_p, valid, b_p, pg_p, doc_ids=ld_p, rope=rope, feats=feats, seen_2d=seen_2d)
+        post = F.pad(s, (0, 0, 0, pad)) if pad else s
+        for layer in post_list:
+            if ckpt:
+                post = torch.utils.checkpoint.checkpoint(
+                    lambda inp, l=layer: l(inp, valid, b_p, pg_p, doc_ids=ld_p, rope=rope, feats=feats, seen_2d=seen_2d),
+                    post, use_reentrant=False,
+                )
+            else:
+                post = layer(post, valid, b_p, pg_p, doc_ids=ld_p, rope=rope, feats=feats, seen_2d=seen_2d)
         return post[:n] if pad else post
 
 
@@ -817,23 +946,169 @@ def region_bounds(states, line_region, m):
     return opener, closer
 
 
-class Order(nn.Module):
-    def __init__(self, d, regions=17, layers=3, ffn_mult=4, link_dim=None):
+class Pages(nn.Module):
+    """Document-wide page-band transformer: pools line states per page into top/body/bottom vertical
+    bands, runs RoPE self-attention across all pages of each document, and broadcasts band-specific
+    context deltas back to each line."""
+
+    def __init__(self, d, layers=2, ffn_mult=4):
         super().__init__()
+        self.d = d
+        self.in_proj = nn.Sequential(nn.Linear(3 * d, d), nn.ReLU(), nn.LayerNorm(d))
+        self.encoder = nn.ModuleList([Layer(d, 8, rotary=True, ffn_mult=ffn_mult) for _ in range(layers)])
+        self.back = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, 3 * d))
+        nn.init.zeros_(self.back[1].weight)
+        nn.init.zeros_(self.back[1].bias)
+
+    def forward(self, states, boxes, pages, line_doc):
+        n, d = states.shape
+        if n == 0:
+            return torch.zeros_like(states)
+        max_pg = int(pages.max().item()) + 1
+        key = line_doc.long() * max_pg + pages.long()
+        uniq_keys, page_uid = torch.unique(key, sorted=True, return_inverse=True)
+        num_pages = uniq_keys.shape[0]
+        ym = 0.5 * (boxes[:, 1] + boxes[:, 3])
+        band = torch.where(ym < 0.15, 0, torch.where(ym > 0.85, 2, 1))
+        slot = page_uid * 3 + band
+        summed = torch.zeros(3 * num_pages, d, device=states.device, dtype=torch.float32).scatter_add(
+            0, slot[:, None].expand(-1, d), states.float()
+        )
+        counts = torch.zeros(3 * num_pages, device=states.device, dtype=torch.float32).scatter_add(
+            0, slot, torch.ones(n, device=states.device, dtype=torch.float32)
+        ).clamp(min=1.0)
+        band_states = (summed / counts[:, None]).view(num_pages, 3 * d)
+        p_nodes = self.in_proj(band_states.to(self.in_proj[0].weight.dtype))
+        p_doc = uniq_keys // max_pg
+        _, doc_counts = torch.unique_consecutive(p_doc, return_counts=True)
+        d_cnt = doc_counts.shape[0]
+        p_max = int(doc_counts.max().item())
+        if d_cnt == 1:
+            batched = p_nodes[None]
+            rope = rotary(p_max, self.encoder[0].size, states.device)
+            for layer in self.encoder:
+                batched = layer(batched, rope=rope)
+            p_out = batched[0]
+        else:
+            doc_offsets = torch.cat([doc_counts.new_zeros(1), doc_counts.cumsum(0)[:-1]])
+            p_doc_idx = torch.repeat_interleave(torch.arange(d_cnt, device=states.device), doc_counts)
+            p_pos = torch.arange(num_pages, device=states.device) - doc_offsets[p_doc_idx]
+            flat_idx = p_doc_idx * p_max + p_pos
+            batched = p_nodes.new_zeros(d_cnt * p_max, d)
+            batched[flat_idx] = p_nodes
+            batched = batched.view(d_cnt, p_max, d)
+            valid = p_nodes.new_zeros(d_cnt * p_max, dtype=torch.bool)
+            valid[flat_idx] = True
+            valid = valid.view(d_cnt, p_max)
+            rope = rotary(p_max, self.encoder[0].size, states.device)
+            for layer in self.encoder:
+                batched = layer(batched, valid, rope=rope)
+            p_out = batched.view(d_cnt * p_max, d)[flat_idx]
+        back = self.back(p_out).view(num_pages, 3, d)
+        return back[page_uid, band].to(states.dtype)
+
+
+class GlobalBlocks(nn.Module):
+    """Hierarchical document-wide block transformer: pools each 64-region Order block into a summary
+    token (mean + max), runs full bidirectional RoPE attention across all blocks of each document,
+    and broadcasts contextualized block deltas back to each block's regions."""
+
+    def __init__(self, d, layers=2, ffn_mult=4):
+        super().__init__()
+        self.d = d
+        self.in_proj = nn.Sequential(nn.LayerNorm(2 * d), nn.Linear(2 * d, d), nn.SiLU(), nn.Linear(d, d))
+        self.encoder = nn.ModuleList([Layer(d, 8, rotary=True, ffn_mult=ffn_mult) for _ in range(layers)])
+        self.back = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, d))
+        nn.init.zeros_(self.back[1].weight)
+        nn.init.zeros_(self.back[1].bias)
+
+    def forward(self, x, m_mask, d_ids=None):
+        n_pad, d = x.shape
+        if n_pad == 0:
+            return x
+        nb = n_pad // BLOCK
+        b_mask = m_mask.view(nb, BLOCK)
+        xf = x.float().view(nb, BLOCK, d)
+        cnt = b_mask.float().sum(dim=1)
+        has = cnt > 0
+        b_mean = (xf * b_mask[:, :, None].float()).sum(dim=1) / cnt.clamp(min=1.0)[:, None]
+        b_max = torch.where(b_mask[:, :, None], xf, torch.full_like(xf, -1e9)).amax(dim=1)
+        b_max = torch.where(has[:, None], b_max, torch.zeros_like(b_max))
+        b_nodes = self.in_proj(torch.cat([b_mean, b_max], dim=-1).to(x.dtype))
+        if d_ids is None:
+            act_has = has
+            b_doc = torch.zeros(nb, dtype=torch.long, device=x.device)
+        else:
+            b_doc = torch.where(b_mask, d_ids.long().view(nb, BLOCK), -1).amax(dim=1)
+            act_has = has & (b_doc >= 0)
+        act_idx = torch.nonzero(act_has, as_tuple=False).squeeze(-1)
+        if act_idx.numel() == 0:
+            return x
+        act_nodes = b_nodes[act_idx]
+        act_doc = b_doc[act_idx]
+        _, doc_counts = torch.unique_consecutive(act_doc, return_counts=True)
+        d_cnt = doc_counts.shape[0]
+        b_max_len = int(doc_counts.max().item())
+        if d_cnt == 1:
+            batched = act_nodes[None]
+            rope = rotary(b_max_len, self.encoder[0].size, x.device)
+            for layer in self.encoder:
+                batched = layer(batched, rope=rope)
+            act_out = batched[0]
+        else:
+            doc_offsets = torch.cat([doc_counts.new_zeros(1), doc_counts.cumsum(0)[:-1]])
+            doc_idx = torch.repeat_interleave(torch.arange(d_cnt, device=x.device), doc_counts)
+            b_pos = torch.arange(act_idx.shape[0], device=x.device) - doc_offsets[doc_idx]
+            flat_idx = doc_idx * b_max_len + b_pos
+            batched = act_nodes.new_zeros(d_cnt * b_max_len, d)
+            batched[flat_idx] = act_nodes
+            batched = batched.view(d_cnt, b_max_len, d)
+            valid = act_nodes.new_zeros(d_cnt * b_max_len, dtype=torch.bool)
+            valid[flat_idx] = True
+            valid = valid.view(d_cnt, b_max_len)
+            rope = rotary(b_max_len, self.encoder[0].size, x.device)
+            for layer in self.encoder:
+                batched = layer(batched, valid, rope=rope)
+            act_out = batched.view(d_cnt * b_max_len, d)[flat_idx]
+        b_out = b_nodes.new_zeros(nb, d)
+        b_out[act_idx] = act_out
+        delta = self.back(b_out)
+        return (xf + torch.where(b_mask[:, :, None], delta[:, None, :].float(), 0.0)).view(n_pad, d).to(x.dtype)
+
+
+class Order(nn.Module):
+    def __init__(self, d, order_d=None, regions=17, layers=3, ffn_mult=4, link_dim=None, has_doc_ctx=False, global_layers=0, has_geom=False):
+        super().__init__()
+        od = order_d or d
+        self.d = d
+        self.order_d = od
         self.pool = nn.Sequential(nn.Linear(d, d), nn.Tanh(), nn.Linear(d, 1))
-        self.role = nn.Sequential(nn.Embedding(regions, d), nn.ReLU(), nn.LayerNorm(d))
-        self.fuse = nn.Linear(4 * d, d)
-        self.encoder = nn.ModuleList([BlockLayer(d, 8, rotary=True, block=BLOCK, ffn_mult=ffn_mult) for _ in range(layers)])
-        self.goes_on, self.note_of, self.successor = PairHead(d, link_dim=link_dim), PairHead(d, link_dim=link_dim), PairHead(d, link_dim=link_dim)
-        self.role_head = nn.Linear(d, regions)
-        self.start_head = nn.Linear(d, 1)
-        self.doc_kind_head = nn.Linear(d, len(DOC_KINDS))
+        self.role = nn.Sequential(nn.Embedding(regions, od), nn.ReLU(), nn.LayerNorm(od))
+        self.fuse = nn.Linear(3 * d + od, od)
+        if has_geom:
+            self.geom = nn.Linear(8, od)
+            nn.init.zeros_(self.geom.weight)
+            nn.init.zeros_(self.geom.bias)
+        else:
+            self.geom = None
+        self.encoder = nn.ModuleList([BlockLayer(od, 8, rotary=True, block=BLOCK, ffn_mult=ffn_mult) for _ in range(layers)])
+        if has_doc_ctx:
+            self.doc_ctx = nn.Sequential(nn.LayerNorm(2 * od), nn.Linear(2 * od, od), nn.SiLU(), nn.Linear(od, od))
+            nn.init.zeros_(self.doc_ctx[3].weight)
+            nn.init.zeros_(self.doc_ctx[3].bias)
+        else:
+            self.doc_ctx = None
+        self.global_blocks = GlobalBlocks(od, layers=global_layers, ffn_mult=ffn_mult) if global_layers > 0 else None
+        self.goes_on, self.note_of, self.successor = PairHead(od, link_dim=link_dim), PairHead(od, link_dim=link_dim), PairHead(od, link_dim=link_dim)
+        self.role_head = nn.Linear(od, regions)
+        self.start_head = nn.Linear(od, 1)
+        self.doc_kind_head = nn.Linear(od, len(DOC_KINDS))
         nn.init.zeros_(self.role_head.weight)
         nn.init.zeros_(self.role_head.bias)
 
-    def forward(self, line_states, region_lines, line_region, region_roles, valid=None, seen=None, places=None, block_mask=None, opener=None, closer=None):
+    def forward(self, line_states, region_lines, line_region, region_roles, valid=None, seen=None, places=None, block_mask=None, opener=None, closer=None, doc_ids=None, region_boxes=None, region_pages=None):
         """line_states (n, d), the lines in regions and each one's region (of m), the regions' roles -> region states
-        (m, d): each region's opener, closer, attention-pooled state, and role. A pack's regions come padded (`valid`),
+        (m, od): each region's opener, closer, attention-pooled state, and role. A pack's regions come padded (`valid`),
         with the blocks each block sees (`seen`) and each region's place in its document (`places`)."""
         # `region_lines` None: every line given is in a region (the exported graph's input).
         states, region = (line_states if region_lines is None else line_states[region_lines]).float(), line_region.long()
@@ -846,23 +1121,81 @@ class Order(nn.Module):
             # and verify region roles from opener, closer, pooled line states, and document context.
             keep = (torch.rand(roles.shape[0], 1, device=roles.device) >= 0.50).to(roles.dtype)
             roles = roles * keep
-        blank = roles.float() * 0
-        m = roles.shape[0]
-        top = (blank[:, 0] - 1e4).scatter_reduce(0, region, alpha, reduce="amax")
+        m, d_line = roles.shape[0], states.shape[1]
+        blank_s = roles[:, 0].float() * 0
+        top = (blank_s - 1e4).scatter_reduce(0, region, alpha, reduce="amax")
         w = torch.exp(alpha - top[region])
-        total = blank[:, 0].scatter_add(0, region, w)
-        pooled = blank.scatter_add(0, region[:, None].expand(-1, states.shape[1]), w[:, None] * states) / total[:, None].clamp(min=1e-9)
+        total = blank_s.scatter_add(0, region, w)
+        pooled = (blank_s[:, None] * torch.zeros(1, d_line, device=roles.device, dtype=torch.float32)).scatter_add(
+            0, region[:, None].expand(-1, d_line), w[:, None] * states
+        ) / total[:, None].clamp(min=1e-9)
         if opener is None or closer is None:
             opener, closer = region_bounds(states, region, m)
         x = self.fuse(torch.cat([opener.to(roles.dtype), closer.to(roles.dtype), pooled.to(roles.dtype), roles], dim=-1))
+        if self.geom is not None and region_boxes is not None and region_pages is not None and m > 0:
+            bx = region_boxes.float()
+            pg = region_pages.long()
+            g_mask = torch.ones(m, dtype=torch.bool, device=x.device) if valid is None else valid[:m]
+            idx = torch.arange(m, device=x.device)
+            pi, ni = (idx - 1).clamp(min=0), (idx + 1).clamp(max=max(m - 1, 0))
+            same_p = (idx > 0) & g_mask & g_mask[pi] & (pg >= 0) & (pg == pg[pi])
+            same_n = (idx + 1 < m) & g_mask & g_mask[ni] & (pg >= 0) & (pg == pg[ni])
+            if doc_ids is not None:
+                d_unp = doc_ids[:m]
+                same_p = same_p & (d_unp == d_unp[pi])
+                same_n = same_n & (d_unp == d_unp[ni])
+            gf = torch.stack([
+                bx[:, 0], bx[:, 1], bx[:, 2], bx[:, 3],
+                (bx[:, 3] - bx[:, 1]).clamp(min=0.0),
+                (bx[:, 2] - bx[:, 0]).clamp(min=0.0),
+                same_p.float(),
+                same_n.float(),
+            ], dim=-1)
+            x = x + self.geom(gf.to(x.dtype)) * g_mask[:, None].to(x.dtype)
         # The regions padded to whole blocks (the engine pads them itself, `valid` its real ones).
         if valid is None:
             pad = (-m) % BLOCK
             x = F.pad(x, (0, 0, 0, pad))
             valid = torch.arange(m + pad, device=x.device) < m
         rope = rotary(x.shape[0], self.encoder[0].size, x.device, places)
-        for layer in self.encoder:
-            x = layer(x, valid, seen, rope, block_mask)
+        ckpt = self.training and torch.is_grad_enabled() and x.shape[0] > 4_000 and not torch.onnx.is_in_onnx_export()
+        mid = len(self.encoder) // 2
+        for li, layer in enumerate(self.encoder):
+            if ckpt:
+                x = torch.utils.checkpoint.checkpoint(
+                    lambda inp, l=layer: l(inp, valid, seen, rope, block_mask),
+                    x, use_reentrant=False,
+                )
+            else:
+                x = layer(x, valid, seen, rope, block_mask)
+            if li + 1 == mid:
+                if doc_ids is None:
+                    d_ids = torch.zeros(x.shape[0], dtype=torch.long, device=x.device)
+                    num_docs = 1
+                    m_mask = valid
+                else:
+                    d_ids = doc_ids.long()
+                    m_mask = valid & (d_ids >= 0)
+                    num_docs = int(d_ids.max().item()) + 1 if x.shape[0] > 0 else 1
+                if self.doc_ctx is not None:
+                    d_idx = d_ids.clamp(min=0)
+                    dim = x.shape[1]
+                    xf = x.float()
+                    cnt_raw = torch.zeros(num_docs, device=x.device, dtype=torch.float32).scatter_add(0, d_idx, m_mask.float())
+                    cnt = cnt_raw.clamp(min=1.0)
+                    d_mean = torch.zeros(num_docs, dim, device=x.device, dtype=torch.float32).scatter_add(
+                        0, d_idx[:, None].expand(-1, dim), xf * m_mask[:, None].float()
+                    ) / cnt[:, None]
+                    xf_m = torch.where(m_mask[:, None], xf, torch.full_like(xf, -1e9))
+                    d_max = torch.full((num_docs, dim), -1e9, device=x.device, dtype=torch.float32).scatter_reduce(
+                        0, d_idx[:, None].expand(-1, dim), xf_m, reduce="amax", include_self=True
+                    )
+                    has_doc = cnt_raw > 0
+                    d_max = torch.where(has_doc[:, None], d_max, torch.zeros_like(d_max))
+                    summary = self.doc_ctx(torch.cat([d_mean, d_max], dim=-1).to(x.dtype))
+                    x = x + torch.where(m_mask[:, None], summary[d_idx], torch.zeros_like(x))
+                if self.global_blocks is not None:
+                    x = self.global_blocks(x, m_mask, d_ids=doc_ids)
         return x[:m] if x.shape[0] != m else x
 
 
@@ -936,7 +1269,7 @@ def pair_bias(codes, table, x0, size, scale):
 
 
 class Construct(nn.Module):
-    def __init__(self, d, tree_d=None, layers=3, ffn_mult=4, link_dim=None):
+    def __init__(self, d, tree_d=None, layers=3, ffn_mult=4, link_dim=None, opener_d=None):
         super().__init__()
         td = tree_d or d
         self.in_proj = nn.Linear(d, td) if td != d else nn.Identity()
@@ -944,13 +1277,16 @@ class Construct(nn.Module):
         self.node_fam = nn.Embedding(64, td)
         self.node_geom = nn.Linear(4, td)
         self.enclosing = nn.Linear(d, td, bias=False)
-        self.opener_proj = nn.Linear(d, td, bias=False)
+        self.opener_proj = nn.Linear(opener_d or d, td, bias=False)
         nn.init.zeros_(self.enclosing.weight)
         nn.init.zeros_(self.opener_proj.weight)
         self.extra_drop = nn.Dropout(0.2)
         self.layers = nn.ModuleList([Layer(td, 8, rotary=True, dropout=0.1, ffn_mult=ffn_mult) for _ in range(layers)])
+        self.attn_bias = nn.Embedding(106, self.layers[0].heads)
+        nn.init.zeros_(self.attn_bias.weight)
         self.parent, self.sibling = RelationHead(td, spatial_term=False, link_dim=link_dim or td), RelationHead(td, spatial_term=False, link_dim=link_dim or td)
         self.gap = nn.Linear(td, GAPS)
+        self.depth_head = nn.Linear(td, 8)
         # Biases on every two nodes: shared template, outline anchor difference, and factored grammar/geometry tables.
         self.same = nn.Parameter(torch.zeros(2))
         self.levels = nn.Embedding(2 * ANCHORS - 1, 2)
@@ -968,7 +1304,7 @@ class Construct(nn.Module):
         return torch.cat([self.levels.weight, self.grammar_rel.weight, self.geom_rel.weight, self.pref_rel.weight, self.dist_rel.weight,
                           torch.zeros_like(self.same)[None], self.same[None]])
 
-    def nodes(self, states, heading_states, family, value, prefix, x0, size, roles, valid=None, opener_states=None):
+    def nodes(self, states, heading_states, family, value, prefix, x0, size, roles, valid=None, opener_states=None, codes=None):
         """Each node's state through the tree's layers: its region's, its opener line's, its role's, marker's and
         geometry's, and its enclosing heading's; one tree (n, ...) or a batch of trees (k, n, ...), `valid` their real nodes."""
         node_feat = torch.stack([
@@ -983,20 +1319,24 @@ class Construct(nn.Module):
         base = self.in_proj(states.float()).to(states.dtype) if not isinstance(self.in_proj, nn.Identity) else states
         states = base + self.extra_drop(extra.to(states.dtype))
         rope = rotary(states.shape[-2], self.layers[0].size, states.device)
+        bias = None
+        if codes is not None:
+            b = self.attn_bias(codes.int()).sum(-2)  # (..., n, n, h)
+            bias = b.permute(2, 0, 1)[None] if b.dim() == 3 else b.permute(0, 3, 1, 2)
         for layer in self.layers:
-            states = layer(states, valid, rope)
+            states = layer(states, valid, rope, attn_bias=bias)
         return states
 
     def forward(self, states, heading_states, templates, anchors, family, value, prefix, section, x0, size, looks, pages, roles,
                 valid=None, codes=None, opener_states=None):
         """Every node's parent and left sibling scores among the nodes and its gap: one tree (n, ...), or a batch of
         trees (k, n, ...), `valid` their real nodes and `codes` their pair codes where kept (`tree_codes`)."""
-        states = self.nodes(states, heading_states, family, value, prefix, x0, size, roles, valid, opener_states=opener_states)
         if codes is None:
             codes = tree_codes(templates, anchors, family, value, prefix, section, x0, size, looks, pages, roles)
+        states = self.nodes(states, heading_states, family, value, prefix, x0, size, roles, valid, opener_states=opener_states, codes=codes)
         p, s = self.parent(states), self.sibling(states)
         p_bias, s_bias = pair_bias(codes, self.table(), x0, size, self.cont_scale)
-        return p + p_bias.to(p.dtype), s + s_bias.to(s.dtype), self.gap(states)
+        return p + p_bias.to(p.dtype), s + s_bias.to(s.dtype), self.gap(states), self.depth_head(states)
 
 
 BYTE = 8 / 127  # a feature byte's step: the parser's features are bytes on their scales (`doc::scale`), each within ±8
@@ -1074,15 +1414,30 @@ class Text(nn.Module):
 class DocParser(nn.Module):
     def __init__(self, own, text, d, row_width=0, order_layers=3, text_parts=3,
                  ffn_mult=4, line_block=LINE_BLOCK, template_layers=2, order_link_dim=None,
-                 tree_d=None, tree_layers=3, tree_link_dim=None):
+                 tree_d=None, tree_layers=3, tree_link_dim=None,
+                 detect_pre_layers=1, detect_post_layers=1,
+                 tok_seq_dim=0, page_layers=0, order_doc_ctx=False,
+                 order_global_layers=0, order_geom=False, order_d=None, has_role_crf=False):
         super().__init__()
+        od = order_d or d
         self.context, self.text = Context(), Text(text)
         self.text_parts = text_parts
-        self.detect = Detect(own + CONTEXT, text_parts * self.text.dim, d, ffn_mult=ffn_mult, line_block=line_block)
+        self.tok_seq_dim = tok_seq_dim
+        self.page_layers = page_layers
+        self.order_doc_ctx = order_doc_ctx
+        self.order_global_layers = order_global_layers
+        self.order_geom = order_geom
+        self.order_d = od
+        self.has_role_crf = has_role_crf
+        self.detect = Detect(own + CONTEXT, text_parts * self.text.dim, d, ffn_mult=ffn_mult, line_block=line_block,
+                             pre_layers=detect_pre_layers, post_layers=detect_post_layers,
+                             text_raw_dim=self.text.dim, tok_seq_dim=tok_seq_dim, has_role_crf=has_role_crf)
         self.templates = Templates(d, row_width, layers=template_layers, ffn_mult=ffn_mult)
-        self.order = Order(d, layers=order_layers, ffn_mult=ffn_mult, link_dim=order_link_dim)
-        self.headings = Construct(d, tree_d=tree_d, layers=tree_layers, ffn_mult=ffn_mult, link_dim=tree_link_dim)
-        self.bodies = Construct(d, tree_d=tree_d, layers=tree_layers, ffn_mult=ffn_mult, link_dim=tree_link_dim)
+        self.pages = Pages(d, layers=page_layers, ffn_mult=ffn_mult) if page_layers > 0 else None
+        self.order = Order(d, order_d=od, layers=order_layers, ffn_mult=ffn_mult, link_dim=order_link_dim,
+                           has_doc_ctx=order_doc_ctx, global_layers=order_global_layers, has_geom=order_geom)
+        self.headings = Construct(od, tree_d=tree_d, layers=tree_layers, ffn_mult=ffn_mult, link_dim=tree_link_dim, opener_d=d)
+        self.bodies = Construct(od, tree_d=tree_d, layers=tree_layers, ffn_mult=ffn_mult, link_dim=tree_link_dim, opener_d=d)
 
 
 def model_of(saved, text):
@@ -1091,14 +1446,26 @@ def model_of(saved, text):
     text_dim_file = Text(text).dim
     in_text = state["detect.text.0.weight"].shape[1]
     text_parts = saved.get("text_parts", max(1, in_text // max(1, text_dim_file)))
+    tok_seq_dim = saved.get("tok_seq_dim", state["detect.tok_seq.proj.weight"].shape[0] if "detect.tok_seq.proj.weight" in state else 0)
+    page_layers = saved.get("page_layers", len({k.split(".")[2] for k in state if k.startswith("pages.encoder.")}))
+    order_doc_ctx = saved.get("order_doc_ctx", "order.doc_ctx.1.weight" in state)
+    order_global_layers = saved.get("order_global_layers", len({k.split(".")[3] for k in state if k.startswith("order.global_blocks.encoder.")}))
+    order_geom = saved.get("order_geom", "order.geom.weight" in state)
+    order_d = saved.get("order_d", state["order.fuse.weight"].shape[0] if "order.fuse.weight" in state else None)
+    has_role_crf = saved.get("has_role_crf", "detect.role_crf" in state)
     model = DocParser(state["detect.look.0.weight"].shape[1] - CONTEXT, text, saved["width"], saved.get("row_width", 0),
                       order_layers=saved.get("order_layers", 3), text_parts=text_parts,
                       ffn_mult=saved.get("ffn_mult", 4), line_block=saved.get("line_block", LINE_BLOCK),
                       template_layers=saved.get("template_layers", 2), order_link_dim=saved.get("order_link_dim"),
                       tree_d=saved.get("tree_d"), tree_layers=saved.get("tree_layers", 3),
-                      tree_link_dim=saved.get("tree_link_dim"))
+                      tree_link_dim=saved.get("tree_link_dim"),
+                      detect_pre_layers=saved.get("detect_pre_layers", 1),
+                      detect_post_layers=saved.get("detect_post_layers", 1),
+                      tok_seq_dim=tok_seq_dim, page_layers=page_layers, order_doc_ctx=order_doc_ctx,
+                      order_global_layers=order_global_layers, order_geom=order_geom, order_d=order_d,
+                      has_role_crf=has_role_crf)
     missing, unexpected = model.load_state_dict(state, strict=False)
-    if unexpected or any(not (key.endswith(".far") or key.startswith(("order.role_head.", "order.start_head.", "order.doc_kind_head.", "detect.table_col.", "detect.speaker.", "detect.trans_geom.", "detect.trans_fuse."))) for key in missing):
+    if unexpected or any(not (key.endswith((".far", ".depth_head.weight", ".depth_head.bias", ".role_crf", ".role_crf_start")) or key.startswith(("order.role_head.", "order.start_head.", "order.doc_kind_head.", "detect.table_col.", "detect.speaker.", "detect.trans_geom.", "detect.trans_fuse.", "headings.attn_bias.", "bodies.attn_bias."))) for key in missing):
         raise SystemExit(f"the checkpoint does not fit the model: missing {missing}, unexpected {unexpected}")
     return model
 
@@ -1183,20 +1550,26 @@ def line_states(model, p):
         return p.states
     features = model.context(p.own, p.line_doc, p.line_page, p.shape).to(torch.bfloat16)
     if model.training and model.detect.training:
-        doc_aug = torch.rand(p.docs.shape[0] - 1, device=p.own.device) < 0.25
+        doc_aug = torch.rand(p.docs.shape[0] - 1, device=p.own.device) < 0.35
         line_aug = doc_aug[p.line_doc.long()]
-        boxes = torch.where(line_aug[:, None], (p.b + torch.randn_like(p.b) * 0.004).clamp(0.0, 1.0), p.b)
+        boxes = torch.where(line_aug[:, None], (p.b + torch.randn_like(p.b) * 0.005).clamp(0.0, 1.0), p.b)
         boxes = torch.stack([boxes[:, 0], boxes[:, 1], torch.maximum(boxes[:, 0], boxes[:, 2]), torch.maximum(boxes[:, 1], boxes[:, 3])], dim=-1)
-        features = features + torch.randn_like(features) * (0.06 * line_aug[:, None].to(features.dtype))
-        drop_mask = ((torch.rand(p.tokens.shape[0], device=p.tokens.device) < 0.08) & line_aug[p.token_lines.long()]) if p.tokens.shape[0] > 0 else None
-        drop_z = ((torch.rand(p.z.shape[0], device=p.z.device) < 0.15) & line_aug)[:, None]
+        features = features + torch.randn_like(features) * (0.08 * line_aug[:, None].to(features.dtype))
+        drop_mask = ((torch.rand(p.tokens.shape[0], device=p.tokens.device) < 0.12) & line_aug[p.token_lines.long()]) if p.tokens.shape[0] > 0 else None
+        drop_z = ((torch.rand(p.z.shape[0], device=p.z.device) < 0.20) & line_aug)[:, None]
         z = torch.where(drop_z, torch.zeros_like(p.z), p.z)
     else:
         boxes, z, drop_mask = p.b, p.z, None
     texts = model.text(p.tokens, p.token_lines, p.token_counts, drop_mask=drop_mask).to(torch.bfloat16)
-    u = model.detect.embed(features, texts, boxes, p.anchors, z)
-    post = model.detect.run_stream(u, boxes, p.line_page, p.line_doc, p.line_pos,
-                                   lambda x: model.templates(x, p.templates, p.template_rows, p.template_layout))
+    tok_seq = (model.detect.tok_seq(p.tokens, p.token_lines, p.token_counts, model.text.table, drop_mask=drop_mask)
+               if model.detect.tok_seq is not None else None)
+    u = model.detect.embed(features, texts, boxes, p.anchors, z, tok_seq=tok_seq)
+    def mid_fn(x):
+        out = model.templates(x, p.templates, p.template_rows, p.template_layout)
+        if model.pages is not None:
+            out = out + model.pages(x, boxes, p.line_page, p.line_doc)
+        return out
+    post = model.detect.run_stream(u, boxes, p.line_page, p.line_doc, p.line_pos, mid_fn)
     return model.detect.refine(post, boxes, p.line_page, doc_ids=p.line_doc)
 
 
@@ -1225,7 +1598,9 @@ def region_states(model, p, states, roles=None, opener=None, closer=None):
         return p.regions
     if roles is None:
         roles = region_roles_of(model, p, states)
-    return model.order(states, p.region_lines, p.line_region, roles, p.region_valid, p.seen, p.order_places, order_mask(p), opener=opener, closer=closer)
+    return model.order(states, p.region_lines, p.line_region, roles, p.region_valid, p.seen, p.order_places, order_mask(p),
+                       opener=opener, closer=closer, doc_ids=getattr(p, "region_doc", None),
+                       region_boxes=getattr(p, "region_boxes", None), region_pages=getattr(p, "region_pages", None))
 
 
 def keep_states(model, p, regions):
@@ -1360,6 +1735,39 @@ def page_links(heads, states, boxes, paged):
         out.append((batch, logits))
     return out
 
+def crop_tree(t, max_nodes):
+    """Slice a contiguous `max_nodes`-node window from an oversized tree `t` during training and remap
+    local `parent`, `sibling`, and `sibling_from` targets so consolidated statutes never need to be skipped."""
+    n = t.valid.shape[1]
+    if max_nodes <= 0 or n <= max_nodes:
+        return t
+    k = t.valid.shape[0]
+    if k == 1:
+        real_len = int(t.valid[0].sum().item())
+        lo = int(torch.randint(0, max(1, real_len - max_nodes + 1), ()).item()) if real_len > max_nodes else 0
+    else:
+        lo = int(torch.randint(0, n - max_nodes + 1, ()).item())
+    hi = lo + max_nodes
+    q = copy.copy(t)
+    q.nodes = t.nodes[:, lo:hi]
+    q.valid = t.valid[:, lo:hi]
+    q.enclosing = t.enclosing[:, lo:hi]
+    q.inputs = tuple(inp[:, lo:hi] for inp in t.inputs)
+    q.gap = t.gap[:, lo:hi]
+    q.partial = t.partial
+    q.codes = None
+
+    def remap(idx):
+        inside = (idx >= lo) & (idx < hi)
+        return torch.where(inside, idx - lo, torch.full_like(idx, -100))
+
+    q.parent = remap(t.parent[:, lo:hi])
+    q.sibling = remap(t.sibling[:, lo:hi])
+    sf = t.sibling_from[:, lo:hi]
+    q.sibling_from = torch.where(q.sibling >= 0, (sf - lo).clamp(min=0, max=max_nodes - 1), torch.full_like(sf, -100))
+    return q
+
+
 def run(model, p, heads):
     """The pack's outputs for `heads` (those its gold has, `heads`): the line heads' (role, flag, table-column and speaker
     logits, each page batch's link logits), the region heads' pair scores, starts and document kinds, and the trees'
@@ -1395,6 +1803,10 @@ def run(model, p, heads):
         else:
             regions = region_states(model, p, states, roles)
             opener = getattr(p, "openers", None)
+        if model.training and REGION_NOISE[0] > 0.0:
+            regions = F.dropout(regions, p=REGION_NOISE[0], training=True)
+            if opener is not None:
+                opener = F.dropout(opener, p=REGION_NOISE[0], training=True)
         out["region_role"] = model.order.role_head(regions).float()
         out["region_start"] = model.order.start_head(regions).squeeze(-1).float()
         if "doc_kind" in heads:
@@ -1404,9 +1816,14 @@ def run(model, p, heads):
             out[name] = getattr(model.order, PAIRS[name])(regions, (p.pair_i, p.pair_j, measured))
         for name, construct in (("heading", model.headings), ("body", model.bodies)):
             if name in heads:
-                out[name] = [construct(take(regions, t.nodes), torch.where((t.enclosing >= 0)[..., None], take(regions, t.enclosing.clamp(min=0)), 0),
-                                       *t.inputs, valid=t.valid, codes=t.codes,
-                                       opener_states=None if opener is None else take(opener, t.nodes)) for t in getattr(p, name)]
+                out_trees = []
+                for t in getattr(p, name):
+                    used = crop_tree(t, MAX_BODY_NODES[0]) if (model.training and name == "body" and MAX_BODY_NODES[0] > 0 and t.valid.shape[1] > MAX_BODY_NODES[0]) else t
+                    scores = construct(take(regions, used.nodes), torch.where((used.enclosing >= 0)[..., None], take(regions, used.enclosing.clamp(min=0)), 0),
+                                       *used.inputs, valid=used.valid, codes=used.codes,
+                                       opener_states=None if opener is None else take(opener, used.nodes))
+                    out_trees.append((used, scores))
+                out[name] = out_trees
     return out
 
 
@@ -1418,6 +1835,11 @@ def link_loss(f, gold, w):
 # rare (277 in 120 hand-gold development documents) and read unweighed the head fired on 72 (2026-11-13, 32 right);
 # with gold starts the document layer went from 0.15 to 0.95.
 START_WEIGHT = [3.0]
+REGION_NOISE = [0.0]
+DROP_TABLE_COL = [False]
+MASK_OFFICIAL_NEGATIVES = [False]
+STITCH_PROB = [0.0]
+MAX_BODY_NODES = [0]
 
 
 def two_way(flag, gold, w, positive=1.0):
@@ -1425,11 +1847,45 @@ def two_way(flag, gold, w, positive=1.0):
     return (F.cross_entropy(torch.stack([torch.zeros_like(flag), flag], dim=1), gold, weight=weight, ignore_index=-100, reduction="none") * w).sum()
 
 
-def role_loss(role, gold, free, w):
+def official_missing_mask(p):
+    """Per-line boolean mask (N, CLASSES) suppressing negative penalties on unannotated official-statute classes
+    (quote, list_item, table; plus page_label when missing on that document) when `--mask-official-negatives` is set."""
+    n = p.role.shape[0]
+    if not MASK_OFFICIAL_NEGATIVES[0] or n == 0 or getattr(p, "line_doc", None) is None:
+        return None
+    with torch.no_grad():
+        docs = p.line_doc.long()
+        d_cnt = int(docs.max().item()) + 1
+        reg = torch.where(p.role >= 0, p.role // 2, -1)
+        has_prov = torch.zeros(d_cnt, dtype=torch.int32, device=p.role.device).scatter_add(0, docs, (reg == 16).int()) > 0
+        if not has_prov.any():
+            return None
+        has_tql = torch.zeros(d_cnt, dtype=torch.int32, device=p.role.device).scatter_add(
+            0, docs, ((reg == 2) | (reg == 4) | (reg == 6)).int()
+        ) > 0
+        has_pg = torch.zeros(d_cnt, dtype=torch.int32, device=p.role.device).scatter_add(0, docs, (reg == 12).int()) > 0
+        off_doc = has_prov & (~has_tql)
+        if not off_doc.any():
+            return None
+        suppress_tql = (off_doc[docs] & (p.role >= 0)).to(torch.uint8)
+        suppress_pg = ((off_doc & (~has_pg))[docs] & (reg == 11)).to(torch.uint8)
+        mask = torch.zeros(n, CLASSES, dtype=torch.uint8, device=p.role.device)
+        for cls_r in (2, 4, 6):
+            mask[:, 2 * cls_r] |= suppress_tql
+            mask[:, 2 * cls_r + 1] |= suppress_tql
+        mask[:, 12 * 2] |= suppress_pg
+        mask[:, 12 * 2 + 1] |= suppress_pg
+        g = p.role.clamp(min=0)
+        mask.scatter_(1, g[:, None], 0)
+        return mask.bool()
+
+
+def role_loss(role, gold, free, w, neg_mask=None):
     """Each line's role against its gold; a line `free` against any of `UNMARKED`, opening or not as the gold says, leaning to text:
     with nothing holding it to text a plain paragraph drifts to a list item. Also supervises the factored region-type marginal
     and opening probability that `reader.rs` (`marginal`, `vote`) decodes directly."""
-    log = F.log_softmax(role, dim=1)
+    masked_role = role.masked_fill(neg_mask, -1e4) if neg_mask is not None else role
+    log = F.log_softmax(masked_role, dim=1)
     g = gold.clamp(min=0)
     allowed = log.gather(1, torch.stack([region * 2 + g % 2 for region in UNMARKED], dim=1))
     held = torch.where(free, torch.logsumexp(allowed, dim=1) + TEXT_PULL * allowed[:, 0], log.gather(1, g[:, None])[:, 0])
@@ -1439,7 +1895,201 @@ def role_loss(role, gold, free, w):
     region_held = torch.where(free, torch.logsumexp(region_log[:, list(UNMARKED)], dim=1) + TEXT_PULL * region_log[:, UNMARKED[0]],
                               region_log.gather(1, (g // 2)[:, None])[:, 0])
     open_held = open_log.gather(1, (g % 2)[:, None])[:, 0]
-    return -((held + 0.25 * (region_held + open_held)) * w).sum()
+    reg = g // 2
+    focus = torch.ones_like(w)
+    focus = torch.where((~free) & ((reg == 2) | (reg == 4) | (reg == 10)), 1.2, focus)
+    focus = torch.where((~free) & ((reg == 5) | (reg == 7) | (reg == 15)), 1.35, focus)
+    focus = torch.where((~free) & ((reg == HEADING) | (reg == 12) | (reg == 16)), 1.7, focus)
+    return -((held + 0.25 * (region_held + open_held)) * w * focus).sum()
+
+
+def crf_role_loss(emissions, gold, free, w, pages, docs, trans, start_scores, neg_mask=None):
+    """Per-page linear-chain CRF NLL over `(region, opens)` emissions (`34 x 34` transitions),
+    marginalizing `UNMARKED` when `free` and all states when `gold == -100`."""
+    n = emissions.shape[0]
+    if n == 0:
+        return emissions.sum() * 0.0
+    emit_all = emissions.float().masked_fill(neg_mask, -1e4) if neg_mask is not None else emissions.float()
+    max_pg = int(pages.max().item()) + 1
+    page_keys = docs.long() * max_pg + pages.long()
+    _, pg_counts = torch.unique_consecutive(page_keys, return_counts=True)
+    pg_offsets = torch.cat([pg_counts.new_zeros(1), pg_counts.cumsum(0)[:-1]])
+    pg_idx = torch.repeat_interleave(torch.arange(pg_counts.shape[0], device=emissions.device), pg_counts)
+    pos_in_pg = torch.arange(n, device=emissions.device) - pg_offsets[pg_idx]
+    chunk_keys = page_keys * 1024 + (pos_in_pg // 64)
+    _, counts = torch.unique_consecutive(chunk_keys, return_counts=True)
+    num_pages = counts.shape[0]
+    max_len = int(counts.max().item())
+    offsets = torch.cat([counts.new_zeros(1), counts.cumsum(0)[:-1]])
+    page_idx = torch.repeat_interleave(torch.arange(num_pages, device=emissions.device), counts)
+    pos = torch.arange(n, device=emissions.device) - offsets[page_idx]
+    flat = page_idx * max_len + pos
+
+    emit = emit_all.new_zeros(num_pages * max_len, CLASSES)
+    emit[flat] = emit_all
+    emit = emit.view(num_pages, max_len, CLASSES)
+
+    valid = torch.zeros(num_pages * max_len, dtype=torch.bool, device=emissions.device)
+    valid[flat] = True
+    valid = valid.view(num_pages, max_len)
+
+    pg_gold = torch.full((num_pages * max_len,), -100, dtype=torch.long, device=emissions.device)
+    pg_gold[flat] = gold.long()
+    pg_gold = pg_gold.view(num_pages, max_len)
+
+    pg_free = torch.zeros(num_pages * max_len, dtype=torch.bool, device=emissions.device)
+    pg_free[flat] = free
+    pg_free = pg_free.view(num_pages, max_len)
+
+    pg_w = emit_all.new_zeros(num_pages * max_len)
+    pg_w[flat] = w.float()
+    pg_w = pg_w.view(num_pages, max_len)
+
+    with torch.no_grad():
+        is_ign = (~valid) | (pg_gold < 0)
+        cls_idx = torch.arange(CLASSES, device=emissions.device)
+        g_pos = pg_gold.clamp(min=0)
+        exact = (cls_idx[None, None, :] == g_pos[:, :, None]) & (~pg_free[:, :, None]) & (~is_ign[:, :, None])
+        parity = g_pos % 2
+        unmarked_mask = torch.zeros(CLASSES, dtype=torch.bool, device=emissions.device)
+        for r in UNMARKED:
+            unmarked_mask[2 * r] = True
+            unmarked_mask[2 * r + 1] = True
+        free_mask = unmarked_mask[None, None, :] & ((cls_idx % 2)[None, None, :] == parity[:, :, None]) & pg_free[:, :, None] & (~is_ign[:, :, None])
+        allowed = exact | free_mask | is_ign[:, :, None]
+        if neg_mask is not None:
+            pg_neg = torch.zeros(num_pages * max_len, CLASSES, dtype=torch.bool, device=emissions.device)
+            pg_neg[flat] = neg_mask
+            allowed = allowed & (~pg_neg.view(num_pages, max_len, CLASSES) | (~is_ign[:, :, None]))
+
+    tf = trans.float()
+    sb = start_scores.float()
+    gold_emit = emit.masked_fill(~allowed, -1e9)
+    alpha = sb[None, :] + emit[:, 0, :]
+    alpha_g = sb[None, :] + gold_emit[:, 0, :]
+    for t in range(1, max_len):
+        vt = valid[:, t:t + 1]
+        step = torch.logsumexp(alpha[:, :, None] + tf[None, :, :], dim=1) + emit[:, t, :]
+        step_g = torch.logsumexp(alpha_g[:, :, None] + tf[None, :, :], dim=1) + gold_emit[:, t, :]
+        alpha = torch.where(vt, step, alpha)
+        alpha_g = torch.where(vt, step_g, alpha_g)
+
+    log_z = torch.logsumexp(alpha, dim=1)
+    log_g = torch.logsumexp(alpha_g, dim=1)
+    labeled = ~is_ign
+    cnt = labeled.float().sum(dim=1)
+    page_w = (pg_w * labeled.float()).sum(dim=1) / cnt.clamp(min=1.0)
+    return ((log_z - log_g).clamp(min=0.0) * torch.where(cnt > 0, page_w, 0.0)).sum()
+
+
+def stitch_pack(p, prob):
+    """Training-only augmentation: randomly merge adjacent documents inside a pack into a synthetic
+    multi-document bundle with contiguous physical pages and `start = 1` at document seams."""
+    if prob <= 0.0 or p.k < 2 or float(torch.rand((), device=p.own.device)) >= prob:
+        return p
+    d_cnt = p.k
+    pairs = min(2, max(1, d_cnt // 3))
+    merged_flags = [False] * (d_cnt - 1)
+    picks = torch.randperm(d_cnt - 1, device="cpu").tolist()
+    chosen = []
+    for idx in picks:
+        if len(chosen) >= pairs:
+            break
+        left_ok = idx == 0 or not merged_flags[idx - 1]
+        right_ok = idx + 1 >= len(merged_flags) or not merged_flags[idx + 1]
+        if left_ok and right_ok and not merged_flags[idx]:
+            merged_flags[idx] = True
+            chosen.append(idx)
+    if not chosen:
+        return p
+    q = copy.copy(p)
+    q.page_block_mask = None
+    q.order_block_mask = None
+    q.states = None
+    q.regions = None
+    q.line_doc = p.line_doc.clone()
+    q.line_pos = p.line_pos.clone()
+    q.orig_line_page = p.line_page
+    q.line_page = p.line_page.clone()
+    q.start = p.start.clone()
+    has_reg_doc = getattr(p, "region_doc", None) is not None and getattr(p, "region_pages", None) is not None
+    if has_reg_doc:
+        q.region_doc = p.region_doc.clone()
+        q.region_pages = p.region_pages.clone()
+    if getattr(p, "order_places", None) is not None:
+        q.order_places = p.order_places.clone()
+    q.region_start = p.region_start.clone() if getattr(p, "region_start", None) is not None else None
+    w = copy.copy(p.w)
+    w.start = p.w.start.clone()
+    w.region_start = p.w.region_start.clone() if getattr(p.w, "region_start", None) is not None else None
+    q.w = w
+
+    merged_pairs = []
+    for d in sorted(chosen):
+        a, b = d, d + 1
+        m_a = q.line_doc == a
+        m_b = q.line_doc == b
+        if not (m_a.any() and m_b.any()):
+            continue
+        merged_pairs.append((a, b))
+        len_a = int(m_a.sum().item())
+        max_pg_a = int(q.line_page[m_a].max().item()) + 1
+        q.line_pos[m_b] = q.line_pos[m_b] + len_a
+        q.line_page[m_b] = q.line_page[m_b] + max_pg_a
+        q.line_doc[m_b] = a
+        first_b = int(torch.nonzero(m_b, as_tuple=False)[0].item())
+        q.start[first_b] = 1
+        if float(w.start[first_b]) == 0.0:
+            pos_w = float(w.start[m_b].mean().clamp(min=1e-4))
+            w.start[first_b] = pos_w
+        if has_reg_doc:
+            rm_a = q.region_doc == a
+            rm_b = q.region_doc == b
+            if rm_a.any() and rm_b.any():
+                if getattr(q, "order_places", None) is not None:
+                    base_place = int(q.order_places[rm_a].max().item()) + 1
+                    q.order_places[rm_b] = q.order_places[rm_b] + base_place
+                q.region_pages[rm_b] = torch.where(q.region_pages[rm_b] >= 0, q.region_pages[rm_b] + max_pg_a, q.region_pages[rm_b])
+                q.region_doc[rm_b] = a
+                if q.region_start is not None:
+                    rb_valid = rm_b & q.region_valid
+                    if rb_valid.any():
+                        first_rb = int(torch.nonzero(rb_valid, as_tuple=False)[0].item())
+                        q.region_start[first_rb] = 1
+                        if w.region_start is not None and float(w.region_start[first_rb]) == 0.0:
+                            w.region_start[first_rb] = float(w.region_start[rb_valid].mean().clamp(min=1e-4))
+
+    if has_reg_doc and getattr(p, "seen", None) is not None and getattr(p, "region_valid", None) is not None and p.region_valid.shape[0] > 0:
+        count = p.seen.shape[0]
+        rv = q.region_valid.view(count, BLOCK)
+        owner = q.region_doc.view(count, BLOCK)[:, 0]
+        same_prev = torch.zeros(count, dtype=torch.bool, device=rv.device)
+        same_prev[1:] = owner[1:] == owner[:-1]
+        same_next = torch.zeros(count, dtype=torch.bool, device=rv.device)
+        same_next[:-1] = owner[:-1] == owner[1:]
+        prev_rv = torch.cat([rv.new_zeros(1, BLOCK), rv[:-1]], dim=0) & same_prev[:, None]
+        next_rv = torch.cat([rv[1:], rv.new_zeros(1, BLOCK)], dim=0) & same_next[:, None]
+        q.seen = torch.cat([prev_rv, rv, next_rv], dim=1)
+
+    if merged_pairs and getattr(p, "template_layout", None) is not None:
+        at_old, valid_old, flat_old = p.template_layout
+        row_lists = [at_old[r][valid_old[r]] for r in range(min(p.k, at_old.shape[0]))]
+        merged_b = set()
+        for a, b in merged_pairs:
+            if b < len(row_lists):
+                row_lists[a] = torch.cat([row_lists[a], row_lists[b]], dim=0)
+                merged_b.add(b)
+        kept_rows = [row_lists[r] for r in range(len(row_lists)) if r not in merged_b and row_lists[r].numel() > 0]
+        if kept_rows:
+            max_w = max(int(r.numel()) for r in kept_rows)
+            new_at = at_old.new_zeros(len(kept_rows), max_w)
+            new_valid = valid_old.new_zeros(len(kept_rows), max_w)
+            for r_idx, vals in enumerate(kept_rows):
+                new_at[r_idx, :vals.numel()] = vals
+                new_valid[r_idx, :vals.numel()] = True
+            new_flat = torch.nonzero(new_valid.reshape(-1), as_tuple=False).squeeze(-1).to(flat_old.dtype)
+            q.template_layout = (new_at, new_valid, new_flat)
+    return q
 
 
 def region_role_loss(logits, p):
@@ -1456,15 +2106,20 @@ def region_role_loss(logits, p):
         reg_free.scatter_reduce_(0, p.line_region.long(), p.free[p.region_lines].int(), reduce="amax", include_self=False)
         unmarked_log = torch.logsumexp(log[:, list(UNMARKED)], dim=-1) + TEXT_PULL * log[:, UNMARKED[0]]
         held = torch.where(reg_free > 0, unmarked_log, log.gather(1, g[:, None])[:, 0])
+        not_free = reg_free == 0
     else:
         held = log.gather(1, g[:, None])[:, 0]
-    return -(held * p.w.goes_on * valid.float()).sum()
+        not_free = torch.ones(g.shape[0], dtype=torch.bool, device=logits.device)
+    reg_focus = torch.ones_like(held)
+    reg_focus = torch.where(not_free & ((g == 2) | (g == 4) | (g == 10)), 1.2, reg_focus)
+    reg_focus = torch.where(not_free & ((g == 5) | (g == 7) | (g == 15)), 1.35, reg_focus)
+    reg_focus = torch.where(not_free & ((g == HEADING) | (g == 12) | (g == 16)), 1.7, reg_focus)
+    return -(held * p.w.goes_on * valid.float() * reg_focus).sum()
 
 
-def tree_loss(name, p, s, g, parent, sibling, sibling_from, gap, upper):
+def tree_loss(name, p, s, g, parent, sibling, sibling_from, gap, upper, depth=None, partial=None):
     """A batch of trees' losses, each the sum over its trees of their means over the nodes their gold answers (-100
-    none): each node's parent, its gap, and its left sibling, one of the nodes from `sibling_from` to `sibling` (the
-    one where they are the same)."""
+    none): each node's parent, its gap, its left sibling (one of `sibling_from..=sibling`), and optional auxiliary depth."""
     mean = lambda loss, known: (loss / known.sum(-1, keepdim=True).clamp(min=1)).sum()
     ce = lambda f, gold, **kw: F.cross_entropy(f.flatten(0, 1), gold.flatten(), ignore_index=-100, reduction="none", **kw).view_as(gold)
     known = sibling != -100
@@ -1472,8 +2127,19 @@ def tree_loss(name, p, s, g, parent, sibling, sibling_from, gap, upper):
     cols = torch.arange(log.shape[-1], device=log.device)
     among = ((cols >= sibling_from[..., None]) & (cols <= sibling[..., None])) | ~known[..., None]
     left = torch.where(known, -torch.logsumexp(log.masked_fill(~among, float("-inf")), dim=-1), 0.0)
-    return {f"{name}_parent": mean(ce(p.float().masked_fill(upper, -1e4), parent), parent != -100),
-            f"{name}_gap": mean(ce(g.float(), gap, label_smoothing=0.01), gap != -100), f"{name}_sibling": mean(left, known)}
+    out = {f"{name}_parent": mean(ce(p.float().masked_fill(upper, -1e4), parent), parent != -100),
+           f"{name}_gap": mean(ce(g.float(), gap, label_smoothing=0.01), gap != -100), f"{name}_sibling": mean(left, known)}
+    if depth is not None:
+        idx = torch.arange(parent.shape[-1], device=parent.device)
+        p_known = parent != -100
+        par = parent.clamp(min=0)
+        is_child = p_known & (parent < idx)
+        gold_d = torch.zeros_like(parent)
+        for _ in range(7):
+            gold_d = torch.where(is_child, (gold_d.gather(-1, par) + 1).clamp(max=7), 0)
+        valid_d = p_known if partial is None else (p_known & (~partial[:, None]))
+        out[f"{name}_depth"] = 0.4 * mean(ce(depth.float(), torch.where(valid_d, gold_d, -100)), valid_d)
+    return out
 
 
 def distill_loss(student_out, teacher_out, p, temp=2.0):
@@ -1503,7 +2169,13 @@ def distill_loss(student_out, teacher_out, p, temp=2.0):
         total = total + 0.5 * (F.binary_cross_entropy_with_logits(student_out["speaker"].float(), torch.sigmoid(teacher_out["speaker"].detach().float()), reduction="none") * p.w.speaker * (p.speaker >= 0).float()).sum()
     for name in ("heading", "body"):
         if name in student_out and name in teacher_out:
-            for t, (sp, ss, sg), (tp, ts, tg) in zip(getattr(p, name), student_out[name], teacher_out[name]):
+            for (t, s_tup), (_, t_tup) in zip(student_out[name], teacher_out[name]):
+                if s_tup is None or t_tup is None:
+                    continue
+                if s_tup[0].shape[:2] != t_tup[0].shape[:2]:
+                    continue
+                sp, ss, sg = s_tup[:3]
+                tp, ts, tg = t_tup[:3]
                 later = upper(t.valid.shape[1], t.valid.device)
                 known_p = (t.parent != -100).float()
                 known_s = (t.sibling != -100).float()
@@ -1515,38 +2187,51 @@ def distill_loss(student_out, teacher_out, p, temp=2.0):
     return 0.5 * total
 
 
-def losses(out, p):
+def losses(out, p, model=None):
     """Each head's loss over the pack: the sum over its documents of each one's mean."""
     heads, parts = out["heads"], {}
     if "role" in heads:
-        parts["role"] = role_loss(out["role"], p.role, p.free, p.w.role)
+        neg_mask = official_missing_mask(p)
+        unary = role_loss(out["role"], p.role, p.free, p.w.role, neg_mask=neg_mask)
+        if model is not None and getattr(model.detect, "role_crf", None) is not None:
+            crf = crf_role_loss(out["role"], p.role, p.free, p.w.role, p.line_page, p.line_doc,
+                                model.detect.role_crf, model.detect.role_crf_start, neg_mask=neg_mask)
+            parts["role"] = 0.5 * unary + 0.5 * crf
+        else:
+            parts["role"] = unary
     for column, name in enumerate(("marked", "start")):
         if name in heads:
-            parts[name] = two_way(out["flags"][:, column], getattr(p, name), getattr(p.w, name), START_WEIGHT[0] if name == "start" else 1.0)
-    if "table_col" in out:
-        parts["table_col"] = 0.5 * (F.cross_entropy(out["table_col"], p.table_col, ignore_index=-100, reduction="none") * p.w.table_col).sum()
+            w_flag = START_WEIGHT[0] if name == "start" else 1.2
+            parts[name] = two_way(out["flags"][:, column], getattr(p, name), getattr(p.w, name), w_flag)
+    if "table_col" in out and not DROP_TABLE_COL[0]:
+        parts["table_col"] = 1.5 * (F.cross_entropy(out["table_col"], p.table_col, ignore_index=-100, reduction="none") * p.w.table_col).sum()
     if "speaker" in out:
-        parts["speaker"] = 0.5 * two_way(out["speaker"], p.speaker, p.w.speaker, 6.0)
+        parts["speaker"] = 1.5 * two_way(out["speaker"], p.speaker, p.w.speaker, 6.0)
     for name in ("successor", "predecessor"):
         if name in heads:
             if f"flat_{name}" in out:
                 lp_i, _, successor_pair, predecessor_pair = flat_pairs(p)
-                parts[name] = row_loss(out[f"flat_{name}"], lp_i, successor_pair if name == "successor" else predecessor_pair, getattr(p.w, name))
+                parts[name] = 1.25 * row_loss(out[f"flat_{name}"], lp_i, successor_pair if name == "successor" else predecessor_pair, getattr(p.w, name))
             else:
-                parts[name] = sum(link_loss(f[name], getattr(batch, name), getattr(batch, f"w_{name}")) for batch, f in out["links"])
+                parts[name] = 1.25 * sum(link_loss(f[name], getattr(batch, name), getattr(batch, f"w_{name}")) for batch, f in out["links"])
     for name in PAIRS.keys() & heads:
-        parts[name] = row_loss(out[name], p.pair_i, getattr(p, f"{name}_pair"), getattr(p.w, name))
+        w_pair = 2.2 if name == "goes_on" else 1.0
+        parts[name] = w_pair * row_loss(out[name], p.pair_i, getattr(p, f"{name}_pair"), getattr(p.w, name))
     if "region_role" in out:
-        parts["region_role"] = 0.5 * region_role_loss(out["region_role"], p)
+        parts["region_role"] = 0.85 * region_role_loss(out["region_role"], p)
     if "region_start" in out and getattr(p, "region_start", None) is not None:
-        parts["region_start"] = 0.5 * two_way(out["region_start"], p.region_start, p.w.region_start, 4.0)
+        parts["region_start"] = 1.5 * two_way(out["region_start"], p.region_start, p.w.region_start, 4.0)
     if "region_doc_kind" in out and getattr(p, "region_doc_kind", None) is not None:
-        parts["region_doc_kind"] = 0.5 * (F.cross_entropy(out["region_doc_kind"], p.region_doc_kind, ignore_index=-100, reduction="none") * p.w.region_doc_kind).sum()
+        parts["region_doc_kind"] = 1.5 * (F.cross_entropy(out["region_doc_kind"], p.region_doc_kind, ignore_index=-100, reduction="none") * p.w.region_doc_kind).sum()
     for name in ("heading", "body"):
         if name in heads:
-            for t, scores in zip(getattr(p, name), out[name]):
-                for key, value in tree_loss(name, *scores, t.parent, t.sibling, t.sibling_from, t.gap, upper(t.valid.shape[1], t.valid.device)).items():
-                    parts[key] = parts[key] + value if key in parts else value
+            w_tree = 1.65 if name == "heading" else 1.2
+            for t, scores in out[name]:
+                if scores is None:
+                    continue
+                depth = scores[3] if len(scores) > 3 else None
+                for key, value in tree_loss(name, *scores[:3], t.parent, t.sibling, t.sibling_from, t.gap, upper(t.valid.shape[1], t.valid.device), depth=depth, partial=t.partial).items():
+                    parts[key] = parts[key] + w_tree * value if key in parts else w_tree * value
     return parts
 
 
@@ -1637,8 +2322,8 @@ def evaluate(model, packs, heads):
                 tally.count("doc_kind", out["region_doc_kind"].argmax(1), p.region_doc_kind)
             for name in ("heading", "body"):
                 if name in out:
-                    for t, scores in zip(getattr(p, name), out[name]):
-                        count_tree(tally, name, *scores, t)
+                    for t, scores in out[name]:
+                        count_tree(tally, name, *scores[:3], t)
     counts = tally.read()
     report = {name: (right / max(total, 1), int(total)) for name, (right, total) in counts.items()
               if not name.startswith(("openings", "spk_", "rstart_"))}
@@ -1659,6 +2344,8 @@ def train_mode(model, trained):
     model.train()
     for stage in set(STAGES) - trained:
         getattr(model, stage).eval()
+    if model.pages is not None and "templates" not in trained:
+        model.pages.eval()
 
 
 def local_memory(release=False):
@@ -1689,7 +2376,7 @@ def preflight(model, p, heads, capacity, limit=0.85, teacher=None):
     held, started = torch.cuda.memory_allocated(), time.time()
     with autocast():
         out = run(model, p, heads)
-        parts = losses(out, p)
+        parts = losses(out, p, model)
         if teacher is not None:
             with torch.no_grad():
                 t_out = run(teacher, p, heads)
@@ -1704,25 +2391,29 @@ def preflight(model, p, heads, capacity, limit=0.85, teacher=None):
     print(f"  preflight {p.k} documents ({', '.join(f'{v} {k}' for k, v in p.size.items())}): peak {peak / capacity:.0%} of the device, {time.time() - started:.2f}s; "
           f"stack {stack} bytes a thread, {free / 2**30:.2f} GiB free, {torch.cuda.mem_get_info()[0] / 2**30:.2f} after its release", flush=True)
     if peak > limit * capacity:
-        raise SystemExit(f"preflight: a step takes {peak / capacity:.0%} of the device's memory, over {limit:.0%}")
+        raise torch.OutOfMemoryError(f"preflight: a step takes {peak / capacity:.0%} of the device's memory, over {limit:.0%}")
     return peak - held
 
 BEGAN = time.time()  # the process's start, for the start-up's own time (`main`)
 BUDGET = [0]  # the device memory this fit may use, in bytes (set in `main`, read by `build`)
 
 
-def build(model, packs, heads, trained, extra=None, teacher=None):
+def build(model, packs, heads, trained, extra=None, teacher=None, max_resident_gb=-1.0, max_body_nodes=0):
     """The packs placed: the heaviest first (by lines, regions, body nodes and line pairs), each one's step tried
     (`preflight`) unless `extra` (the heaviest step's own memory) is given; the fixed stages' outputs kept in each
     (`keep_states`); each held on the device while it holds it beside the heaviest step, else its file mapped (copied in
     through `Prefetch`'s staging each step). The packs, and the heaviest step's memory."""
     heavy = []
     for key in ("lines", "regions", "body nodes", "line pairs") if extra is None else ():
-        heavy += [i for i in sorted(range(len(packs)), key=lambda i: packs[i].size[key], reverse=True)[:2] if i not in heavy]
+        cands = [i for i in range(len(packs)) if key != "body nodes" or max_body_nodes <= 0 or all(t.valid.numel() <= max_body_nodes for t in (getattr(packs[i], "body", None) or ()))]
+        heavy += [i for i in sorted(cands, key=lambda i: packs[i].size[key], reverse=True)[:2] if i not in heavy]
     capacity = BUDGET[0] if DEVICE == "cuda" else 0
     fixed = None if trained & {"detect", "templates"} else "lines" if "order" in trained else "regions"
     placed, extra, largest = [None] * len(packs), extra or 0, 0
     for i in heavy + [i for i in range(len(packs)) if i not in heavy]:
+        if max_resident_gb >= 0.0 and capacity and i not in heavy and torch.cuda.memory_allocated() >= max_resident_gb * (2**30) and not fixed:
+            placed[i] = packs[i]
+            continue
         before = torch.cuda.memory_allocated() if capacity else 0
         p = moved(packs[i], DEVICE)
         p.resident = True
@@ -1738,9 +2429,13 @@ def build(model, packs, heads, trained, extra=None, teacher=None):
                 extra = max(extra, preflight(model, p, heads, capacity, teacher=teacher))
             except torch.OutOfMemoryError:
                 print(f"  preflight {p.k} documents: OOM, skipping preflight", flush=True)
+                extra = max(extra, int(0.45 * capacity))
+                p = moved(p, "cpu") if fixed else packs[i]
+                p.resident = False
             torch.cuda.empty_cache()
-        # To 85% of the budget: a step past its preflight's measure leaves the allocator room.
-        if capacity and torch.cuda.memory_allocated() + extra + 2 * largest > 0.85 * capacity:
+        # To 85% of the budget (and `--max-resident-gb` where set): a step past its preflight's measure leaves the allocator room.
+        over_res = max_resident_gb >= 0.0 and torch.cuda.memory_allocated() > max_resident_gb * (2**30)
+        if capacity and p.resident and (over_res or torch.cuda.memory_allocated() + extra + 2 * largest > 0.85 * capacity):
             p = moved(p, "cpu") if fixed else packs[i]
             p.resident = False
         placed[i] = p
@@ -1774,6 +2469,8 @@ def compiled(model, flex=True, cudagraphs=False):
             # boundaries a step, not one a layer, and the norms and residuals fused across the layers' joins.
             for stage in (model.detect, model.templates, model.order, model.headings, model.bodies):
                 stage.compile(dynamic=True)
+            if model.pages is not None:
+                model.pages.compile(dynamic=True)
         else:
             for module in model.modules():
                 if isinstance(module, Layer):
@@ -1798,9 +2495,18 @@ def main():
     parser.add_argument("--text", default=None)
     parser.add_argument("--ffn-mult", type=int, default=None)
     parser.add_argument("--line-block", type=int, default=None)
+    parser.add_argument("--detect-pre-layers", type=int, default=None)
+    parser.add_argument("--detect-post-layers", type=int, default=None)
     parser.add_argument("--template-layers", type=int, default=None)
+    parser.add_argument("--tok-seq-dim", type=int, default=None)
+    parser.add_argument("--page-layers", type=int, default=None)
+    parser.add_argument("--order-doc-ctx", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--order-global-layers", type=int, default=None)
+    parser.add_argument("--order-geom", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--order-layers", type=int, default=None)  # Order transformer depth (default: 2 for <=128, else 3)
+    parser.add_argument("--order-width", type=int, default=None)
     parser.add_argument("--order-link-dim", type=int, default=None)
+    parser.add_argument("--role-crf", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--tree-width", type=int, default=None)
     parser.add_argument("--tree-layers", type=int, default=None)
     parser.add_argument("--tree-link-dim", type=int, default=None)
@@ -1848,13 +2554,24 @@ def main():
     parser.add_argument("--select", type=float, default=1.0)
     # The share of the device's memory this fit may take, so screening fits can share the one device side by side.
     parser.add_argument("--memory-share", type=float, default=1.0)
+    parser.add_argument("--max-resident-gb", type=float, default=-1.0)
+    parser.add_argument("--max-body-nodes", type=int, default=0)
     parser.add_argument("--compile", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--log-steps", action="store_true")  # each step's documents, sizes and time, the device waited for
     parser.add_argument("--profile", type=int, default=0)  # torch.profiler over this many steps after the first five, OUT/profile.json
     parser.add_argument("--sync-debug", action="store_true")  # each wait on the device warned of, over the first three steps
     parser.add_argument("--start-weight", type=float, default=3.0)
+    parser.add_argument("--region-noise", type=float, default=0.0)
+    parser.add_argument("--drop-table-col", action="store_true")
+    parser.add_argument("--mask-official-negatives", action="store_true")
+    parser.add_argument("--stitch-prob", type=float, default=0.0)
     args = parser.parse_args()
     START_WEIGHT[0] = args.start_weight
+    REGION_NOISE[0] = args.region_noise
+    DROP_TABLE_COL[0] = args.drop_table_col
+    MASK_OFFICIAL_NEGATIVES[0] = args.mask_official_negatives
+    STITCH_PROB[0] = args.stitch_prob
+    MAX_BODY_NODES[0] = args.max_body_nodes
     manifest = json.load(open(os.path.join(args.packs, "manifest.json"), encoding="utf-8"))
     plan, buckets = manifest["plan"], manifest["buckets"]
     if args.epochs is not None:
@@ -1889,6 +2606,8 @@ def main():
     text_dir = args.text or manifest["text"]
     ffn_mult = args.ffn_mult if args.ffn_mult is not None else (start.get("ffn_mult", 4) if start else 4)
     line_block = args.line_block if args.line_block is not None else (start.get("line_block", LINE_BLOCK) if start else LINE_BLOCK)
+    detect_pre_layers = args.detect_pre_layers if args.detect_pre_layers is not None else (start.get("detect_pre_layers", 1) if start else 1)
+    detect_post_layers = args.detect_post_layers if args.detect_post_layers is not None else (start.get("detect_post_layers", 1) if start else 1)
     template_layers = args.template_layers if args.template_layers is not None else (start.get("template_layers", 2) if start else 2)
     if args.order_layers is None:
         args.order_layers = start.get("order_layers", 2 if args.width <= 128 else 3) if start else (2 if args.width <= 128 else 3)
@@ -1896,10 +2615,21 @@ def main():
     tree_d = args.tree_width if args.tree_width is not None else (start.get("tree_d") if start else None)
     tree_layers = args.tree_layers if args.tree_layers is not None else (start.get("tree_layers", 3) if start else 3)
     tree_link_dim = args.tree_link_dim if args.tree_link_dim is not None else (start.get("tree_link_dim") if start else None)
+    tok_seq_dim = args.tok_seq_dim if args.tok_seq_dim is not None else (start.get("tok_seq_dim", 0) if start else 64)
+    page_layers = args.page_layers if args.page_layers is not None else (start.get("page_layers", 0) if start else 2)
+    order_doc_ctx = args.order_doc_ctx if args.order_doc_ctx is not None else (start.get("order_doc_ctx", False) if start else True)
+    order_global_layers = args.order_global_layers if args.order_global_layers is not None else (start.get("order_global_layers", 0) if start else 2)
+    order_geom = args.order_geom if args.order_geom is not None else (start.get("order_geom", False) if start else True)
+    order_d = args.order_width if args.order_width is not None else (start.get("order_d", args.width) if start else None)
+    has_role_crf = args.role_crf if args.role_crf is not None else (start.get("has_role_crf", False) if start else True)
     model = DocParser(manifest["width"], text_dir, args.width, row_width, order_layers=args.order_layers,
                       ffn_mult=ffn_mult, line_block=line_block, template_layers=template_layers,
                       order_link_dim=order_link_dim, tree_d=tree_d, tree_layers=tree_layers,
-                      tree_link_dim=tree_link_dim).to(DEVICE)
+                      tree_link_dim=tree_link_dim, detect_pre_layers=detect_pre_layers,
+                      detect_post_layers=detect_post_layers,
+                      tok_seq_dim=tok_seq_dim, page_layers=page_layers, order_doc_ctx=order_doc_ctx,
+                      order_global_layers=order_global_layers, order_geom=order_geom,
+                      order_d=order_d, has_role_crf=has_role_crf).to(DEVICE)
     if start:
         own = model.state_dict()
         kept = {k: v for k, v in start["model"].items() if k in own and own[k].shape == v.shape and not (args.reset and k.split(".")[0] in trained)}
@@ -1908,6 +2638,8 @@ def main():
         print(f"started from {args.init}: {len(kept)} tensors kept, {len(fresh)} new: {sorted({'.'.join(k.split('.')[:2]) for k in fresh})[:12]}", flush=True)
     for stage in set(STAGES) - trained:
         getattr(model, stage).requires_grad_(False)
+    if model.pages is not None and "templates" not in trained:
+        model.pages.requires_grad_(False)
     teacher = None
     if args.distill:
         teacher_saved = torch.load(args.distill, map_location="cpu", weights_only=False)
@@ -1922,8 +2654,9 @@ def main():
                 if isinstance(module, Layer):
                     module.compile(dynamic=True)
     train_mode(model, trained)
-    train, extra = build(model, train, heads, trained, teacher=teacher)
-    dev, _ = build(model, dev, heads, trained, extra)
+    train, extra = build(model, train, heads, trained, teacher=teacher,
+                         max_resident_gb=args.max_resident_gb, max_body_nodes=args.max_body_nodes)
+    dev, _ = build(model, dev, heads, trained, extra, max_resident_gb=args.max_resident_gb)
     # The packs never go away: the collector leaves them out of its passes over the steps' objects.
     gc.collect()
     gc.freeze()
@@ -2022,7 +2755,7 @@ def main():
     last_loss = torch.full((len(train),), float("inf"), device=DEVICE)
     def step_fn(m, q, h):
         out = run(m, q, h)
-        parts = losses(out, q)
+        parts = losses(out, q, m)
         if teacher is not None:
             with torch.no_grad():
                 t_out = run(teacher, q, h)
@@ -2058,6 +2791,8 @@ def main():
                 began = time.perf_counter()
             q = fetch.take(pending)
             pending = None
+            if STITCH_PROB[0] > 0.0 and "detect" in trained:
+                q = stitch_pack(q, STITCH_PROB[0])
             # The pack's block masks made before the step, outside its graph (kept on the pack): made inside, a CUDA
             # graph's capture would hold them as allocations that are not its outputs.
             if "attention" in FLEX:
@@ -2139,6 +2874,8 @@ def main():
             if all(p.resident for p in train + dev):
                 for stage in ("detect", "templates"):
                     getattr(model, stage).requires_grad_(False)
+                if model.pages is not None:
+                    model.pages.requires_grad_(False)
                 trained -= {"detect", "templates"}
                 heads -= LINES
                 for p in train + dev:
@@ -2172,17 +2909,21 @@ def main():
                      for k, v in kept_model.state_dict().items()}
             saving = [t for t in saving if t.is_alive()]
             saving.append(threading.Thread(target=torch.save, args=({"model": state, "width": args.width,
+                                           "detect_pre_layers": detect_pre_layers, "detect_post_layers": detect_post_layers,
                                            "order_layers": args.order_layers, "ffn_mult": ffn_mult, "line_block": line_block,
                                            "template_layers": template_layers, "order_link_dim": order_link_dim,
                                            "tree_d": tree_d, "tree_layers": tree_layers, "tree_link_dim": tree_link_dim,
+                                           "tok_seq_dim": tok_seq_dim, "page_layers": page_layers, "order_doc_ctx": order_doc_ctx,
+                                           "order_global_layers": order_global_layers, "order_geom": order_geom,
+                                           "order_d": model.order_d, "has_role_crf": model.has_role_crf,
                                            "text_parts": model.text_parts, "row_width": row_width, "epoch": epoch + 1}, os.path.join(args.out, "docparser.pt"))))
             for t in saving[:-1]:
                 t.join()
             saving[-1].start()
         else:
             since += 1
-            if since == 3:
-                print(f"  no gain in three epochs; best {best:.4f}", flush=True)
+            if since >= 6 and (args.schedule != "wsd" or step >= fall):
+                print(f"  no gain in {since} epochs; best {best:.4f}", flush=True)
                 break
     for t in saving:
         t.join()
@@ -2340,7 +3081,7 @@ def export(argv):
 
     accounted = set()
     for name, mod in model.named_modules():
-        if name == "text" or name.startswith("text."):
+        if name == "text" or name.startswith("text.") or name.endswith(".depth_head"):
             continue
         if isinstance(mod, nn.Linear):
             w = mod.weight.detach().cpu().numpy().astype(np.float32)
@@ -2366,8 +3107,19 @@ def export(argv):
             tensors[f"{name}.w"] = mod.weight.detach().cpu().numpy().astype("<f4")
             accounted.add(f"{name}.weight")
 
+    if model.detect.tok_seq is not None:
+        for attr in ("conv3_w", "conv3_b", "conv5_w", "conv5_b"):
+            tname = f"detect.tok_seq.{attr}"
+            tensors[tname] = getattr(model.detect.tok_seq, attr).detach().cpu().numpy().astype("<f4")
+            accounted.add(tname)
+    if model.detect.role_crf is not None:
+        for attr in ("role_crf", "role_crf_start"):
+            tname = f"detect.{attr}"
+            tensors[tname] = getattr(model.detect, attr).detach().cpu().numpy().astype("<f4")
+            accounted.add(tname)
+
     tree_meta_suffixes = (".levels.weight", ".grammar_rel.weight", ".geom_rel.weight", ".pref_rel.weight",
-                          ".dist_rel.weight", ".same", ".cont_scale", ".far")
+                          ".dist_rel.weight", ".same", ".cont_scale", ".far", ".depth_head.weight", ".depth_head.bias")
     for pname, _ in model.named_parameters():
         if pname not in accounted and not pname.endswith(tree_meta_suffixes):
             raise RuntimeError(f"unexported parameter: {pname}")
@@ -2378,6 +3130,13 @@ def export(argv):
         "width": int(width - CONTEXT),
         "text_dim": int(model.text.dim),
         "text_parts": int(model.text_parts),
+        "tok_seq_dim": int(model.tok_seq_dim),
+        "page_layers": int(model.page_layers),
+        "order_doc_ctx": bool(model.order_doc_ctx),
+        "order_global_layers": int(model.order_global_layers),
+        "order_geom": bool(model.order_geom),
+        "order_d": int(model.order_d),
+        "has_role_crf": bool(model.detect.role_crf is not None),
         "d": int(d),
         "row_width": int(model.templates.row_width),
         "classes": CLASSES,
@@ -2386,7 +3145,9 @@ def export(argv):
         "doc_kinds": list(DOC_KINDS),
         "line_window": LINE_WINDOW[0],
         "order_window": ORDER_WINDOW[0],
-        "line_block": int(model.detect.pre.block),
+        "line_block": int(model.detect.pre[0].block if isinstance(model.detect.pre, nn.ModuleList) else model.detect.pre.block),
+        "detect_pre_layers": len(model.detect.pre) if isinstance(model.detect.pre, nn.ModuleList) else 1,
+        "detect_post_layers": len(model.detect.post) if isinstance(model.detect.post, nn.ModuleList) else 1,
         "order_block": BLOCK,
         "link_dim": int(model.detect.successor.link_dim),
         "order_layers": len(model.order.encoder),
@@ -2395,7 +3156,7 @@ def export(argv):
         "tree_d": int(model.headings.layers[0].norm1.normalized_shape[0]),
         "tree_layers": len(model.headings.layers),
         "tree_link_dim": int(model.headings.parent.link_dim),
-        "ffn_mult": int(model.detect.pre.feed[0].out_features // d),
+        "ffn_mult": int((model.detect.pre[0] if isinstance(model.detect.pre, nn.ModuleList) else model.detect.pre).feed[0].out_features // d),
         "normalize": bool(model.text.normalize),
         "vocab_size": len(keep_ids),
         "unknown": 1,

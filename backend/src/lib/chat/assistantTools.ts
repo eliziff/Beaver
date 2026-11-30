@@ -119,13 +119,12 @@ import type { ResearchOperationContext } from "../researchProvenance";
 import type { AuditStore } from "../audit";
 import type { AssistantEvent, ReadSubagentAssignment } from "./assistantEvents";
 import { safeErrorMessage } from "../safeError";
-import type { AuthoritiesUserAction } from "../authoritiesActions";
+import type { AuthoritiesUserAction } from "../authoritiesDraft";
 import type { AuthoritiesWorkspaceApplication } from "../authoritiesWorkspaceApplication";
-import { AUTHORITIES_SETTINGS_CHOICES, AUTHORITIES_TOOL_ACTIONS, AUTHORITIES_ACTION_CHOICES, authorityKinds, decodeAuthoritiesUserAction } from
-  "../authoritiesActionContract";
+import { AUTHORITIES_SETTINGS_CHOICES, AUTHORITIES_TOOL_ACTIONS, AUTHORITIES_ACTION_CHOICES, authorityKinds, decodeAuthoritiesUserAction } from "../authoritiesDraft";
 import { authoritiesProfileIds, decodeAuthoritiesDraft, type AuthoritiesDraft,
-  type AuthorityOccurrence, type AuthorityTextSpan } from "../authoritiesDomain";
-import { footnotePropositions, singleSourceFootnote } from "../authoritiesQuotations";
+  type AuthorityOccurrence, type AuthorityTextSpan } from "../authoritiesDraft";
+import { footnotePropositions, singleSourceFootnote } from "../authoritiesSources";
 import type { CourtRecordsApplication } from "../courtRecordsApplication";
 import { COURT_PROFILE_BY_ID } from "mike/shared/court-record-profiles.mjs";
 import type { FeaturePreferences } from "../userPreferences";
@@ -1500,7 +1499,7 @@ async function runDocxWorkflow(
   if (action === "link_citations") {
     // The quote verifier links each citation to its source at its pinpoint (quoteVerification/verifier.ts).
     const [{ createAuthoritiesImporter }, { linkWordCitations }] = await Promise.all([
-      import("../authoritiesImport"), import("../quoteVerification/verifier")]);
+      import("../authoritiesImport"), import("../quoteVerification/workbookOutputs")]);
     const draft = await createAuthoritiesImporter(documents).draft(scope, { kind: "document", documentId,
       version: { versionId: file.version.id, sha256: file.version.source_sha256 } });
     const linked = await linkWordCitations(draft, file.bytes, "Beaver");

@@ -31,11 +31,7 @@ export default tseslint.config(
                 {
                     paths: [
                         {
-                            name: "./authoritiesBookCore",
-                            message: "Shared Authorities source operations must stay decoupled from book-only modules.",
-                        },
-                        {
-                            name: "./authoritiesBookSources",
+                            name: "./authoritiesBook",
                             message: "Shared Authorities source operations must stay decoupled from book-only modules.",
                         },
                     ],

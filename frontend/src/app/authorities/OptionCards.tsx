@@ -1,6 +1,19 @@
 import { useId, type ChangeEvent, type ReactNode } from "react";
-import { ChevronRight } from "lucide-react";
+import { ChevronRight, Loader2 } from "lucide-react";
 import { cn } from "@/app/lib/utils";
+
+/** Work started from a step reports itself in that step, beside the control that began it,
+ *  and so does the reason it stopped. */
+export function StepProgress({ label, error, className }: { label?: string; error?: string; className?: string }) {
+  if (error) return <span role="alert"
+    className={cn("text-sm font-medium text-red-800", className)}>{error}</span>;
+  if (!label) return null;
+  return <span role="status"
+    // Like every Beaver loading placeholder, progress that ends within 150 ms never paints.
+    className={cn("beaver-loading-indicator flex items-center gap-2 text-sm font-medium text-gray-700", className)}>
+    <Loader2 className="size-4 shrink-0 text-accent-700 motion-safe:animate-spin" aria-hidden="true" />
+    <span className="truncate" title={label}>{label}</span></span>;
+}
 
 /** The card every Authorities choice is drawn as: a control, a name and one sentence about it.
  *  The whole card is the control's label; a chosen card turns red, edged two pixels deep so its edge reads whole at

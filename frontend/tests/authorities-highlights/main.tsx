@@ -34,7 +34,7 @@ const initial:AuthoritiesProduct={id:'browser-test',kind:'authorities',title:'Br
     outputMode:'book',insertIntoDocument:false,settings:{profileId:'general',sourceMode:'automatic',tabStyle:'numeric',tableOrder:'first-reference',
       tableDelivery:'native-append',tableLocation:'pages',passageMarking:'margin',scannedPdfPolicy:'page-margin',missingSourcePolicy:'placeholder'},
     cover:{courtFileNumber:'',partyGroups:[],applicationUnder:'',title:''},bookParts:{cover:null,index:null},
-    ledger:null,units:[],occurrences:{},discrepancyDecisions:{},authorityOrder:['text','scan'],
+    units:[],occurrences:{},discrepancyDecisions:{},authorityOrder:['text','scan'],
     bindings:Object.fromEntries(Object.entries(files).map(([role,bytes])=>[role,{kind:'local-file',handleId:role,
       lastSeen:{name:`${role}.pdf`,size:bytes.length,modified:1,sha256:hashes[role]}}])),
     authorities:Object.fromEntries(['text','scan'].map(id=>[id,{id,key:id,kind:'case',citation:id==='text'?'2024 SCC 1':'2024 SCC 2',
@@ -58,8 +58,8 @@ function App() {
   const host={readSource:async(_product:AuthoritiesProduct,role:string)=>new Blob([files[role].slice().buffer],{type:'application/pdf'}),
     prepareAnnotations:async(value:AuthoritiesProduct,authorityId:string,bindingRole:string)=>
       (await post('prepare',{product:value,authorityId,bindingRole,bytes:base64(files[bindingRole])})).json(),
-    act:async(_id:string,revision:number,action:unknown)=>
-      (await post('save',{product,revision,action})).json(),
+    act:async(_id:string,action:unknown)=>
+      (await post('save',{product,revision:product.revision,action})).json(),
   } as unknown as AuthoritiesHost;
   Object.assign(window,{annotationTestProduct:product,annotationTestReviewError:setError});
   async function build() {

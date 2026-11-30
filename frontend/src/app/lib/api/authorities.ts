@@ -61,7 +61,7 @@ export const buildAuthorities = async (id: string, signal?: AbortSignal, progres
 
 export const prepareAuthoritiesAnnotations = (id: string, authorityId: string, bindingRole: string,
   sourceSha256: string, signal?: AbortSignal, passageMarking?: AuthoritiesBuildSettings["passageMarking"]) =>
-  apiRequest<import("@/app/authorities/annotationPreparation").AnnotationPreparation>(
+  apiRequest<import("../../../../../shared/pdf-annotations.mjs").AnnotationPreparation>(
     `/authorities/${segment(id)}/annotations`,
     { ...mutationInit("POST", { authorityId, bindingRole, sourceSha256, passageMarking }), signal });
 /** The book's cover and first index page, drawn with `actions` applied to the saved draft, or to a draft never saved

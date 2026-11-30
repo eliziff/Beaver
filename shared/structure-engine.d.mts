@@ -8,5 +8,4 @@ export function abandonable<T>(pending: Promise<T>, signal?: AbortSignal): Promi
 export function structureEngineAddon(transport: StructureEngineTransport, host?: {
   toBuffer?: (bytes: Uint8Array) => Uint8Array;
   recognizePdf?: (...args: unknown[]) => Promise<unknown>;
-  cache?: unknown;
 }): Record<string, unknown>;

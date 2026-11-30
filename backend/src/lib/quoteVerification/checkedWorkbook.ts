@@ -2,8 +2,8 @@
 // what only this host can answer, and is resumed with the answers: a model's reading of the notes, the sources the
 // parts cite (an attached PDF, else a provider's text, as the quote check read it), a journal article's page and a
 // private CanLII index's decision page.
-import type { AuthoritiesDraft } from "../authoritiesDomain";
-import type { QuoteContext } from "../authoritiesQuotations";
+import type { AuthoritiesDraft } from "../authoritiesDraft";
+import type { QuoteContext } from "../authoritiesSources";
 import { journalStores } from "../legalSources/journal";
 import { indexedCaseUrl, hasCanliiIndex } from "../legalSources/canlii";
 import { checkedSources, citedSourceReader, type checkQuotes } from "../quoteCheck";

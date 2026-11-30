@@ -174,7 +174,7 @@ def packet_lines(source, pdf, directory, witness=None, parsed=None):
             raise ValueError(f"Cached packet frame was extracted {value.get('mode', 'digitalborn')}, not {mode}; use a separate output")
         return value["lines"], digest(cache)
     # Parsing is not a model call; the call timeout does not bound it.
-    lines, _, parser = extract(pdf, mode, parsed or directory, None, witness)
+    lines, _, parser = extract(pdf, source["sha256"], 900, witness, source.get("page_count"))
     atomic_json(cache, {"source_sha256": source["sha256"], "page_count": source["page_count"], "mode": mode,
                         "lines": [{k: line[k] for k in ("id", "page", "text")} for line in lines], "provenance": parser})
     return read_json(cache)["lines"], digest(cache)
@@ -284,12 +284,12 @@ def run(args, dispatch=invoke, *, report_path=None):
                 "code": {"annotate.py": digest(Path(__file__)), "boundary_data.py": digest(HERE / "boundary_data.py")},
                 "dataset_sha256": digest(args.dataset), "requests": []}
         plan["packet_extraction_sha256"] = extraction_sha
+        images = render(pdf, job / "pages", 200) if request_windows else {}
         for targets, context in request_windows:
             if prepared >= args.windows:
                 break
             schema = job / "schemas" / f"{targets[0]}-{targets[-1]}.json"
             atomic_json(schema, response_schema(targets, lines))
-            images = render(pdf, context, job / "pages", 200)
             paths = [images[p] for p in context]
             requests, answers = [], []
             roles = ["author", "blind-review"] if args.review else ["author"]

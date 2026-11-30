@@ -2,8 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { Check, ChevronLeft, ChevronRight } from "lucide-react";
 import { Button } from "@/app/components/ui/button";
-import { StepProgress } from "./StepSection";
-import { OptionCard } from "./OptionCards";
+import { OptionCard, StepProgress } from "./OptionCards";
 import type { AuthoritiesDiscrepancy, AuthoritiesDiscrepancyAction, QuotationDiff } from "./types";
 
 /** A place as a reader says it: "para 12", "s 5(2)", "p 4", its label the engine's. */

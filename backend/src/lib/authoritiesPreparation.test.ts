@@ -1,15 +1,14 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { attachAuthoritiesBookPdf, authoritiesReview, updateAuthoritiesDraft } from "./authoritiesActions";
-import { createAuthoritiesDraft, type AuthoritiesDraft } from "./authoritiesDomain";
-import type { AuthoritiesDiscrepancy } from "./authoritiesDiscrepancy";
-import { createAuthoritiesPreparation } from "./authoritiesPreparation";
-import { prepareAuthoritiesCorrection } from "./authoritiesCorrection";
-import { authorityPdfOutline, authorityPdfReading } from "./authorityPdfText";
+import { attachAuthoritiesBookPdf, authoritiesReview, updateAuthoritiesDraft } from "./authoritiesDraft";
+import { createAuthoritiesDraft, type AuthoritiesDraft } from "./authoritiesDraft";
+import type { AuthoritiesDiscrepancy } from "./authoritiesSources";
+import { authorityPdfOutline, authorityPdfReading, createAuthoritiesPreparation } from "./authoritiesBook";
+import { prepareAuthoritiesCorrection } from "./authoritiesSources";
 import type { NativeDocument } from "./structureNative";
 
-vi.mock("./authorityPdfText", () => ({ authorityPdfReading: vi.fn(), authorityPdfOutline: vi.fn(async () => []),
-  instrumentReading: (authority?: { kind: string }) => authority?.kind === "legislation" }));
-const pdfReading = vi.mocked(authorityPdfReading);
+const pdfReading = vi.fn<typeof authorityPdfReading>();
+const pdfOutline = vi.fn<typeof authorityPdfOutline>();
+const readers = { reading: pdfReading, outline: pdfOutline };
 const kept = { document: {} as NativeDocument };
 const hash = "a".repeat(64), id = "d".repeat(64);
 const binding = { kind: "local-file" as const, handleId: "source", lastSeen: {
@@ -30,7 +29,7 @@ const reviewer = async () => [finding];
 
 beforeEach(() => {
   pdfReading.mockReset().mockResolvedValue(null);
-  vi.mocked(authorityPdfOutline).mockReset().mockResolvedValue([]);
+  pdfOutline.mockReset().mockResolvedValue([]);
 });
 
 describe("shared Authorities correction preparation", () => {
@@ -116,8 +115,8 @@ describe("shared Authorities text preparation", () => {
   it.each(["highlights", "headings"] as const)("includes source headings only when %s bookmarks request them", async (bookmarks) => {
     const state = markedDraft(); state.settings.bookmarks = bookmarks;
     const outline = [{ kind: "heading" as const, level: 0, title: "Reasons", start: 0, end: 7, pageIndex: 0 }];
-    vi.mocked(authorityPdfOutline).mockResolvedValue(outline);
-    const result = await createAuthoritiesPreparation(state).prepareText("authority", { bytes: Buffer.from("pdf") });
+    pdfOutline.mockResolvedValue(outline);
+    const result = await createAuthoritiesPreparation(state, readers).prepareText("authority", { bytes: Buffer.from("pdf") });
     expect(result.outline).toEqual(bookmarks === "headings" ? outline : undefined);
   });
 
@@ -136,8 +135,6 @@ describe("shared Authorities text preparation", () => {
     // The filing's own text is read, and the citation looked for on the page it is recorded on.
     const { PDFDocument } = await import("pdf-lib"), pdf = await PDFDocument.create();
     for (const text of ["page 1", citation]) pdf.addPage([612, 792]).drawText(text, { x: 72, y: 700, size: 12 });
-    const actual = await vi.importActual<typeof import("./authorityPdfText")>("./authorityPdfText");
-    pdfReading.mockImplementationOnce(actual.authorityPdfReading);
     const result = await createAuthoritiesPreparation(state).prepareText("source", { bytes: Buffer.from(await pdf.save()) });
     expect("passageGeometry" in result && result.passageGeometry?.targets.map(({ id, locator }) => [id, locator]))
       .toEqual([["filing:cite", "2"]]);
@@ -148,8 +145,8 @@ describe("shared Authorities text preparation", () => {
     state.import = { kind: "document", bindingRole: "source", filename: "Factum.pdf", fileType: "pdf", snapshot: null };
     state.settings.finalPdf = true;
     const outline = [{ kind: "heading" as const, level: 0, title: "PART I - FACTS", start: 0, end: 14, pageIndex: 1 }];
-    vi.mocked(authorityPdfOutline).mockResolvedValueOnce(outline);
-    expect(await createAuthoritiesPreparation(state).prepareText("source", { bytes: Buffer.from("pdf") }))
+    pdfOutline.mockResolvedValueOnce(outline);
+    expect(await createAuthoritiesPreparation(state, readers).prepareText("source", { bytes: Buffer.from("pdf") }))
       .toMatchObject({ outline });
   });
 
@@ -158,7 +155,7 @@ describe("shared Authorities text preparation", () => {
     if (mode === "unmarked") state.settings.passageMarking = "none";
     if (mode === "table") state.outputMode = "table";
     if (mode === "excluded") state.authorities.case.excluded = true;
-    const plan = createAuthoritiesPreparation(state);
+    const plan = createAuthoritiesPreparation(state, readers);
     expect(plan.authoritySources).toHaveLength(1);
     expect(await plan.prepareText("authority", { bytes: Buffer.from("pdf") })).toEqual({});
     expect(pdfReading).not.toHaveBeenCalled();
@@ -168,7 +165,7 @@ describe("shared Authorities text preparation", () => {
     const state = markedDraft(), bytes = Buffer.from("exact bytes"), signal = new AbortController().signal;
     const input = { bytes, signal, ...(library ? { documentId: "doc", versionId: "version", sourceSha256: hash } : {}) };
     pdfReading.mockResolvedValueOnce(kept);
-    expect(await createAuthoritiesPreparation(state).prepareText("authority", input)).toEqual({ reading: kept });
+    expect(await createAuthoritiesPreparation(state, readers).prepareText("authority", input)).toEqual({ reading: kept });
     expect(pdfReading).toHaveBeenCalledWith(expect.objectContaining(input));
   });
 
@@ -176,7 +173,7 @@ describe("shared Authorities text preparation", () => {
     const state = markedDraft(); state.settings.passageMarking = "none";
     state.settings.scannedPdfPolicy = "cited-pages";
     pdfReading.mockResolvedValueOnce(kept);
-    expect(await createAuthoritiesPreparation(state).prepareText("authority", { bytes: Buffer.from("pdf") })).toEqual({ reading: kept });
+    expect(await createAuthoritiesPreparation(state, readers).prepareText("authority", { bytes: Buffer.from("pdf") })).toEqual({ reading: kept });
     expect(pdfReading).toHaveBeenCalledWith(expect.objectContaining({ scannedPdfPolicy: "cited-pages",
       ocrTargets: [expect.objectContaining({ locatorKind: "paragraph", locator: "19" })] }));
   });
@@ -187,7 +184,7 @@ describe("shared Authorities text preparation", () => {
       abort.abort(new Error("Preparation cancelled"));
       return kept;
     });
-    await expect(createAuthoritiesPreparation(markedDraft()).prepareText("authority", {
+    await expect(createAuthoritiesPreparation(markedDraft(), readers).prepareText("authority", {
       bytes: Buffer.from("pdf"), signal: abort.signal,
     })).rejects.toThrow("Preparation cancelled");
   });

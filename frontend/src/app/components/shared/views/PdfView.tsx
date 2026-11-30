@@ -18,12 +18,13 @@ export function PdfView({ doc, bytes, revision, ...props }: Omit<PdfCanvasProps,
     }).catch(() => { /* Detection must not prevent reading or physical page navigation. */ });
     return () => controller.abort();
   }, [key, props.pageLabels]);
-  const source = useMemo(() => !bytes && doc
-    ? createPdfDocumentSource(doc.document_id, doc.version_id, revision) : undefined,
-  [bytes, doc?.document_id, doc?.version_id, revision]);
+  const docId = doc?.document_id, versionId = doc?.version_id;
+  const source = useMemo(() => !bytes && docId
+    ? createPdfDocumentSource(docId, versionId, revision) : undefined,
+  [bytes, docId, versionId, revision]);
   // A stored document's quotations are found by the engine's reading of it.
-  const locateQuotes = useMemo(() => doc ? async (quotes: string[], signal: AbortSignal) =>
-    getDocumentPdfQuotes(doc.document_id, doc.version_id, quotes, signal)
-    : undefined, [doc?.document_id, doc?.version_id]);
+  const locateQuotes = useMemo(() => docId ? async (quotes: string[], signal: AbortSignal) =>
+    getDocumentPdfQuotes(docId, versionId, quotes, signal)
+    : undefined, [docId, versionId]);
   return <PdfCanvas locateQuotes={locateQuotes} {...props} pageLabels={props.pageLabels ?? (detected?.key === key ? detected.labels : undefined)} bytes={bytes} source={source} />;
 }

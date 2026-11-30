@@ -5,7 +5,7 @@ import { Button } from "@/app/components/ui/button";
 /** Deletes all the page keeps in this browser, after a second click, then starts the page afresh. `contents` says
  *  what that is, in the page's own words. */
 export function ClearDataSetting({ clear, busy = false,
-  contents = "Drafts, the files and folders they use, the outputs made from them, saved source lookups and settings." }: {
+  contents = "Saved drafts, local files, cached lookups, and settings." }: {
   clear: () => Promise<void>; busy?: boolean; contents?: string }) {
   const [confirming, setConfirming] = useState(false), [clearing, setClearing] = useState(false);
   const [error, setError] = useState("");

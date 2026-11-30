@@ -51,13 +51,3 @@ export function buildLegalSourcePinpoint(
   });
 }
 
-/** Add complete source-anchored text fragments beside the existing paragraph or provision anchor. A provision link
- *  paints the part of the provision its citation pinpoints ("sec16(3)", "sec445(1)(a)") where the document has it,
- *  else the provision's opening block. Each plan runs off the JavaScript thread, so a workbook plans its links at once. */
-export async function citedPassageLink(rawUrl: string, document: NativeDocument | null | undefined,
-  pinpoints: readonly string[] = []) {
-  const url = structureNative().sourceUrl(rawUrl);
-  if (!url || !document) return url;
-  return await structureNative().offThread("citedPassageLink", document, url, [...pinpoints]) ?? url;
-}
-

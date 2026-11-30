@@ -13,7 +13,7 @@ from boundary_data import (DEFAULT_OUT, ROOT, annotation_decisions, atomic_json,
                            digest, fingerprint, read_json, source_path)
 import annotate
 from author import split
-from codex_runner.transport import invoke
+from codex_runner.backend import invoke
 
 
 def source_home(source, args):
@@ -70,7 +70,7 @@ def author_source(source, args, dispatch):
     count = len(annotate.windows(source['review_pages'], source['page_count'], batch_pages=8))
     options = SimpleNamespace(dataset=args.out / 'dataset.json', out=args.out, home=source_home(source, args),
         sources=[source['sha256']], extraction=None, parsed=args.parsed, batch_pages=8,
-        execute=True, review=False, model='gpt-6-luna', effort='max', attempts=2,
+        execute=True, review=False, model=args.model, effort=args.effort, attempts=2,
         timeout=600, max_calls=count * 4, limit=1, windows=count)
     result = annotate.run(options, dispatch, report_path=args.out / 'annotations' / source['sha256'] / 'run.json')
     return {'sha256': source['sha256'], 'status': 'authored', **result}
@@ -156,6 +156,8 @@ def main():
     parser.add_argument('--out', type=Path, default=DEFAULT_OUT / 'structure-cohort')
     parser.add_argument('--home', type=Path, default=corpus_home())
     parser.add_argument('--parsed', type=Path, required=True)
+    parser.add_argument('--model', default='gpt-6-luna')
+    parser.add_argument('--effort', default='max')
     parser.add_argument('--workers', type=int, default=64)
     parser.add_argument('--max-calls', type=int, default=6000)
     parser.add_argument('--execute', action='store_true')

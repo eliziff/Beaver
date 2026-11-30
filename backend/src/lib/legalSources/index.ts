@@ -15,7 +15,7 @@ export type LegalSourceLocator = {
   endValue?: string;
 };
 
-export { legalSourceReferenceSchema, type LegalSourceReference } from "mike/shared/runtime/legalSourceReference.mjs";
+export type { LegalSourceReference } from "mike/shared/runtime/legalSourceReference.mjs";
 import type { LegalSourceReference } from "mike/shared/runtime/legalSourceReference.mjs";
 
 export type LegalSourceSearchRequest = {

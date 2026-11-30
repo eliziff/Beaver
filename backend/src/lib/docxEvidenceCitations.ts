@@ -9,8 +9,8 @@ import {
   type LegalEvidenceTurnState,
 } from "./chat/legalEvidence";
 import type { DocxCitation, DocxCitationAppearance } from "./chat/tools/docxMarkdown";
-import type { AuthorityCitationLedger } from "./authoritiesDomain";
-import { authoritySeedFromReceipts } from "./authoritiesLedger";
+import type { AuthorityCitationLedger } from "./authoritiesDraft";
+import { authoritySeedFromReceipts } from "./authoritiesDraft";
 import { sha256 } from "./hash";
 import { structureNative } from "./structureNative";
 import type { AuthorityTextUnit } from "mike/shared/engine-types/AuthorityTextUnit";

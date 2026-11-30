@@ -5,7 +5,6 @@ export type AnnotationTool = 'select' | 'highlight' | 'draw';
 export type PdfAnnotationEditorPort = {
   marks: PdfAnnotation[]; selectedId: string | null; tool: AnnotationTool; disabled?: boolean;
   focus?: { id: string; request: number };
-  highlightSelection?: number;
   onSelect(id: string | null): void;
   onCreate(fragments: AnnotationFragment[], text: string): void;
 };
@@ -15,6 +14,15 @@ function point(page: HTMLElement, x: number, y: number) {
   const b = page.getBoundingClientRect();
   return [clamp((x-b.left)/b.width), clamp((y-b.top)/b.height)] as const;
 }
+function styleSelectionRect(shape: Element, mark: PdfAnnotation, selected: boolean) {
+  shape.setAttribute('fill-opacity', String(Math.min(1, mark.opacity + (selected ? .1 : 0))));
+  if (selected && mark.kind === 'margin') {
+    shape.setAttribute('stroke', '#334155'); shape.setAttribute('stroke-width', '1');
+    shape.setAttribute('vector-effect', 'non-scaling-stroke');
+  } else {
+    shape.removeAttribute('stroke'); shape.removeAttribute('stroke-width'); shape.removeAttribute('vector-effect');
+  }
+}
 function rectangle(parent: SVGElement, r: AnnotationRect, color: string, opacity: number, selected = false) {
   const shape = document.createElementNS(NS, 'rect');
   for (const [key,value] of Object.entries({ x:r[0], y:r[1], width:r[2]-r[0], height:r[3]-r[1], 'fill-opacity':opacity }))
@@ -23,6 +31,34 @@ function rectangle(parent: SVGElement, r: AnnotationRect, color: string, opacity
   if(selected) { shape.setAttribute('stroke','#334155'); shape.setAttribute('stroke-width','1');
     shape.setAttribute('vector-effect','non-scaling-stroke'); }
   parent.appendChild(shape); return shape;
+}
+
+/** Reads and clears the active PDF text selection inside `root`, scanning only rendered pages with a text layer. */
+export function takePdfSelection(root: ParentNode | null = document, givenPages?: HTMLElement[]): {
+  fragments: AnnotationFragment[]; text: string;
+} | null {
+  if (!root) return null;
+  const selection = window.getSelection();
+  if (!selection?.rangeCount || selection.isCollapsed) return null;
+  const range = selection.getRangeAt(0);
+  if (!root.contains(range.startContainer) || !root.contains(range.endContainer)) return null;
+  let pages = givenPages;
+  if (!pages) {
+    const common = range.commonAncestorContainer;
+    const single = (common instanceof Element ? common : common.parentElement)?.closest<HTMLElement>('[data-page-number]');
+    if (single && root.contains(single) && single.querySelector('.pdf-text-layer')) pages = [single];
+    else {
+      pages = [];
+      for (const page of root.querySelectorAll<HTMLElement>('[data-page-number]')) {
+        if (page.querySelector('.pdf-text-layer') && !page.closest('[aria-hidden="true"]')) pages.push(page);
+      }
+    }
+  }
+  const fragments = selectedPdfFragments(pages, range);
+  if (!fragments.length) return null;
+  const text = selection.toString().replace(/\s+/gu, ' ').trim().slice(0, 2_000);
+  selection.removeAllRanges();
+  return { fragments, text };
 }
 /** The renderer owns page DOM. Marks never paint the source canvas or modify its text. */
 export function attachPdfAnnotationLayer(scroller: HTMLElement, pages: HTMLElement[], read: () => PdfAnnotationEditorPort) {
@@ -36,29 +72,21 @@ export function attachPdfAnnotationLayer(scroller: HTMLElement, pages: HTMLEleme
     Object.assign(svg.style,{position:'absolute',inset:'0',width:'100%',height:'100%',pointerEvents:'none',zIndex:'2',mixBlendMode:'multiply'});
     page.appendChild(svg); overlays.set(page,svg); return svg;
   };
-  let selectionRequest = read().highlightSelection;
-  const highlightSelection = () => {
-    const port = read(), selection = window.getSelection();
-    if (port.disabled || !selection?.rangeCount || selection.isCollapsed) return;
-    const range = selection.getRangeAt(0);
-    if (!scroller.contains(range.startContainer) || !scroller.contains(range.endContainer)) return;
-    const fragments = selectedPdfFragments(pages, range);
-    if (!fragments.length) return;
-    const text = selection.toString().replace(/\s+/gu, ' ').trim().slice(0, 2_000);
-    selection.removeAllRanges(); port.onCreate(fragments, text);
-  };
   const priorCursor=scroller.style.cursor;
   const update=(pageNumber?: number)=>{
-    if (selectionRequest !== read().highlightSelection) {
-      selectionRequest = read().highlightSelection; highlightSelection();
-    }
     const port=read(), ids=new Set(port.marks.map(mark=>mark.id));
     scroller.style.cursor=port.disabled ? 'default' : port.tool === 'draw' ? 'crosshair' : 'auto';
     for(const [id,entry] of groups) if(!ids.has(id)) { entry.nodes.forEach(node=>node.remove()); groups.delete(id); }
     for(const mark of port.marks) {
       if(pageNumber && !mark.fragments.some(fragment=>fragment.pageNumber===pageNumber))continue;
       const selected=mark.id===port.selectedId, old=groups.get(mark.id);
-      if(old?.mark===mark && old.selected===selected && old.nodes.every(node=>node.isConnected)) continue;
+      if(old?.mark===mark && old.nodes.every(node=>node.isConnected)) {
+        if (old.selected !== selected) {
+          for (const node of old.nodes) for (const rect of node.children) styleSelectionRect(rect, mark, selected);
+          old.selected = selected;
+        }
+        continue;
+      }
       old?.nodes.forEach(node=>node.remove());
       const nodes:SVGGElement[]=[], fragments:AnnotationFragment[]=[];
       for(const fragment of mark.fragments) {
@@ -117,7 +145,8 @@ export function attachPdfAnnotationLayer(scroller: HTMLElement, pages: HTMLEleme
     }
     const selection=window.getSelection();
     if(selection?.rangeCount && !selection.isCollapsed && port.tool==='highlight') {
-      highlightSelection();
+      const taken = takePdfSelection(scroller, pages);
+      if (taken) port.onCreate(taken.fragments, taken.text);
     } else if(!moved && (!selection || selection.isCollapsed)) {
       const [x,y]=point(start.page,event.clientX,event.clientY);
       const tolerance = 5 / start.page.getBoundingClientRect().width;

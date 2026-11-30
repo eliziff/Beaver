@@ -3,9 +3,9 @@ import { describe, expect, it } from 'vitest';
 import { PDFArray, PDFDict, PDFDocument, PDFHexString, PDFName, PDFNumber, StandardFonts, degrees } from 'pdf-lib';
 import { ANNOTATION_SCHEMA, annotationSetForSource, decodeAnnotationSet, emptyAnnotationSet,
   type PdfAnnotation, type PdfAnnotationSet } from 'mike/shared/pdf-annotations.mjs';
-import { buildAuthorities } from './authoritiesBuild';
-import { createAuthoritiesDraft, decodeAuthoritiesDraft, reduceAuthoritiesDraft, type AuthoritiesDraft } from './authoritiesDomain';
-import { decodeAuthoritiesUserAction } from './authoritiesActionContract';
+import { buildAuthorities } from './authoritiesBook';
+import { createAuthoritiesDraft, decodeAuthoritiesDraft, reduceAuthoritiesDraft, type AuthoritiesDraft } from './authoritiesDraft';
+import { decodeAuthoritiesUserAction } from './authoritiesDraft';
 import { sha256 } from './hash';
 const mark = (id='one'): PdfAnnotation => ({id,kind:'highlight',origin:'manual',label:'Custom highlight',excerpt:'Manually selected passage',
   rgb:[1,.92,.6],opacity:.45,fragments:[{pageNumber:1,rects:[[.1,.2,.9,.4]]}]});

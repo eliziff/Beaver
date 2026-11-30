@@ -91,7 +91,7 @@ def check(gold, split=None):
     # The same short text a heading in one place and a body unit in another.
     headed = {first[u] for u in range(len(units)) if region[u] == "heading" and len(first[u]) <= 80}
     flags["headings"] += sorted({first[u][:60] for u in range(len(units)) if region[u] in ("text", "list_item") and first[u] in headed})
-    flags["pending"] += [f"{c['rule']} unit {c['unit']}: {c['text'][:50]}" for c in pending(gold)]
+    flags["pending"] += [f"{c['rule']} {c.get('unit', c.get('typed', ''))}: {c.get('text', c.get('label', ''))[:50]}" for c in pending(gold)]
     return {name: items for name, items in flags.items() if items}
 
 

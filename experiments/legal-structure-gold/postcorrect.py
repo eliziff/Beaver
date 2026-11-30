@@ -162,9 +162,10 @@ def unit_text(gold, unit):
     return " ".join(gold["typed"][t]["text"].strip() for t in unit["lines"]).strip()
 
 
-def printed_markers(gold, unit):
+def printed_markers(gold, unit, texts=None):
     """The unit's printed markers' texts (a bullet is no number: only markers with a letter or digit)."""
-    texts = {line["id"]: line.get("corrected") or line["text"] for line in gold["lines"]}
+    if texts is None:
+        texts = {line["id"]: line.get("corrected") or line["text"] for line in gold["lines"]}
     found = []
     for t in unit["lines"]:
         for marker in gold["typed"][t]["markers"] or []:
@@ -227,13 +228,17 @@ CLAUSE = re.compile(r"^\s*\d+(\.\d+)*\.?\s+\S")
 
 def numbered_captions(gold, edge=None):
     units, kind = gold["units"], kinds(gold)
+    texts = {line["id"]: line.get("corrected") or line["text"] for line in gold["lines"]}
     done, changed = [], True
     while changed:
         changed = False
         for u, unit in enumerate(units):
             said = unit_text(gold, unit)
             if kind[u] not in INSTRUMENTS or "level" not in unit or regions(gold, unit) != {"heading"} \
-                    or not CLAUSE.match(said) or len(said.split()) > 12 or not printed_markers(gold, unit):
+                    or not CLAUSE.match(said) or len(said.split()) > 12:
+                continue
+            markers = printed_markers(gold, unit, texts)
+            if not markers:
                 continue
             scope = []
             for v in range(u + 1, len(units)):
@@ -246,7 +251,7 @@ def numbered_captions(gold, edge=None):
                 scope.append(v)
             if scope is None:
                 continue
-            depths = list(range(1, len(printed_markers(gold, unit)) + 1))
+            depths = list(range(1, len(markers) + 1))
             for v in scope:
                 if "depth" in units[v]:
                     units[v]["depth"] += depths[-1]
@@ -264,12 +269,13 @@ def type_regions(gold, edge=None):
     units, kind = gold["units"], kinds(gold)
     if not any(kind):
         return []
+    texts = {line["id"]: line.get("corrected") or line["text"] for line in gold["lines"]}
     done = []
     for u, unit in enumerate(units):
         region = gold["typed"][unit["lines"][0]]["region"]
         if region not in BODY:
             continue
-        numbered = bool(printed_markers(gold, unit))
+        numbered = bool(printed_markers(gold, unit, texts))
         if kind[u] in INSTRUMENTS:
             to = "provision" if numbered else "text" if region == "provision" else region
         else:
@@ -299,9 +305,10 @@ def numbering(marker):
 def quoted_numbers(gold, edge=None):
     aligned = gold.get("label_source") == "a2aj-align"
     units, kind = gold["units"], kinds(gold)
+    texts = {line["id"]: line.get("corrected") or line["text"] for line in gold["lines"]}
     numbered = []  # per unit: its markers' (style, number) readings
     for unit in units:
-        numbered.append([numbering(m) for m in printed_markers(gold, unit)] if unit["lines"] else [])
+        numbered.append([numbering(m) for m in printed_markers(gold, unit, texts)] if unit["lines"] else [])
     starts = [u for u, unit in enumerate(units) if u == 0 or unit.get("starts_document")] + [len(units)]
     done = []
     for a, b in zip(starts, starts[1:]):

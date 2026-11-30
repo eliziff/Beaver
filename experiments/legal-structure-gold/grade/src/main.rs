@@ -1145,7 +1145,7 @@ fn resumed(group: &[Source]) -> Vec<Resumed> {
         sides.push(entry.as_ref().and_then(|entry| kept_side(entry, source)));
         let entry = entry.filter(|entry| is_current(entry, source));
         current.push(entry.is_some());
-        present.extend(entry.map(|entry| (source.sha256.clone(), entry)));
+        present.extend(entry.map(|entry| (source.sha256.clone(), entry, Some(source.pdf.clone()))));
     }
     let mut read = legal_pdf_gold::gold_structure_resume(present, &inputs_root()).into_iter();
     group.iter().zip(sides).zip(current).map(|((source, side), current)| {
@@ -1291,6 +1291,54 @@ fn pooled(rows: &[&Value]) -> BTreeMap<String, score::Metric> {
         }
     }
     totals
+}
+
+fn pooled_text(rows: &[&Value]) -> score::TextScore {
+    let mut total = score::TextScore::default();
+    for row in rows {
+        let text = &row["text"];
+        let field = |key: &str| text[key].as_u64().unwrap_or(0) as usize;
+        total.add(&score::TextScore {
+            exact_units: field("exact_units"),
+            units: field("units"),
+            matched_characters: field("matched_characters"),
+            characters: field("characters"),
+            reference_characters: field("reference_characters"),
+            predicted_characters: field("predicted_characters"),
+            character_edits: field("character_edits"),
+            reference_words: field("reference_words"),
+            predicted_words: field("predicted_words"),
+            word_edits: field("word_edits"),
+        });
+    }
+    total
+}
+
+fn ocr_json(text: &score::TextScore) -> Value {
+    json!({
+        "cer": text.cer(),
+        "wer": text.wer(),
+        "character_edits": text.character_edits,
+        "reference_characters": text.reference_characters,
+        "predicted_characters": text.predicted_characters,
+        "word_edits": text.word_edits,
+        "reference_words": text.reference_words,
+        "predicted_words": text.predicted_words,
+    })
+}
+
+fn print_ocr(text: &score::TextScore) {
+    if text.reference_characters > 0 {
+        println!(
+            "  OCR: CER={:.4} ({}/{})  WER={:.4} ({}/{})",
+            text.cer(),
+            text.character_edits,
+            text.reference_characters,
+            text.wer(),
+            text.word_edits,
+            text.reference_words
+        );
+    }
 }
 
 fn totals_json(rows: &[&Value]) -> Value {
@@ -1451,6 +1499,50 @@ fn delta_table(title: &str, common: &[(&Value, &Value)]) {
             m.expected, earlier.f1(), earlier.correct, earlier.predicted, m.f1(), m.correct, m.predicted, m.f1() - earlier.f1()
         );
     }
+    let before_has_ocr = left.iter().any(|r| r["text"].get("reference_characters").is_some());
+    let after_has_ocr = right.iter().any(|r| r["text"].get("reference_characters").is_some());
+    if after_has_ocr {
+        let after_text = pooled_text(&right);
+        if after_text.reference_characters > 0 {
+            if before_has_ocr {
+                let before_text = pooled_text(&left);
+                let cer_delta = after_text.cer() - before_text.cer();
+                let wer_delta = after_text.wer() - before_text.wer();
+                let cer_flag = if cer_delta > 0.0005 { "  WORSE" } else { "" };
+                let wer_flag = if wer_delta > 0.0005 { "  WORSE" } else { "" };
+                println!(
+                    "  OCR CER: {:.4} ({}/{}) -> {:.4} ({}/{})  {:+7.4}{cer_flag}",
+                    before_text.cer(),
+                    before_text.character_edits,
+                    before_text.reference_characters,
+                    after_text.cer(),
+                    after_text.character_edits,
+                    after_text.reference_characters,
+                    cer_delta
+                );
+                println!(
+                    "  OCR WER: {:.4} ({}/{}) -> {:.4} ({}/{})  {:+7.4}{wer_flag}",
+                    before_text.wer(),
+                    before_text.word_edits,
+                    before_text.reference_words,
+                    after_text.wer(),
+                    after_text.word_edits,
+                    after_text.reference_words,
+                    wer_delta
+                );
+            } else {
+                println!(
+                    "  OCR: before n/a -> after CER={:.4} ({}/{})  WER={:.4} ({}/{})",
+                    after_text.cer(),
+                    after_text.character_edits,
+                    after_text.reference_characters,
+                    after_text.wer(),
+                    after_text.word_edits,
+                    after_text.reference_words
+                );
+            }
+        }
+    }
 }
 
 fn grade(store: &Path, options: &[String]) -> Result<(), String> {
@@ -1554,7 +1646,7 @@ fn grade(store: &Path, options: &[String]) -> Result<(), String> {
                     "country": source.groups["country"], "yardstick": source.groups["yardstick"], "label_source": source.groups["label_source"],
                     "parse_ms": graded.parse_ms.round(),
                     "alignment": s.alignment,
-                    "text": s.text, "metrics": metrics_json(&metrics),
+                    "text": s.text, "ocr": ocr_json(&s.text), "metrics": metrics_json(&metrics),
                 }));
             }
             Err(error) => {
@@ -1564,7 +1656,9 @@ fn grade(store: &Path, options: &[String]) -> Result<(), String> {
     }
     let refs: Vec<&Value> = rows.iter().collect();
     let totals = totals_json(&refs);
+    let ocr = ocr_json(&pooled_text(&refs));
     let mut totals_by = Map::new();
+    let mut ocr_by = Map::new();
     let mut splits: Vec<&str> = rows.iter().filter_map(|r| r["split"].as_str()).collect();
     splits.sort_unstable();
     splits.dedup();
@@ -1572,7 +1666,9 @@ fn grade(store: &Path, options: &[String]) -> Result<(), String> {
     for split in splits {
         let chosen: Vec<&Value> = rows.iter().filter(|r| r["split"] == split).collect();
         table(&format!("{split}: {} documents", chosen.len()), &pooled(&chosen), fine);
+        print_ocr(&pooled_text(&chosen));
         let mut fields = Map::new();
+        let mut ocr_fields = Map::new();
         for field in ["yardstick", "language_layout", "genre_group"] {
             let mut grouped: BTreeMap<&str, Vec<&Value>> = BTreeMap::new();
             for row in &chosen {
@@ -1582,19 +1678,25 @@ fn grade(store: &Path, options: &[String]) -> Result<(), String> {
                 grouped.entry(row[field].as_str().unwrap_or("unknown")).or_default().push(row);
             }
             let mut values = Map::new();
+            let mut ocr_values = Map::new();
             for (value, members) in grouped {
                 let scope = if field == "genre_group" { " / yardstick=main" } else { "" };
                 table(&format!("{split}{scope} / {field}={value}: {} documents", members.len()), &pooled(&members), fine);
+                let text = pooled_text(&members);
+                print_ocr(&text);
                 values.insert(value.to_owned(), totals_json(&members));
+                ocr_values.insert(value.to_owned(), ocr_json(&text));
             }
             fields.insert(field.to_owned(), Value::Object(values));
+            ocr_fields.insert(field.to_owned(), Value::Object(ocr_values));
         }
         totals_by.insert(split.to_owned(), Value::Object(fields));
+        ocr_by.insert(split.to_owned(), Value::Object(ocr_fields));
     }
     let summary = json!({
         "source": if inventory.is_some() { "candidates" } else { "parse" },
         "candidates": inventory, "elapsed_seconds": elapsed, "runs": rows.len() + errors.len(), "errors": errors,
-        "totals": totals, "totals_by": totals_by, "per_run": rows,
+        "totals": totals, "totals_by": totals_by, "ocr": ocr, "ocr_by": ocr_by, "per_run": rows,
     });
     let out = value("--out")
         .map(PathBuf::from)
@@ -1803,5 +1905,52 @@ fn main() {
     if let Err(error) = result {
         eprintln!("{error}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pooled_text_and_ocr_json_aggregate_counts() {
+        let row_a = json!({
+            "text": {
+                "exact_units": 2,
+                "units": 3,
+                "matched_characters": 90,
+                "characters": 100,
+                "reference_characters": 100,
+                "predicted_characters": 98,
+                "character_edits": 4,
+                "reference_words": 20,
+                "predicted_words": 19,
+                "word_edits": 2
+            }
+        });
+        let row_b = json!({
+            "text": {
+                "exact_units": 1,
+                "units": 2,
+                "matched_characters": 95,
+                "characters": 100,
+                "reference_characters": 100,
+                "predicted_characters": 102,
+                "character_edits": 6,
+                "reference_words": 30,
+                "predicted_words": 31,
+                "word_edits": 3
+            }
+        });
+        let pooled = pooled_text(&[&row_a, &row_b]);
+        assert_eq!(pooled.reference_characters, 200);
+        assert_eq!(pooled.character_edits, 10);
+        assert_eq!(pooled.reference_words, 50);
+        assert_eq!(pooled.word_edits, 5);
+        let summary = ocr_json(&pooled);
+        assert!((summary["cer"].as_f64().unwrap() - 0.05).abs() < 1e-12);
+        assert!((summary["wer"].as_f64().unwrap() - 0.1).abs() < 1e-12);
+        assert_eq!(summary["character_edits"], 10);
+        assert_eq!(summary["word_edits"], 5);
     }
 }

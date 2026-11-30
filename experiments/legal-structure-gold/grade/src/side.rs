@@ -252,10 +252,13 @@ impl Side {
             .map(|(u, s)| (at(s), u, s))
             .collect();
         placed.sort_by_key(|&(_, u, s)| (rank_key(s), u));
-        // Lines some unit holds text on, counted up to each reading position.
+        let region = gold.regions();
+        // Lines some unit holds text on, counted up to each reading position (margin line_label numbers do not interrupt text).
         let mut held = vec![false; gold.lines.len()];
-        for &((line, _), _, _) in &placed {
-            held[line] = true;
+        for &((line, _), u, _) in &placed {
+            if region[u] != "line_label" {
+                held[line] = true;
+            }
         }
         let before = held_before(&held);
         let mut parts: Vec<Vec<Vec<Span>>> = vec![Vec::new(); units.len()];
@@ -272,7 +275,6 @@ impl Side {
             parts[u].last_mut().unwrap().push(*s);
             last[u] = Some((line, s));
         }
-        let region = gold.regions();
         // The gold's hierarchy is the levels the model gave: a heading's level, and a body unit's depth. The scorer reads
         // them as given; nothing derives a tree.
         let (mut blocks, mut notes, mut links) = (Vec::new(), Vec::new(), Links::new());
@@ -525,8 +527,13 @@ impl Side {
                 continue;
             }
             let heading = node.kind == NodeKind::Heading || node.role == Some(PrimaryRole::Heading);
-            if node.role.is_none() && !heading && !matches!(node.kind, NodeKind::Prose | NodeKind::Paragraph | NodeKind::Section
-                | NodeKind::ListItem | NodeKind::Footnote | NodeKind::Endnote | NodeKind::Row) {
+            if node.role.is_none()
+                && !heading
+                && (node.kind == NodeKind::Section
+                    && node.grammar.as_deref().is_some_and(|g| g.starts_with("constituent_"))
+                    || !matches!(node.kind, NodeKind::Prose | NodeKind::Paragraph | NodeKind::Section
+                        | NodeKind::ListItem | NodeKind::Footnote | NodeKind::Endnote | NodeKind::Row))
+            {
                 continue;
             }
             let ranges = if heading { node.heading_range.map_or_else(|| membership(node), |range| vec![range]) }
@@ -750,7 +757,9 @@ impl Side {
         // and a continuation; the two say the same.
         let mut held = vec![false; lines.len()];
         for (block, _) in &read {
-            block.spans.iter().for_each(|s| held[s.line] = true);
+            if block.region.as_deref() != Some("line_label") {
+                block.spans.iter().for_each(|s| held[s.line] = true);
+            }
         }
         let before = held_before(&held);
         let mut blocks = Vec::with_capacity(read.len());

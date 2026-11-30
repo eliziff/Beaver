@@ -1,12 +1,12 @@
 import { mapBounded } from "./mapBounded";
-import type { AuthoritiesDraft, AuthorityOccurrence } from "./authoritiesDomain";
-import { sourceLocator } from "./authoritiesDiscrepancy";
-import { legalSourceOperations } from "./legalSourceApplication";
+import type { AuthoritiesDraft, AuthorityOccurrence } from "./authoritiesDraft";
+import { sourceLocator } from "./authoritiesSources";
+import { legalSourceProviders } from "./legalSourceRegistry";
 import { canonicalJsonSha256 } from "./hash";
 import { structureNative } from "./structureNative";
 import { reject } from "./applicationError";
 import { unitCitationParts, type CitationPart } from "./quoteCitationSplit";
-import type { QuoteContext } from "./authoritiesQuotations";
+import type { QuoteContext } from "./authoritiesSources";
 import type { LegalSourceReference, LegalSourceLocator } from "./legalSources";
 import type { NativeDocument } from "./structureNative";
 import type { QuoteComparison } from "mike/shared/engine-types/QuoteComparison";
@@ -91,7 +91,7 @@ export type CitedSource = { missing: true; detail?: string }
  *  journals database for an article), each resolved and read once; `missing` where no provider the app asks holds
  *  one source for it. An article is found by the title its citation part carries. A provider that cannot answer
  *  leaves this source missing, its error the detail (the Python app's no-source state), never the whole check. */
-export function citedSourceReader(sources = legalSourceOperations, signal?: AbortSignal) {
+export function citedSourceReader(sources = legalSourceProviders, signal?: AbortSignal) {
   const resolutions = new Map<string, ReturnType<typeof sources.resolve>>();
   const documents = new Map<string, ReturnType<typeof sources.readPassage>>();
   const cited = (authority: { kind: string; citation: string }, part: string) => {
@@ -124,7 +124,7 @@ export const checkedSources = new WeakMap<object, ReturnType<typeof citedSourceR
 export async function checkQuotes(draft: AuthoritiesDraft, links: QuoteLink[] = [],
   signal?: AbortSignal, progress?: (completed: number, total: number, row: QuoteResult,
     citationUnits: Array<{ unitId: string; parts: CitationPart[] }>) => void,
-  sources = legalSourceOperations, window?: { offset: number; limit: number },
+  sources = legalSourceProviders, window?: { offset: number; limit: number },
   attached: AttachedQuoteSources = new Map(),
   /** firstCitationOnly: check a quotation only against the citation linked to it, else its note's first.
    *  quoteContext: "sentence" checks only the quotations in the sentence a note's marker ends or stands in.

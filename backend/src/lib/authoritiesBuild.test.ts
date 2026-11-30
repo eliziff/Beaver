@@ -6,17 +6,17 @@ import { describe, expect, it } from "vitest";
 import { getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
 
 import { authoritiesTextRoles, authorityPassageRequests, authorityPassageTargets,
-  buildAuthorities } from "./authoritiesBuild";
+  buildAuthorities } from "./authoritiesBook";
 import { createAuthoritiesDraft as createDraft, reduceAuthoritiesDraft, type AuthoritiesDraft,
-  type AuthorityIdentity } from "./authoritiesDomain";
+  type AuthorityIdentity } from "./authoritiesDraft";
 import { sha256 } from "./hash";
-import { authorityPdfReading } from "./authorityPdfText";
-import { filingLinkUrl } from "./authoritiesFinalPdf";
-import { createAuthoritiesPreparation } from "./authoritiesPreparation";
+import { authorityPdfReading } from "./authoritiesBook";
+import { filingLinkUrl } from "./authoritiesBook";
+import { createAuthoritiesPreparation } from "./authoritiesBook";
 import { structureNative } from "./structureNative";
 import type { PassageGeometry } from "mike/shared/engine-types/PassageGeometry";
 import { createAuthoritiesOperations } from "./authoritiesOperations";
-import { authoritySourceServices } from "./authoritiesSourceResolution";
+import { authoritySourceServices } from "./authoritiesSources";
 
 /** These drafts lay their books out page for page, without TAB pages and with the pages in the index:
  *  the tests below are about what each authority's pages hold, not the tabs between them. */
@@ -179,9 +179,9 @@ describe("Authorities final export", () => {
       pinpoint: "para 12", tab: "Tab 1", reason: "pinpoint-unlocated" }]);
     const combined = await PDFDocument.load(result.artifacts["final-pdf"]!.bytes);
     expect(pageAnnots(combined, 0).filter((annotation) => annotation.has(PDFName.of("Dest")))).toHaveLength(1);
-    expect(result.artifacts["link-report"]!.bytes.toString()).toContain("1 link wasn't added. Add it in a PDF editor.");
-    expect(result.artifacts["link-report"]!.bytes.toString()).toContain("2009 SCC 32 — para 12 [Tab 1]: Pinpoint not located.");
-    expect(result.artifacts["link-report"]!.bytes.toString()).not.toContain("source PDF page");
+    expect(Buffer.from(result.artifacts["link-report"]!.bytes).toString()).toContain("1 link wasn't added. Add it in a PDF editor.");
+    expect(Buffer.from(result.artifacts["link-report"]!.bytes).toString()).toContain("2009 SCC 32 — para 12 [Tab 1]: Pinpoint not located.");
+    expect(Buffer.from(result.artifacts["link-report"]!.bytes).toString()).not.toContain("source PDF page");
     state.settings.linkTabs = false; state.settings.linkPinpoints = false;
     const plain = await buildAuthorities({ draft: state, title: "Plain", workProduct: { id: "plain", revision: 1 },
       sources: { source: { bytes: brief }, original: { bytes: original } } });
@@ -217,7 +217,7 @@ describe("Authorities final export", () => {
       .toMatchObject({ reason: "citation-location", sourcePageNumber: 2 });
     const combined = await PDFDocument.load(result.artifacts["final-pdf"]!.bytes);
     expect(pageAnnots(combined, 0)).toEqual([]);
-    expect(result.artifacts["link-report"]!.bytes.toString()).toContain("source PDF page 2");
+    expect(Buffer.from(result.artifacts["link-report"]!.bytes).toString()).toContain("source PDF page 2");
   });
 
   it("leaves the brief's own web link where it is, and reports the link it would have covered", async () => {
@@ -240,7 +240,7 @@ describe("Authorities final export", () => {
     const links = pageAnnots(await PDFDocument.load(result.artifacts["final-pdf"]!.bytes), 0);
     expect(links.map((link) => link.has(PDFName.of("Dest")) ? "tab" : link.lookup(PDFName.of("A"), PDFDict)
       .lookup(PDFName.of("URI"), PDFHexString).decodeText())).toEqual(["https://example.test/grant-para-12", "tab"]);
-    expect(result.artifacts["link-report"]!.bytes.toString()).toContain("The brief already links it to a web page");
+    expect(Buffer.from(result.artifacts["link-report"]!.bytes).toString()).toContain("The brief already links it to a web page");
   });
 
   it("links a Word brief's final PDF through a PDF the user saved from Word", async () => {
@@ -309,7 +309,7 @@ describe("Authorities final export", () => {
       { occurrenceId: "grant:2", citation: "2009 SCC 32", pinpoint: "para 14", tab: "Tab 1", reason: "citation-location",
         sourcePageNumber: 2 },
     ]);
-    expect(result.artifacts["link-report"]!.bytes.toString()).toContain("2009 SCC 32 — para 14 [Tab 1]");
+    expect(Buffer.from(result.artifacts["link-report"]!.bytes).toString()).toContain("2009 SCC 32 — para 14 [Tab 1]");
   });
 
   it("marks Word citations and references with the current tab while keeping excluded citations untouched", async () => {
@@ -454,7 +454,7 @@ function draft(
       tableOrder: "custom", grouping: "none" },
     cover: structuredClone(FORM_66_COVER),
     bookParts: { cover: null, index: null },
-    insertIntoDocument: false, ledger: null,
+    insertIntoDocument: false,
     bindings: {
       "source:grant": { kind: "local-file", handleId: "grant-handle",
         lastSeen: { name: "grant.pdf", size: casePdf.length, modified: 10,

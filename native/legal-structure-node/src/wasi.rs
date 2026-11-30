@@ -1,9 +1,9 @@
-//! WebAssembly (WASI) binding over `dispatch` for the browser runtime.
+//! WebAssembly (WASI) binding over `rpc` for the browser runtime.
 //!
 //! One C-ABI entry point takes a dispatch request and returns its reply behind a
 //! `[u32 length]` prefix, which says how much to free.
 
-use crate::dispatch;
+use crate::rpc;
 use std::alloc::{GlobalAlloc, Layout, System};
 
 /// The system allocator, kept ahead of what it is asked. It grows linear memory by the 64 KiB it lacks, some thousands
@@ -79,7 +79,7 @@ pub unsafe extern "C" fn authorities_free(pointer: *mut u8, length: usize) {
 /// `pointer` must address `length` initialized bytes from `authorities_alloc`.
 #[no_mangle]
 pub unsafe extern "C" fn authorities_call(pointer: *const u8, length: usize) -> *mut u8 {
-    let reply = dispatch::call(std::slice::from_raw_parts(pointer, length), None);
+    let reply = rpc::call(std::slice::from_raw_parts(pointer, length), None);
     let mut out = Vec::with_capacity(4 + reply.len());
     out.extend_from_slice(&(reply.len() as u32).to_le_bytes());
     out.extend_from_slice(&reply);

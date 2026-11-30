@@ -71,6 +71,8 @@ type RequirementAuthority = {
 };
 
 export function attachedAuthoritySources(source: AuthoritySourceDecision): AttachedAuthoritySource[];
+export function attachedSourceByRole<A extends SourceAuthority>(state: { authorities?: Record<string, A> },
+  role: string): { authority: A; source: AttachedAuthoritySource } | null;
 export function hasBilingualAuthoritySource(source: AuthoritySourceDecision): boolean;
 export function authoritySourceUrl(authority: RequirementAuthority): string | null;
 export function bilingualEnactmentRequired(authority: Pick<RequirementAuthority, "kind" | "citation">,

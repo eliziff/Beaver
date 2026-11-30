@@ -3,13 +3,13 @@ import type { ReactNode } from "react";
 import { buttonClassName } from "@/app/components/ui/button";
 import { cn } from "@/app/lib/utils";
 
-export function FileInputButton({ multiple, disabled, label, ariaLabel, accept, onFiles, variant = "primary", compact = false, className,
+export function FileInputButton({ multiple, disabled, label, ariaLabel, accept, onFiles, onPick, variant = "primary", compact = false, className,
   icon = <FilePlus2 className="h-4 w-4" />, labelClassName }: {
   multiple: boolean; disabled: boolean; label: string; accept: string; className?: string;
   ariaLabel?: string; icon?: ReactNode; labelClassName?: string;
-  onFiles: (files: File[]) => void; variant?: "primary" | "outline"; compact?: boolean;
+  onFiles: (files: File[]) => void; onPick?: () => void; variant?: "primary" | "outline"; compact?: boolean;
 }) {
-  return <label className={buttonClassName({
+  return <label onClick={onPick} className={buttonClassName({
     variant: variant === "primary" ? "default" : "outline",
     size: compact ? "compact" : "default",
     className: cn("cursor-pointer focus-within:ring-3 focus-within:ring-ring/50",

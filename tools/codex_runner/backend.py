@@ -157,11 +157,12 @@ def go_usage(response):
     return counts
 
 
-def go_respond(*, instructions, content, schema, model, timeout_seconds, log, session):
+def go_respond(*, instructions, content, schema, model, effort, timeout_seconds, log, session):
     """One structured answer from OpenCode Go: the same parts as respond() sends, in chat form."""
     parts = [{"type": "image_url", "image_url": {"url": part["image_url"]}} if part["type"] == "input_image"
              else {"type": "text", "text": part["text"]} for part in content]
     body = {"model": model[len(GO_PREFIX):], "stream": False,
+            **({"reasoning_effort": effort} if effort and effort != "none" else {}),
             "messages": [*([{"role": "system", "content": instructions}] if instructions else []), {"role": "user", "content": parts}],
             "response_format": {"type": "json_schema", "json_schema": {"name": "answer", "strict": True, "schema": schema}}}
     for attempt in range(5):
@@ -243,12 +244,52 @@ def claude_respond(*, instructions, image_paths, prompt, schema, model, effort, 
     return json.dumps(result["structured_output"])
 
 
+GEMINI_PREFIX = "gemini/"
+
+
+def gemini_respond(*, instructions, image_paths, prompt, schema, model, timeout_seconds, log):
+    """One structured answer from `gemini` CLI (signed-in Gemini subscription): attaches page images via @path
+    and requests strict JSON matching `schema`."""
+    import shutil, subprocess, tempfile
+    cli = shutil.which("gemini") or shutil.which("gemini.cmd")
+    if not cli:
+        raise RuntimeError("gemini CLI not found in PATH")
+    name = model[len(GEMINI_PREFIX):]
+    img_refs = " ".join(f"@{Path(p).resolve()}" for p in image_paths)
+    full_prompt = (
+        f"{instructions}\n\n"
+        f"Attached page images: {img_refs}\n\n"
+        f"{prompt}\n\n"
+        f"Return ONLY valid JSON matching this schema (no markdown fences, no commentary):\n"
+        f"{json.dumps(schema, separators=(',', ':'))}"
+    )
+    with tempfile.TemporaryDirectory(prefix="gemini_call_") as tmpdir:
+        inc_dirs = sorted({str(Path(p).resolve().parent) for p in image_paths})
+        args = [cli, "-m", name, "-o", "json", "--approval-mode", "plan", "-p", "Follow the instructions on stdin."]
+        for d in inc_dirs:
+            args += ["--include-directories", d]
+        done = subprocess.run(args, input=full_prompt, capture_output=True, text=True, cwd=tmpdir, timeout=timeout_seconds)
+    if done.returncode != 0:
+        raise RuntimeError(f"gemini CLI exit {done.returncode}: {(done.stderr or done.stdout)[-800:]}")
+    raw = done.stdout.strip()
+    start = raw.find("{")
+    if start < 0:
+        raise ValueError(f"gemini CLI returned non-JSON: {raw[:400]}")
+    payload = json.loads(raw[start:])
+    resp_text = (payload.get("response") or "").strip()
+    if resp_text.startswith("```"):
+        lines = resp_text.splitlines()
+        resp_text = "\n".join(lines[1:-1] if lines[-1].strip().startswith("```") else lines[1:]).strip()
+    log.write(json.dumps({"type": "turn.completed", "stats": payload.get("stats")}) + "\n")
+    return resp_text
+
+
 def invoke(*, prompt, schema_path, image_paths, model, effort, work_dir, timeout_seconds, extra_args=(), instructions="", cache_key=None):
     """The `codex_runner.transport.invoke` contract over the direct backend: the images, then the
     prompt, as `codex exec` sends them; the answer parsed, the last message and the events (with the
     usage `calls.event_usage` reads) in work_dir. extra_args (codex exec's flags) have no meaning here.
-    A model named opencode-go/<id> is answered by OpenCode Go (its effort has no meaning there), one
-    named claude/<id> by Claude Code."""
+    A model named opencode-go/<id> is answered by OpenCode Go, one named claude/<id> by Claude Code,
+    and one named gemini/<id> by Gemini CLI."""
     content = [*(image(p) for p in image_paths), text(prompt)]
     work_dir = Path(work_dir)
     schema = json.loads(Path(schema_path).read_text(encoding="utf-8"))
@@ -256,8 +297,11 @@ def invoke(*, prompt, schema_path, image_paths, model, effort, work_dir, timeout
         if model.startswith(CLAUDE_PREFIX):
             answer = claude_respond(instructions=instructions, image_paths=image_paths, prompt=prompt, schema=schema, model=model, effort=effort,
                                     timeout_seconds=timeout_seconds, log=log)
+        elif model.startswith(GEMINI_PREFIX):
+            answer = gemini_respond(instructions=instructions, image_paths=image_paths, prompt=prompt, schema=schema, model=model,
+                                    timeout_seconds=timeout_seconds, log=log)
         elif model.startswith(GO_PREFIX):
-            answer = go_respond(instructions=instructions, content=content, schema=schema, model=model, timeout_seconds=timeout_seconds, log=log,
+            answer = go_respond(instructions=instructions, content=content, schema=schema, model=model, effort=effort, timeout_seconds=timeout_seconds, log=log,
                                 session=cache_key or str(uuid.uuid4()))
         else:
             answer = respond(instructions=instructions, content=content, schema=schema,

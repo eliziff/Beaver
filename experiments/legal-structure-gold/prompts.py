@@ -25,11 +25,11 @@ Rules:
 
 Regions:
 - text: the document's own prose: its argument, discussion, narrative, quotations worked into the paragraph, and continuation lines; its paragraphs, numbered or not; cover lines, the issuing court or body, parties, counsel, signature blocks, form fields and their labels (TO:, BEFORE:, APPEARANCES:), one unit per party, counsel entry with the party it acts for, or signatory. Use text even when a line is short, indented, dense, or visually similar to surrounding note text, unless the local text clearly belongs to a more specific region.
-- provision: a section, clause, subsection or subclause of an instrument (a statute, regulation, rules, or a contract or other agreement), with its own caption, run in or on a line of its own.
+- provision: a section, clause, subsection or subclause of an instrument (a statute, regulation, rules, or a contract or other agreement), with its own caption, run in or on a line of its own. Numbered paragraphs of a judgment, affidavit, pleading, or submission are text, not provision.
 - list_item: an item of a list.
 - title: the document's title: what the document is called.
-- heading: the heading of one of the document's divisions: a part, article or chapter, or an unnumbered heading over the text that follows. Not a provision's own caption, nor a label.
-- quote: a quoted passage set apart from normal prose as an indented or narrower display block: a block quotation, an excerpt of legislation, a judgment or another document, its own lists and headings included.
+- heading: the heading of one of the document's divisions: a part, article or chapter, or an unnumbered heading over the text that follows. Not a provision's own caption, nor a label, nor a short prose line.
+- quote: a quoted passage set apart from normal prose as an indented or narrower display block: a block quotation, an excerpt of legislation, a judgment or another document, its own lists and headings included. Keep every line inside an indented block quotation as quote, even if it has a number, letter, or bullet.
 - note: footnote or endnote text: bottom-of-page notes separated from the main body prose, or the entries of a notes section; its own number or mark included. A body line with a note marker is still text.
 - note_quote: a block quotation set inside a note.
 - table: a table row. contents: table-of-contents or index entries only.
@@ -40,7 +40,7 @@ Regions:
 - line_label: a line holding only a transcript's printed line number.
 
 For each line also give:
-- starts: true where the line begins a unit (a paragraph, heading, item, note, table row, running header, page number or line number), false where it continues the unit before it, a paragraph or note carried over from the page before included. A number or speaker label printed apart from its text opens the unit it belongs to, and the lines after it continue that unit ("33", "Q.", "Okay." is one unit).
+- starts: true where the line begins a unit (a paragraph, heading, item, note, table row, running header, page number or line number), false where it continues the unit before it, a paragraph or note carried over from the page before included. Every new numbered paragraph, clause, list item, or visually separated paragraph starts a new unit (starts: true); do not merge separate paragraphs into one unit. A number or speaker label printed apart from its text opens the unit it belongs to, and the lines after it continue that unit ("33", "Q.", "Okay." is one unit).
 - cell: in a table row, the number of the line's cell (1, 2, ...); 0 elsewhere.
 - markers: the labels printed on the line, in order: each one's characters exactly as the line prints them, which occurrence of those characters on the line it is (1 for the first), and its kind:
   - number: the number, letter or bullet a paragraph, section, clause, item or heading begins with ("6", "(1)", "[12]", "1.1", "ARTICLE 1", "IV.", "•"), each number its own marker, even printed against the next ("218.(1)" is "218." and "(1)"). A numbered word is one marker with its word ("Chapter 1", "PART IV", "Section 3.02"). A marker keeps its own punctuation ("IV.", "(1)"), not a separator after it ("PART III:" is "PART III", "VI–The Law" is "VI"). An enumeration inside a running sentence is text.

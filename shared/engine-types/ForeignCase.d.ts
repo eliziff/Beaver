@@ -2,8 +2,4 @@
 import type { Attachment } from "./Attachment";
 import type { NativeDocument } from "./NativeDocument";
 
-/**
- * A decision a publisher abroad holds: its publisher, the id it files it under, its citation, title and page, the one
- * PDF it gives of it, the PDFs it offers, and its document.
- */
 export type ForeignCase = { provider: string, id: string, citation: string, title: string | null, url: string, pdfUrl: string | null, attachments: Array<Attachment>, native: NativeDocument, };

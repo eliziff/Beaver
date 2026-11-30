@@ -458,7 +458,9 @@ fn pack(docs: &[Arrays], real: usize, options: &Options, width: usize, t0_width:
     // like length, at most `budget` pairs a batch.
     let mut line_pages = Vec::with_capacity(total);
     let mut page_at = 0i64;
+    let mut page0 = Vec::with_capacity(docs.len());
     for d in docs {
+        page0.push(page_at as usize);
         line_pages.extend(d.pages.iter().map(|&p| p + page_at));
         page_at += d.pages.iter().copied().max().map_or(0, |p| p + 1);
     }

@@ -2,7 +2,7 @@ import { Document, FootnoteReferenceRun, Packer, Paragraph, TextRun } from "docx
 import JSZip from "jszip";
 import { expect, it } from "vitest";
 import { importStandaloneAuthoritiesFile } from "./authoritiesImport";
-import { prepareAuthoritiesCorrection } from "./authoritiesCorrection";
+import { prepareAuthoritiesCorrection } from "./authoritiesSources";
 
 // Independently invented brief and citation; no source document or user wording.
 const citation = "2035 ONCA 271", name = "Mistral v Summit";

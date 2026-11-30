@@ -1,6 +1,7 @@
-import type { ComponentType, Dispatch, MutableRefObject, SetStateAction } from "react";
+import type { ComponentType, Dispatch, MutableRefObject, ReactNode, SetStateAction } from "react";
 import { Modal } from "@/app/components/modals/Modal";
 import { ClearDataSetting } from "@/app/components/shared/ClearDataSetting";
+import { OfflineLegalDataSetting } from "@/app/components/shared/OfflineLegalDataSetting";
 import { OutputFolderSetting } from "@/app/components/shared/OutputFolderSetting";
 import { PdfCanvas } from "@/app/components/shared/views/PdfCanvas";
 import type { Document, PdfRecognizedText } from "@/app/lib/api/documents";
@@ -34,21 +35,16 @@ export type Dialog = { kind: "none" } | { kind: "settings" } | { kind: "add" } |
   ({ kind: "preview" } & SourcePreview);
 export const NO_DIALOG: Dialog = { kind: "none" };
 
-function AccessModal({ accessOpen, unreadable, accessPrompt, dismissAccess, requestSourceAccess }: {
-  accessOpen: boolean; unreadable: Array<{ role: string; name: string }>;
-  accessPrompt?: { draftId: string; denied: boolean }; dismissAccess: () => void;
-  requestSourceAccess: () => Promise<void>;
+function PermissionModal({ open, title, target, onClose, onDeny, onAllow, children }: {
+  open: boolean; title: string; target: ReactNode; onClose: () => void; onDeny: () => void; onAllow: () => void;
+  children?: ReactNode;
 }) {
-  return <Modal open={accessOpen} size="md" breadcrumbs={["File access"]} fit onClose={dismissAccess}
-    secondaryAction={{ label: "Not now", onClick: dismissAccess }}
-    primaryAction={{ label: "Allow access", onClick: () => void requestSourceAccess() }}>
-    <p className="text-sm leading-6 text-gray-700">Chrome asks again before this draft can read
-      its files. Choose <strong>Allow on every visit</strong> so it won’t ask next time.</p>
-    <ul className="my-3 max-h-36 divide-y divide-gray-200 overflow-y-auto rounded-lg border border-gray-300 bg-gray-50 text-sm">
-      {unreadable.map(file => <li key={file.role} className="truncate px-3 py-2" title={file.name}>{file.name}</li>)}
-    </ul>
-    {accessPrompt?.denied && <p role="alert" className="pb-3 text-sm text-red-800">Chrome did not allow
-      access. Allow it again, or choose the file with Allow file access.</p>}
+  return <Modal open={open} size="md" breadcrumbs={[title]} fit onClose={onClose}
+    secondaryAction={{ label: "Not now", onClick: onDeny }}
+    primaryAction={{ label: "Allow access", onClick: onAllow }}>
+    <p className="pb-3 text-sm leading-6 text-gray-700">Chrome asks again before {target}. Choose{" "}
+      <strong>Allow on every visit</strong> so it won’t ask next time.</p>
+    {children}
   </Modal>;
 }
 
@@ -98,33 +94,44 @@ function PreviewAndLanguageModals({ dialog, draft, host, gather, closeDialog }: 
   gather: ReturnType<typeof useSourceGathering>; closeDialog: () => void;
 }) {
   return <>
-    <Modal open={dialog.kind === "preview"} size="2xl" breadcrumbs={[dialog.kind === "preview" ? dialog.name : "Source PDF"]}
+    {dialog.kind === "preview" && <Modal open size="2xl" breadcrumbs={[dialog.name]}
       className="h-[min(900px,calc(100dvh-2rem))]" bodyClassName="pb-5"
       onClose={closeDialog}>
       <div className="flex min-h-60 flex-1">
-        {dialog.kind === "preview" && <PdfCanvas bytes={dialog.pdf.status === "read" ? dialog.pdf.bytes : undefined}
+        <PdfCanvas bytes={dialog.pdf.status === "read" ? dialog.pdf.bytes : undefined}
           loading={dialog.pdf.status === "reading"}
           recognizedText={dialog.recognizedText} pageLabels={sourcePageLabels(draft, dialog.role)}
           error={dialog.pdf.status === "failed" ? dialog.pdf.error : undefined} quoteFocusKey={dialog.quote}
           quotes={dialog.quote ? [{ quote: dialog.quote }] : undefined}
           locateQuotes={draft && host.sourceQuotes ? async (quotes, signal) =>
-            host.sourceQuotes!(draft, dialog.role, quotes, signal) : undefined} />}
+            host.sourceQuotes!(draft, dialog.role, quotes, signal) : undefined} />
       </div>
-    </Modal>
-    <Modal open={dialog.kind === "language"} size="md" fit breadcrumbs={["PDF language"]} onClose={closeDialog}
+    </Modal>}
+    {dialog.kind === "language" && <Modal open size="md" fit breadcrumbs={["PDF language"]} onClose={closeDialog}
       secondaryAction={{ label: "Cancel", onClick: closeDialog }}>
       <div className="grid gap-2 pb-4">
         <p className="mb-1 text-sm text-gray-700">The court files statutes in English and French. Choose the language
-          of {dialog.kind === "language" ? pdfChoiceName(dialog.selected) : "this PDF"}.</p>
+          of {pdfChoiceName(dialog.selected)}.</p>
         {SOURCE_LANGUAGE_OPTIONS.map((option) => <OptionCard key={option.value} name="authorities-pdf-language" checked={false}
           label={option.label} detail={option.description} onChange={() => {
-            if (dialog.kind !== "language") return;
             const { authorityId, selected } = dialog; closeDialog();
             gather.attach(authorityId, selected, option.value);
           }} />)}
       </div>
-    </Modal>
+    </Modal>}
   </>;
+}
+
+function SettingsModal({ host, open, busy, onClose }: { host: AuthoritiesHost; open: boolean; busy: boolean; onClose: () => void }) {
+  if (!host.outputFolder && !host.offlineLegalData && !host.clearData) return null;
+  return <Modal open={open} onClose={onClose} size="xl" breadcrumbs={["Settings"]} fit
+    primaryAction={{ label: "Done", onClick: onClose }}>
+    <div className="grid gap-5 pb-4">
+      {host.outputFolder && <OutputFolderSetting port={host.outputFolder} busy={busy} />}
+      {host.offlineLegalData && <OfflineLegalDataSetting port={host.offlineLegalData} busy={busy} />}
+      {host.clearData && <ClearDataSetting clear={host.clearData} busy={busy} />}
+    </div>
+  </Modal>;
 }
 
 export function WorkspaceModals({
@@ -164,11 +171,7 @@ export function WorkspaceModals({
       projectId={draft?.projectId ?? projectId}
       formats={dialog.kind === "library" && dialog.target.kind === "import" ? ["pdf", "docx"] : ["pdf"]}
       onSelect={chooseLibrary} onClose={closeDialog} />}
-    {host.outputFolder && <Modal open={dialog.kind === "settings"} onClose={closeDialog} size="xl"
-      breadcrumbs={["Settings"]} fit primaryAction={{ label: "Done", onClick: closeDialog }}>
-      <div className="grid gap-5 pb-4"><OutputFolderSetting port={host.outputFolder} busy={busy} />
-        {host.clearData && <ClearDataSetting clear={host.clearData} busy={busy} />}</div>
-    </Modal>}
+    <SettingsModal host={host} open={dialog.kind === "settings"} busy={busy} onClose={closeDialog} />
     {pendingImport && <ImportWizard key={importKey} file={pendingImport.file} host={host}
       draft={draft} remembered={preferences} jurisdictionOrder={jurisdictionOrder}
       finishing={pendingImport.stage === "finishing"}
@@ -187,16 +190,18 @@ export function WorkspaceModals({
         act({ type: "edit-authority", authorityId: dialog.authority.id, kind, citation, name });
         closeDialog();
       }} />}
-    <AccessModal accessOpen={accessOpen} unreadable={unreadable} accessPrompt={accessPrompt}
-      dismissAccess={dismissAccess} requestSourceAccess={requestSourceAccess} />
-    <Modal open={!!gather.folderAccess?.open} size="md" breadcrumbs={["Folder access"]} fit
-      onClose={() => gather.folderAccess?.close()}
-      secondaryAction={{ label: "Not now", onClick: () => gather.folderAccess?.deny() }}
-      primaryAction={{ label: "Allow access", onClick: () => void gather.folderAccess?.allow() }}>
-      <p className="pb-3 text-sm leading-6 text-gray-700">Chrome asks again before Authorities can watch{" "}
-        <strong>{gather.folderAccess?.name}</strong>. Choose <strong>Allow on every visit</strong> so it
-        won’t ask next time.</p>
-    </Modal>
+    <PermissionModal open={accessOpen} title="File access" target="this draft can read its files"
+      onClose={dismissAccess} onDeny={dismissAccess} onAllow={() => void requestSourceAccess()}>
+      <ul className="mb-3 max-h-36 divide-y divide-gray-200 overflow-y-auto rounded-lg border border-gray-300 bg-gray-50 text-sm">
+        {unreadable.map(file => <li key={file.role} className="truncate px-3 py-2" title={file.name}>{file.name}</li>)}
+      </ul>
+      {accessPrompt?.denied && <p role="alert" className="pb-3 text-sm text-red-800">Chrome did not allow
+        access. Allow it again, or choose the file with Allow file access.</p>}
+    </PermissionModal>
+    <PermissionModal open={!!gather.folderAccess?.open} title="Folder access"
+      target={<>Authorities can watch <strong>{gather.folderAccess?.name}</strong></>}
+      onClose={() => gather.folderAccess?.close()} onDeny={() => gather.folderAccess?.deny()}
+      onAllow={() => void gather.folderAccess?.allow()} />
     <SourcesExplainer open={gather.explaining} missing={missingPdfs.length}
       onClose={gather.closeExplainer} onChooseFolder={gather.watchedFolder ? undefined : () => { gather.closeExplainer(); void gather.watchFolder(); }} />
     {dialog.kind === "missing" && <MissingPdfsModal dialog={dialog} draft={draft} draftRef={draftRef} missingPdfs={missingPdfs}

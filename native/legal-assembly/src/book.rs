@@ -24,14 +24,23 @@ pub struct BookRow {
     pub source_url: Option<String>,
 }
 
-/// One of an authority's PDFs, in the order they are joined, with the headings read from its text; or a page naming
-/// what is missing ("French version").
+/// One of an authority's PDFs, in the order they are joined, with the headings read from its text and any reviewed
+/// highlights; or a page naming what is missing ("French version").
 #[derive(Deserialize, Clone)]
 #[cfg_attr(feature = "binding-types", derive(ts_rs::TS))]
 #[cfg_attr(feature = "binding-types", ts(optional_fields = nullable))]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum BookPart {
-    Pdf { bytes: Bytes, #[serde(default)] headings: Vec<BookHeading> },
+    Pdf {
+        bytes: Bytes,
+        #[serde(default)]
+        headings: Vec<BookHeading>,
+        #[serde(default)]
+        #[cfg_attr(feature = "binding-types", ts(as = "Option<Vec<legalpdf::AnnotationMark>>", optional))]
+        marks: Vec<legalpdf::AnnotationMark>,
+        #[serde(default)]
+        role: Option<String>,
+    },
     /// In Times for the Federal Court, else in Arial.
     Missing { detail: Option<String>, #[serde(default)] federal: bool },
 }
@@ -212,16 +221,16 @@ fn split_at_tabs(items: &[Slice], size: f64, added: usize, per_page: &dyn Fn(&Sl
 }
 
 /// Each source's PDFs by part, and where each part's pages begin in the source's joined pages.
-struct SourcePdfs<'a> { parts: Vec<(Option<&'a [u8]>, usize)>, count: usize }
+struct SourcePdfs<'a> { parts: Vec<(Option<std::borrow::Cow<'a, [u8]>>, usize)>, count: usize }
 
 pub fn render_book(mut book: PreparedBook) -> Result<Vec<BuiltBook>, String> {
     let pages = |pdf: &[u8]| legalpdf::compose::page_frames(pdf).map(|frames| frames.len()).map_err(|e| e.to_string());
     let unopened = |what: &'static str| move |_| format!("Attached PDF could not be opened for {what}.");
     book.cover_page_count = book.custom_cover.as_deref().map_or(Ok(1), pages).map_err(unopened("the custom cover"))?;
     book.custom_index_pages = book.custom_index.as_deref().map_or(Ok(0), pages).map_err(unopened("the custom index"))?;
-    let mut starts = Vec::new();
+    let mut part_counts = Vec::with_capacity(book.sources.len());
     for source in &mut book.sources {
-        let (mut first, mut count) = (Vec::new(), 0);
+        let (mut first, mut count) = (Vec::with_capacity(source.parts.len()), 0);
         for part in &source.parts {
             first.push(count);
             count += match part {
@@ -235,12 +244,26 @@ pub fn render_book(mut book: PreparedBook) -> Result<Vec<BuiltBook>, String> {
             };
         }
         if source.page_indices.is_empty() { source.page_indices = (0..count).collect(); }
-        starts.push((first, count));
+        part_counts.push((first, count));
     }
     let book = &book;
     let (custom_cover, custom_index) = (book.custom_cover.as_deref(), book.custom_index.as_deref());
-    let pdfs: Vec<SourcePdfs> = book.sources.iter().zip(starts).map(|(source, (first, count))| SourcePdfs { count,
-        parts: source.parts.iter().zip(first).map(|(part, at)| (match part { BookPart::Pdf { bytes, .. } => Some(&bytes[..]), _ => None }, at)).collect() }).collect();
+    let mut pdfs = Vec::with_capacity(book.sources.len());
+    for (source, (first, count)) in book.sources.iter().zip(part_counts) {
+        let mut parts = Vec::with_capacity(source.parts.len());
+        for (part, start) in source.parts.iter().zip(first) {
+            let pdf = match part {
+                BookPart::Pdf { bytes, marks, role, .. } => Some(if marks.is_empty() || book.front_only {
+                    std::borrow::Cow::Borrowed(&bytes[..])
+                } else {
+                    std::borrow::Cow::Owned(legalpdf::write_annotations(bytes, marks, role.as_deref().unwrap_or("source"), true).map_err(|e| e.to_string())?)
+                }),
+                BookPart::Missing { .. } => None,
+            };
+            parts.push((pdf, start));
+        }
+        pdfs.push(SourcePdfs { count, parts });
+    }
     let layout = Layout::of(book);
     let Layout { federal, show_pages, grouped, body, leading, title_x, page_right, pages_column, source_x, top, bottom, .. } = layout;
     let (tab_pages, right_hand, front_only) = (book.tab_pages, book.right_hand_starts, book.front_only);
@@ -759,9 +782,17 @@ fn alberta_cover(c: &mut Composer, page: usize, regular: usize, bold: usize, boo
 #[serde(rename_all = "camelCase")]
 pub struct FilingEntry { #[serde(flatten)] pub row: BookRow, #[serde(default)] #[cfg_attr(feature = "binding-types", ts(as = "Option<Vec<BookPart>>", optional))] pub parts: Vec<BookPart> }
 
+#[derive(Serialize)]
+#[cfg_attr(feature = "binding-types", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct RenderedPdf {
+    pub bytes: Buffer,
+    pub page_count: usize,
+}
+
 /// A filing PDF with its table of authorities after it: each authority in full, its link printed beneath it for a
 /// reader on paper, linked to its PDF appended after the table or else to its address.
-pub fn render_filing(filing: &[u8], entries: &[FilingEntry]) -> Result<(Vec<u8>, usize), String> {
+pub fn render_filing(filing: &[u8], entries: &[FilingEntry]) -> Result<RenderedPdf, String> {
     let mut c = Composer::new();
     let (regular, italic, bold) = (c.font(Face::Times), c.font(Face::TimesItalic), c.font(Face::TimesBold));
     c.append(filing, None).map_err(|_| "The imported filing PDF could not be opened.".to_owned())?;
@@ -793,7 +824,14 @@ pub fn render_filing(filing: &[u8], entries: &[FilingEntry]) -> Result<(Vec<u8>,
         for part in &entry.parts {
             let first = c.page_count();
             match part {
-                BookPart::Pdf { bytes, .. } => { c.append(bytes, None).map_err(|e| e.to_string())?; }
+                BookPart::Pdf { bytes, marks, role, .. } => {
+                    let annotated: std::borrow::Cow<'_, [u8]> = if marks.is_empty() {
+                        std::borrow::Cow::Borrowed(&bytes[..])
+                    } else {
+                        std::borrow::Cow::Owned(legalpdf::write_annotations(bytes, marks, role.as_deref().unwrap_or("source"), true).map_err(|e| e.to_string())?)
+                    };
+                    c.append(&annotated, None).map_err(|e| e.to_string())?;
+                }
                 BookPart::Missing { detail, federal } => { let page = c.add_page(612.0, 792.0); missing_page(&mut c, page, &entry.row, detail.as_deref(), *federal); }
             }
             starts[index].get_or_insert(first);
@@ -807,9 +845,18 @@ pub fn render_filing(filing: &[u8], entries: &[FilingEntry]) -> Result<(Vec<u8>,
     let mut outline = vec![Outline::page("Filing document", 0, Vec::new()), Outline::page("Table of Authorities", table_start, Vec::new())];
     if let Some(first) = appended.first().and_then(|a| a.page_index) { outline.push(Outline::page("Appended authorities", first, appended)); }
     c.set_outline(outline, true);
-    let pages = c.page_count();
+    let page_count = c.page_count();
     let out = c.save(&Meta { title: "Filing with Table of Authorities", subject: "", creator: "Beaver", producer: "Beaver", lang: None, xmp: false }, false).map_err(|e| e.to_string())?;
-    Ok((out, pages))
+    Ok(RenderedPdf { bytes: Buffer(out), page_count })
+}
+
+#[derive(Serialize)]
+#[cfg_attr(feature = "binding-types", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct FinalPdf {
+    pub bytes: Buffer,
+    pub page_count: usize,
+    pub warnings: Vec<(usize, String)>,
 }
 /// The final PDF: the brief (`brief` long, first in the bytes), a blank page after it where the book starts its
 /// authorities on right-hand pages and the brief's pages are odd in number, then each volume of the book under its
@@ -837,7 +884,7 @@ pub struct FinalLink { pub uri: String, #[serde(default)] pub to: Option<(usize,
 
 /// The final PDF, its page count, and each link (by its place in `links`) not made, and why: its `missing`,
 /// "citation-location" where its citation could not be placed, or "web-link" where the brief links it to a web page.
-pub fn render_final(plan: &FinalPlan, bytes: &[u8]) -> Result<(Vec<u8>, usize, Vec<(usize, String)>), String> {
+pub fn render_final(plan: &FinalPlan, bytes: &[u8]) -> Result<FinalPdf, String> {
     let (brief, mut rest) = bytes.split_at_checked(plan.brief).ok_or("The final PDF's parts are shorter than it says.")?;
     let mut c = Composer::open(brief).map_err(|_| "The brief PDF could not be opened for final export.".to_owned())?;
     let pages = c.page_count();
@@ -888,8 +935,8 @@ pub fn render_final(plan: &FinalPlan, bytes: &[u8]) -> Result<(Vec<u8>, usize, V
         }
     }
     c.set_outline(outline, true);
-    let pages = c.page_count();
+    let page_count = c.page_count();
     let out = c.save(&Meta { title: "Brief and Book of Authorities", subject: "Brief and its book of legal authorities", creator: "Beaver", producer: "Beaver", lang: None, xmp: true }, true)
         .map_err(|e| e.to_string())?;
-    Ok((out, pages, warnings))
+    Ok(FinalPdf { bytes: Buffer(out), page_count, warnings })
 }

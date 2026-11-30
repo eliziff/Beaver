@@ -2,7 +2,4 @@
 import type { CompareAbstention } from "./CompareAbstention";
 import type { CompareChange } from "./CompareChange";
 
-/**
- * The new version with the old one's changes tracked, each change, and what the redline leaves unshown.
- */
 export type Compared = { bytes: Buffer, changes: Array<CompareChange>, abstentions: Array<CompareAbstention>, };

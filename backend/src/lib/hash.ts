@@ -3,9 +3,13 @@ import { canonicalJson } from "mike/shared/canonical-json.mjs";
 
 export { canonicalJson };
 
-/** Hex SHA-256 of a string or buffer. The one hashing helper — do not redefine locally. */
-export function sha256(value: string | Buffer): string {
+/** Hex SHA-256 of a string or byte view. The one hashing helper — do not redefine locally. */
+export function sha256(value: string | Uint8Array): string {
   return createHash("sha256").update(value).digest("hex");
+}
+
+export function sha256Base64Url(value: string | Uint8Array): string {
+  return createHash("sha256").update(value).digest("base64url");
 }
 
 export const canonicalJsonSha256 = (value: unknown) => sha256(canonicalJson(value));

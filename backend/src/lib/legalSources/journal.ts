@@ -1,6 +1,5 @@
-import crypto from "node:crypto";
-import path from "node:path";
-import { legalProviderDatabase, storeExists } from "../legalDataPath";
+import { configuredStorePath, legalProviderDatabase, storeExists } from "../legalDataPath";
+import { sha256Base64Url } from "../hash";
 import { structureNative } from "../structureNative";
 import { isUnitedStatesSearch } from ".";
 import type { LegalSourceProvider, LegalSourceSearchRequest, LegalSourceReference } from ".";
@@ -10,15 +9,12 @@ import type { JournalDocument } from "mike/shared/engine-types/JournalDocument";
 export type JournalArticleDocument = JournalDocument;
 
 // Where the journal files are, as this host's settings place them; the engine reads them.
-export const journalStores = () => {
-  const configured = (name: string) => process.env[name]?.trim() ? path.resolve(process.env[name]!.trim()) : null;
-  return {
-    configured: configured("MIKE_PUBLIC_ENDPOINT_DB"),
-    shared: legalProviderDatabase("journals", "public_endpoint.db"),
-    search: configured("MIKE_PUBLIC_ENDPOINT_FTS_DB") ?? legalProviderDatabase("journals", "public_endpoint-search.sqlite"),
-    contracts: configured("MIKE_JOURNAL_FINAL_CONTRACT_DB") ?? legalProviderDatabase("journals", "journals.db"),
-  };
-};
+export const journalStores = () => ({
+  configured: configuredStorePath("MIKE_PUBLIC_ENDPOINT_DB"),
+  shared: legalProviderDatabase("journals", "public_endpoint.db"),
+  search: configuredStorePath("MIKE_PUBLIC_ENDPOINT_FTS_DB", "journals", "public_endpoint-search.sqlite"),
+  contracts: configuredStorePath("MIKE_JOURNAL_FINAL_CONTRACT_DB", "journals", "journals.db"),
+});
 
 /** `names` searches only what a citation names an article by, in the index's small table of those. */
 const findArticles = (query: string, size?: number, options: Pick<LegalSourceSearchRequest,
@@ -50,9 +46,7 @@ async function viewer(identifier: string) {
     slices: viewer.slices,
     truncated: viewer.truncated,
   };
-  const digest = crypto.createHash("sha256")
-    .update(JSON.stringify([viewer.documentRevision, payload.reference, payload.metadata]))
-    .digest("base64url");
+  const digest = sha256Base64Url(JSON.stringify([viewer.documentRevision, payload.reference, payload.metadata]));
   return { payload, native: article.native, etag: `"${digest}"` };
 }
 
@@ -73,7 +67,11 @@ function journalReference(document: JournalArticleDocument) {
 const provider: LegalSourceProvider<{ document: JournalArticleDocument }> = {
   id: "journal",
   // An article is looked for only where the journals database is on this computer.
-  canResolve: ({ kind }) => kind === "journal" && storeExists(structureNative().journalPath(journalStores())),
+  canResolve: ({ kind }) => {
+    if (kind !== "journal") return false;
+    try { return storeExists(structureNative().journalPath(journalStores())); }
+    catch { return false; }
+  },
   async resolve(request) {
     const articleId = structureNative().journalNamed(journalStores(), [request.text, ...(request.alternateTexts ?? [])]);
     const article = articleId === null ? null : await document(String(articleId));

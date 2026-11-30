@@ -5,11 +5,13 @@
 
 #[cfg(feature = "legalpdf")]
 use crate::engine::NativeProduct;
-use crate::dispatch::Progress;
 use crate::engine::{CoreResult, Failure, NativeDocument};
+use crate::rpc::Progress;
 #[cfg(feature = "formats")]
 use document_formats as formats;
-use legal_structure::{analyze_instrument, utf16_prefix_ceil, DocumentStructure};
+#[cfg(feature = "beaver")]
+use legal_structure::utf16_prefix_ceil;
+use legal_structure::{analyze_instrument, DocumentStructure};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
@@ -40,6 +42,7 @@ pub struct SourceRequest {
 }
 
 /// What text is read of a source: with `drafting`, a Word document's drafting text; at most `limit` UTF-16 units.
+#[cfg(feature = "beaver")]
 #[derive(Deserialize)]
 #[cfg_attr(feature = "binding-types", derive(ts_rs::TS), ts(rename = "SourceTextRequest"))]
 #[serde(rename_all = "camelCase")]
@@ -130,6 +133,7 @@ fn format_text(format: Format, file_type: &str, bytes: &[u8]) -> Result<String, 
 
 /// The text of a source that is not read through a PDF: Word's (its drafting text where asked, its own text where the
 /// drafting text cannot be read), or its format reader's; at most `limit` UTF-16 units.
+#[cfg(feature = "beaver")]
 pub fn source_text(bytes: &[u8], request: TextRequest) -> Result<String, Failure> {
     let format = format_of(&request.file_type)?;
     let bytes = bounded(bytes, &request.file_type, &request.source_sha256, false)?;
@@ -146,6 +150,7 @@ pub fn source_text(bytes: &[u8], request: TextRequest) -> Result<String, Failure
     output_bounded(limited(format_text(format, &request.file_type, bytes)?, request.limit))
 }
 
+#[cfg(feature = "beaver")]
 fn limited(mut text: String, limit: Option<u32>) -> String {
     if let Some(limit) = limit {
         text.truncate(utf16_prefix_ceil(&text, limit as usize).len());
@@ -184,7 +189,7 @@ pub fn open_source(bytes: &[u8], request: SourceRequest, progress: Progress) -> 
             Ok(match (format, mode) {
                 #[cfg(feature = "docx")]
                 (Format::Docx, Mode::Text) => legal_pdf_language::analyze_docx_bytes(bytes, id.clone()).map_err(|error| error.to_string())?,
-                #[cfg(feature = "docx")]
+                #[cfg(all(feature = "docx", feature = "beaver"))]
                 (Format::Docx, Mode::Drafting) => legal_pdf_language::analyze_docx_drafting_bytes(bytes, document_id.clone())
                     .map_err(|error| error.to_string())?,
                 #[cfg(feature = "formats")]
