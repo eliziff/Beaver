@@ -3,17 +3,6 @@ import type { AnnotationMark } from "./AnnotationMark";
 import type { NativeDocument } from "./NativeDocument";
 
 /**
- * One of the source's PDFs, in the order the book joins them: its reading (the pages recognition read, where only
- * some were, are read from it and the rest from `native`), else, where its text could not be read, its count of pages
- * as attached or its bytes to count them in; and its marks where they were reviewed. None: a page the book adds in
- * place of a missing PDF.
+ * One of a source's PDFs in an `authorityReading` request, carrying document handles from JS.
  */
-export type Part = { document?: NativeDocument, pages?: number, bytes?: Uint8Array, native?: NativeDocument, recognizedPages?: Array<number>, saved?: Array<AnnotationMark>, 
-/**
- * Its marks place a paragraph only where its number is printed on it (a PDF the filer attached).
- */
-requirePrinted?: boolean, 
-/**
- * Only its cited pages are placed: it was not read for its passages.
- */
-pagesOnly?: boolean, };
+export type Part = { document?: NativeDocument, pages?: number, bytes?: Uint8Array, native?: NativeDocument, recognizedPages?: Array<number>, saved?: Array<AnnotationMark>, requirePrinted?: boolean, pagesOnly?: boolean, };

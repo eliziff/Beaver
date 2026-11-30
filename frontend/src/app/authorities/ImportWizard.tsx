@@ -6,14 +6,14 @@ import { cn } from "@/app/lib/utils";
 import { courtCover } from "../../../../shared/authorities-cover.mjs";
 import { OptionCards, type CardOption } from "./OptionCards";
 import { authoritiesProfile } from "./profiles";
-import { MarkingSample, passageOptions } from "./AuthoritiesHighlightEditor";
-import { ArrangementChoices, AuthoritiesCourtField, CoverFields, FrontLayout, PAGE_KEYS, PagesStep,
-  FrontStep, IndexFields, StepTabs, useFilingContact, type OwnFront,
+import { ArrangementChoices, AuthoritiesCourtField, CoverFields, FrontLayout, MarkingSample, PAGE_KEYS,
+  PagesStep, FrontStep, IndexFields, passageOptions, StepTabs, useFilingContact, type OwnFront,
   type OwnPdfs, type Settings } from "./BookFront";
 import { FRONT_KEYS, PREVIEW_KEYS, Preview, previewActions, previewBook, type FrontSlot } from "./FrontPreview";
 import type { AuthoritiesBookSlot, AuthoritiesFile, AuthoritiesHost } from "./host";
 import type { AuthoritiesAction, AuthoritiesBuildSettings, AuthoritiesCover, AuthoritiesProduct,
   AuthoritiesProfileId } from "./types";
+import { pickSinglePdf } from "./workspaceHelpers";
 
 export const SOURCE_OPTIONS: ReadonlyArray<CardOption<AuthoritiesBuildSettings["sourceMode"]>> = [
   { value: "automatic", label: "Automatic sources",
@@ -89,8 +89,7 @@ export function ImportWizard({ file, host, draft, remembered, jurisdictionOrder,
   const [cover, setCover] = useState<AuthoritiesCover>();
   // A cover or index of the user's own, added once the import finishes.
   const [own, setOwn] = useState<Record<FrontSlot, OwnFront>>({ cover: { own: false }, index: { own: false } });
-  const pdfs: OwnPdfs = { attach: !!host.attachBookPdf,
-    choose: host.pickFiles ? async () => (await host.pickFiles!({ multiple: false, accept: "pdf" }).catch(() => []))[0] : undefined };
+  const pdfs: OwnPdfs = { attach: !!host.attachBookPdf, choose: pickSinglePdf(host) };
   const ownFor = (slot: FrontSlot) => (value: OwnFront) => setOwn((current) => ({ ...current, [slot]: value }));
   // The cover as the draft will hold it under the court chosen here: the court's party roles, until a
   // party is named.
@@ -103,7 +102,10 @@ export function ImportWizard({ file, host, draft, remembered, jurisdictionOrder,
   const choose = (patch: Partial<Settings>) => setChosen((current) => ({ ...current, ...patch }));
   const profile = authoritiesProfile(profileId);
   const book = (profile.locked?.outputMode ?? profile.defaults.outputMode) !== "table";
-  const finish = () => onFinish((state) => importActions(state, profileId, settings, shownCover, WIZARD_KEYS),
+  const finish = () => onFinish((state) => {
+    const fallback = courtCover(cover ?? state.cover ?? EMPTY_COVER, state.settings.profileId, profileId);
+    return importActions(state, profileId, settings, fallback, WIZARD_KEYS);
+  },
     { profileId, sourceMode: settings.sourceMode, passageMarking: settings.passageMarking },
     (["cover", "index"] as const).flatMap((slot) => book && own[slot].own && own[slot].chosen ? [[slot, own[slot].chosen!] as const] : []));
   // A brief that could not be read stops the import where it is: its error shows and the steps stay usable.

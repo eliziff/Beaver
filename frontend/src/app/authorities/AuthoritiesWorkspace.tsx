@@ -1,9 +1,9 @@
 import { CitationReview, noteLabels, pinpointEdit, placedPins } from "./CitationReview";
 import { QuotationReview, type Finding } from "./QuotationFinding";
-import { StepProgress } from "./StepSection";
+import { StepProgress } from "./OptionCards";
 import { ChevronRight, FilePlus2, Plus, Settings2 } from "lucide-react";
-import { startTransition, useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState,
-  type ReactNode } from "react";
+import { createContext, startTransition, useCallback, useContext, useEffect, useEffectEvent, useLayoutEffect, useMemo,
+  useRef, useState, type ReactNode } from "react";
 import { toValue, useMachine } from "@/app/lib/useMachine";
 import { WorkspaceHeader } from "@/app/components/shared/WorkspaceHeader";
 import type { Document } from "@/app/lib/api/documents";
@@ -18,17 +18,16 @@ import { openPdfAhead } from "@/app/components/shared/views/PdfCanvas";
 import { scannedPdfs, useSourceOcr } from "./sourceOcr";
 import type { AuthoritiesBookSlot, AuthoritiesFile, AuthoritiesHost, AuthoritiesSourceIssue } from "./host";
 import type { AuthoritiesAction, AuthoritiesBuildReceipt, AuthoritiesBuildSettings, AuthoritiesProduct,
-  AuthoritiesDiscrepancy, AuthoritiesDiscrepancyRequest, AuthorityIdentity } from "./types";
+  AuthoritiesDiscrepancy, AuthoritiesDiscrepancyRequest } from "./types";
 import { authorityProcedure } from "../../../../shared/authorities-order.mjs";
 import { canonicalJson } from "../../../../shared/canonical-json.mjs";
 import { AuthoritiesHighlights } from "./AuthoritiesHighlightEditor";
 import { BuildPanel, type ActionHandler } from "./BuildPanel";
-import { useSourceCopies } from "./sourceCopies";
 import { useSourceGathering, type GatherWork } from "./useSourceGathering";
 import { AutomaticStart, DraftsPanel, Loading, ManualStart, Status } from "./WorkspaceStart";
 import {
-  activeStep, allFindings, authorityName, bookPreferences, changedSettings, discrepancyKey, draftMode, errorText, FRAME,
-  lastDraftKey, loadPreferences, metadata, missingSources, nextViewedStep, NO_SOURCE_ISSUES, NO_TABS,
+  activeStep, allFindings, authorityName, bookPreferences, discrepancyKey, draftMode, errorText, filterSettingsActions, FRAME,
+  isAbortError, lastDraftKey, loadPreferences, metadata, missingSources, nextViewedStep, NO_SOURCE_ISSUES, NO_TABS,
   orderedOccurrences, PREFERENCES, previewEdit, reachedStep, relinkable, sourceIssueKey, spanOverlap, STEP_PROGRESS,
   STEPS, TABS, type Step, type ViewedStep, type WorkspaceTab,
 } from "./workspaceHelpers";
@@ -95,19 +94,6 @@ function unreadableLocalFiles(draft: AuthoritiesProduct | undefined, sourceIssue
   });
 }
 
-function workspaceBusyText(stepOperation: string, building: boolean, pendingImport: boolean, operation: string) {
-  if (stepOperation) return "";
-  if (building) return "Building outputs";
-  if (pendingImport) return "Finding citations";
-  return operation || "Updating authorities";
-}
-
-function draftReviewStatus(hasResult: boolean, reviewKey: string, app: boolean, gathered: boolean, phase: string) {
-  if (hasResult) return "done" as const;
-  if (reviewKey || (!app && !gathered)) return "running" as const;
-  return phase === "failed" ? "failed" as const : "unavailable" as const;
-}
-
 function AuthoritiesHeaderBar({ host, app, draft, tab, busy, locked, headerActions, onChangeTab, onNewDraft,
   onOpenSettings, onRename, onDuplicate, onDelete }: {
   host: AuthoritiesHost; app?: AuthoritiesApp; draft?: AuthoritiesProduct; tab: WorkspaceTab;
@@ -120,7 +106,7 @@ function AuthoritiesHeaderBar({ host, app, draft, tab, busy, locked, headerActio
     ariaLabel="Authorities sections" variant="dock" panelId="authorities-panel"
     className="min-h-0 border-0 bg-transparent px-0 py-0 sm:px-0 max-[22rem]:[&_.tab-list]:justify-between max-[22rem]:[&_.tab-list]:gap-0 max-[22rem]:[&_[role=tab]]:px-1" /><Button
     type="button" variant="outline" className="h-9 border-gray-400" disabled={!draft || busy || locked} title={draft ? undefined : "No draft is open"}
-    onClick={() => onNewDraft()}><Plus /> New</Button>{headerActions}{host.outputFolder && <Button type="button"
+    onClick={() => onNewDraft()}><Plus /> New</Button>{headerActions}{(host.outputFolder || host.offlineLegalData || host.clearData) && <Button type="button"
       variant="outline" aria-label="Settings" className="h-9 w-9 shrink-0 border-gray-400 px-0 sm:w-auto sm:px-4"
       disabled={busy || locked} onClick={onOpenSettings}>
       <Settings2 /><span className="hidden sm:inline">Settings</span></Button>}</>;
@@ -131,20 +117,29 @@ function AuthoritiesHeaderBar({ host, app, draft, tab, busy, locked, headerActio
     : <WorkspaceHeader className={frameClass} title="Authorities" headerActions={headerControls} />;
 }
 
-function pendingImportActions(state: AuthoritiesProduct["state"], actions: AuthoritiesAction[]): AuthoritiesAction[] {
-  return actions.flatMap((action): AuthoritiesAction[] => {
-    if (action.type !== "set-settings") return [action];
-    const settings = changedSettings(state, action.settings);
-    return Object.keys(settings).length ? [{ ...action, settings }] : [];
-  });
-}
+type WorkspaceProps = {
+  host: AuthoritiesHost;
+  app?: AuthoritiesApp;
+  headerActions?: ReactNode;
+  onDraftChange?: (draft: AuthoritiesProduct | undefined, synced: boolean) => void;
+  onFocusChange?: (focus?: WorkProductFocus) => void;
+  refreshToken?: WorkProductRefresh;
+  initialDraftId?: string;
+  projectId?: string;
+  locked?: boolean;
+  LibraryPicker?: LibraryPicker;
+  jurisdictionOrder?: string[];
+  /** A workflow launch asks for a fresh draft instead of the remembered one. */
+  initialNewDraft?: boolean;
+  onInitialConsumed?: () => void;
+};
 
-function StepActionBar({ statusLine, host, importedRole, importedIssue, briefMoved, busy, gather, work, stepOperation,
-  stepError, stepNext }: {
-  statusLine: ReactNode; host: AuthoritiesHost; importedRole?: string; importedIssue?: AuthoritiesSourceIssue;
-  briefMoved: boolean; busy: boolean; gather: ReturnType<typeof useSourceGathering>; work: GatherWork;
-  stepOperation: string; stepError: string; stepNext?: () => void;
-}) {
+type WorkspaceModel = ReturnType<typeof useAuthoritiesModel>;
+const WorkspaceContext = createContext<WorkspaceModel | null>(null);
+const useWorkspace = () => useContext(WorkspaceContext)!;
+
+function StepActionBar({ statusLine, stepNext }: { statusLine: ReactNode; stepNext?: () => void }) {
+  const { host, importedRole, importedIssue, briefMoved, busy, gather, work, stepOperation, stepError } = useWorkspace();
   return <>{statusLine}
     {importedRole && host.relinkSource && (relinkable(importedIssue) || briefMoved) && <Button type="button"
       variant="outline" className="h-9 border-gray-400" disabled={busy}
@@ -156,52 +151,9 @@ function StepActionBar({ statusLine, host, importedRole, importedIssue, briefMov
       onClick={stepNext}>Next<ChevronRight /></Button></>;
 }
 
-type WorkspaceCtx = {
-  host: AuthoritiesHost; app?: AuthoritiesApp; draft?: AuthoritiesProduct; shown?: AuthoritiesProduct;
-  tab: WorkspaceTab; globalTab: boolean; busy: boolean; building: boolean; locked: boolean; headerActions?: ReactNode;
-  drafts: WorkProductMetadata[]; draftsLoading: boolean; awaitingRestore: boolean; stepping: boolean; reviewing: boolean;
-  reviewable: boolean; status: string; reviewError: string; error: string; message: string; busyText: string;
-  importedRole?: string; importedIssue?: AuthoritiesSourceIssue; briefMoved: boolean; gather: ReturnType<typeof useSourceGathering>;
-  work: GatherWork; stepOperation: string; stepError: string; stepNext?: () => void;
-  stage: Step; steps: ReturnType<typeof workspaceStepMeta>["steps"]; citationsVisible: boolean; reviewed: string;
-  citationsPanel: React.RefObject<HTMLElement | null>; occurrences: ReturnType<typeof orderedOccurrences>;
-  authorities: AuthorityIdentity[]; authorityTabs: Map<string, string>; authorityGroups: Map<string, string>;
-  authorityPlan: ReturnType<typeof authorityProcedure>; missingPdfs: AuthorityIdentity[];
-  copies: ReturnType<typeof useSourceCopies>; sourceIssues: Record<string, AuthoritiesSourceIssue>;
-  sourceAccessVersion: number; sourceLabel: string; convertsWord?: boolean; jurisdictionOrder: string[];
-  buildLinks?: { draftId: string; revision: number; warnings: NonNullable<AuthoritiesBuildReceipt["linkWarnings"]> };
-  bookFiles: BookFiles; ocr: ReturnType<typeof useSourceOcr>; scannedSources: ReturnType<typeof scannedPdfs>;
-  selected?: ReturnType<typeof orderedOccurrences>[number]; findings: Finding[]; openFindings: Finding[];
-  currentReview?: { id: string; key: string; items: AuthoritiesDiscrepancy[]; error: string };
-  findingId: string; revealFinding: (node: HTMLDivElement | null) => void; revealed: number;
-  notes: Map<string, string | undefined>; citationsCheck: ReturnType<typeof draftReviewStatus>;
-  attachLibraryAvailable: boolean; libraryAvailable: boolean; manualTitle: string; setManualTitle: (title: string) => void;
-  preferences: Remembered; setPreferences: (next: Remembered) => void;
-  draftRef: React.MutableRefObject<AuthoritiesProduct | undefined>; dialog: Dialog; closeDialog: () => void;
-  pendingImport?: PendingImport; importKey: number; cancelImport: () => void;
-  finishImport: Parameters<typeof WorkspaceModals>[0]["finishImport"]; projectId?: string;
-  LibraryPicker?: LibraryPicker; chooseLibrary: (document: Document) => void;
-  accessOpen: boolean; unreadable: ReturnType<typeof unreadableLocalFiles>; accessPrompt?: { draftId: string; denied: boolean };
-  setAccessPrompt: React.Dispatch<React.SetStateAction<{ draftId: string; denied: boolean } | undefined>>;
-  requestSourceAccess: () => Promise<void>; setDrafts: React.Dispatch<React.SetStateAction<WorkProductMetadata[]>>;
-  changeTab: (next: WorkspaceTab) => void; newDraft: (forget?: boolean) => void;
-  openSource: (role: string, quote?: string) => void; openFinding: (id: string) => void;
-  resolveDiscrepancy: DiscrepancyHandler; viewStep: (value: Step) => void; act: ActionHandler;
-  adopt: (next?: AuthoritiesProduct, navigate?: boolean, preserveTab?: boolean) => boolean;
-  pickFiles: (multiple: boolean, accept: "source" | "pdf", done: (files: AuthoritiesFile[]) => void) => Promise<void>;
-  setDialog: (next: Dialog) => void; setSelectedId: (id: string) => void;
-  setFailure: (next: { text: string; inStep?: boolean } | undefined) => void;
-  setFindingId: (id: string) => void; build: () => Promise<void>; doing: <T>(label: string, task: () => Promise<T>) => Promise<T>;
-  travel: (back: boolean) => boolean; onFocusChange?: (focus?: WorkProductFocus) => void;
-  queueFile: (selected?: AuthoritiesFile) => void;
-  run: <T>(operationFn: () => Promise<T>, done: (value: T) => void, success?: string, started?: GatherWork) => Promise<void>;
-  abortBuilding: () => void;
-};
-type DraftCtx = WorkspaceCtx & { draft: AuthoritiesProduct; shown: AuthoritiesProduct };
-
-function WorkspaceStartView({ ctx }: { ctx: WorkspaceCtx }) {
+function WorkspaceStartView() {
   const { tab, host, manualTitle, setManualTitle, preferences, setPreferences, jurisdictionOrder,
-    busy, attachLibraryAvailable, libraryAvailable, sourceLabel, pickFiles, queueFile, gather, setDialog } = ctx;
+    busy, attachLibraryAvailable, libraryAvailable, sourceLabel, pickFiles, queueFile, gather, setDialog } = useWorkspace();
   if (tab === "drafts") return null;
   if (tab === "manual") {
     return <ManualStart title={manualTitle} busy={busy} onTitle={setManualTitle}
@@ -217,19 +169,21 @@ function WorkspaceStartView({ ctx }: { ctx: WorkspaceCtx }) {
     sourceLabel={sourceLabel} />;
 }
 
-function DraftStepBody({ ctx, sourceSettings, download }: {
-  ctx: DraftCtx; sourceSettings: ReactNode; download: (documentId: string, versionId: string, filename: string) => void;
+function DraftStepBody({ sourceSettings, download }: {
+  sourceSettings: ReactNode; download: (documentId: string, versionId: string, filename: string) => void;
 }) {
-  const { host, app, draft, shown, stage, reviewing, occurrences, authorities, authorityTabs, authorityGroups,
-    authorityPlan, missingPdfs, copies, sourceIssues, sourceLabel, busy, building, message, convertsWord,
+  const ws = useWorkspace();
+  const draft = ws.draft!, shown = ws.shown!;
+  const { host, app, stage, reviewing, occurrences, authorities, authorityTabs, authorityGroups,
+    authorityPlan, missingPdfs, sourceIssues, sourceLabel, busy, building, message, convertsWord,
     jurisdictionOrder, buildLinks, bookFiles, gather, ocr, scannedSources, attachLibraryAvailable, openSource,
-    act, adopt, pickFiles, setDialog, setFailure, build, abortBuilding } = ctx;
+    act, adopt, pickFiles, setDialog, setFailure, build, abortBuilding } = ws;
   if (reviewing) return null;
   const manual = draft.state.import.kind === "manual";
   return <div className="mx-auto max-w-[56rem] [&>*:first-child]:mt-2">
     {stage === "sources" && <><Sources key={draft.id} draft={shown} occurrences={occurrences} finding={gather.finding || !!app?.embedded?.finding}
       citedIn={app?.citedIn} ocr={ocr} settings={sourceSettings} authorities={authorities} tabs={app ? NO_TABS : authorityTabs}
-      groups={authorityGroups} busy={busy} sourceIssues={sourceIssues} copies={copies} sourceLabel={sourceLabel}
+      groups={authorityGroups} busy={busy} sourceIssues={sourceIssues} excerptPages={host.excerptPages} sourceLabel={sourceLabel}
       watchedFolder={gather.watchedFolder} onAction={act} onEditIdentity={(authority) => setDialog({ kind: "edit", authority })}
       onRetrySource={gather.retryPublisherSource} onOpenSource={host.readSource ? openSource : undefined}
       onAdd={() => setDialog({ kind: "add" })} onAttach={(id, file) => gather.attach(id, file && { file })}
@@ -254,13 +208,13 @@ function DraftStepBody({ ctx, sourceSettings, download }: {
   </div>;
 }
 
-function ReviewSections({ ctx, openFindingSource }: {
-  ctx: DraftCtx; openFindingSource?: (finding: AuthoritiesDiscrepancy) => void;
-}) {
-  const { host, app, draft, shown, reviewing, citationsVisible, reviewed, citationsPanel, sourceAccessVersion,
+function ReviewSections({ openFindingSource }: { openFindingSource?: (finding: AuthoritiesDiscrepancy) => void }) {
+  const ws = useWorkspace();
+  const draft = ws.draft!, shown = ws.shown!;
+  const { host, app, reviewing, citationsVisible, reviewed, citationsPanel, sourceAccessVersion,
     occurrences, selected, authorities, findings, citationsCheck, busy, setSelectedId, act, travel, revealed,
     onFocusChange, openFinding, findingId, revealFinding, currentReview, openFindings, notes, error,
-    resolveDiscrepancy, setFindingId } = ctx;
+    resolveDiscrepancy, setFindingId } = ws;
   const reviewable = draft.state.import.kind === "document";
   return <>
     {reviewable && (reviewed === draft.id || reviewing) && <div inert={!citationsVisible} aria-hidden={!citationsVisible || undefined}
@@ -283,16 +237,14 @@ function ReviewSections({ ctx, openFindingSource }: {
   </>;
 }
 
-function DraftStepView({ ctx, sourceSettings, stepActions }: {
-  ctx: DraftCtx; sourceSettings: ReactNode; stepActions: ReactNode;
-}) {
-  const { host, app, draft, globalTab: hidden, stage, steps, viewStep, openSource, setFailure } = ctx;
+function DraftStepView({ sourceSettings, stepActions }: { sourceSettings: ReactNode; stepActions: ReactNode }) {
+  const { host, app, draft, globalTab: hidden, stage, steps, viewStep, openSource, setFailure } = useWorkspace();
   const download = (documentId: string, versionId: string, filename: string) => {
     void host.download(documentId, versionId).then((blob) => downloadBlob(blob, filename))
       .catch((caught) => setFailure({ text: errorText(caught) }));
   };
   const openFindingSource = host.readSource ? (finding: AuthoritiesDiscrepancy) => {
-    const src = draft.state.authorities[finding.authorityId]?.source;
+    const src = draft!.state.authorities[finding.authorityId]?.source;
     const role = src?.kind === "attached" ? src.sources[0]?.bindingRole : undefined;
     if (role) openSource(role, (finding.found ?? finding.cited).text);
   } : undefined;
@@ -304,15 +256,15 @@ function DraftStepView({ ctx, sourceSettings, stepActions }: {
     <div id="authorities-step" role={app?.embedded ? "region" : "tabpanel"} className="flow-root [&>*:first-child]:mt-2"
       {...app?.embedded ? { "aria-label": app.steps[stage] ?? stage }
         : { "aria-labelledby": `authorities-step-tab-${steps.findIndex(({ value }) => value === stage)}` }}>
-      <DraftStepBody ctx={ctx} sourceSettings={sourceSettings} download={download} />
-      <ReviewSections ctx={ctx} openFindingSource={openFindingSource} />
+      <DraftStepBody sourceSettings={sourceSettings} download={download} />
+      <ReviewSections openFindingSource={openFindingSource} />
     </div>
   </div>;
 }
 
 function useWorkspaceLifecycle({ host, draft, draftRef, preview, busy, projectId, requested, initialNewDraft, restoredScope,
   setRestoredScope, load, newDraft, adopt, setDrafts, setDraftsLoading, setFailure, setWordToPdf,
-  setReview, tabRef, latestWork, reviewRequest, ocr, refreshToken,
+  setReview, setReviewAbort, tabRef, latestWork, ocr, refreshToken,
   onDraftChange, onInitialConsumed, preferences, appReviewOff }: {
   host: AuthoritiesHost; draft?: AuthoritiesProduct; draftRef: React.MutableRefObject<AuthoritiesProduct | undefined>;
   preview?: AuthoritiesProduct; busy: boolean; projectId?: string; requested: string; initialNewDraft: boolean;
@@ -325,8 +277,9 @@ function useWorkspaceLifecycle({ host, draft, draftRef, preview, busy, projectId
   setFailure: React.Dispatch<React.SetStateAction<{ text: string; inStep?: boolean } | undefined>>;
   setWordToPdf: React.Dispatch<React.SetStateAction<{ host: AuthoritiesHost; value: boolean } | undefined>>;
   setReview: React.Dispatch<React.SetStateAction<{ id: string; key: string; items: AuthoritiesDiscrepancy[]; error: string } | undefined>>;
+  setReviewAbort: (controller: AbortController | null) => void;
   tabRef: React.MutableRefObject<WorkspaceTab>; latestWork: React.MutableRefObject<GatherWork>;
-  reviewRequest: React.MutableRefObject<AbortController | null>; ocr: ReturnType<typeof useSourceOcr>;
+  ocr: ReturnType<typeof useSourceOcr>;
   refreshToken?: WorkProductRefresh;
   onDraftChange?: (draft: AuthoritiesProduct | undefined, synced: boolean) => void;
   onInitialConsumed?: () => void; preferences: Remembered; appReviewOff: boolean;
@@ -365,24 +318,31 @@ function useWorkspaceLifecycle({ host, draft, draftRef, preview, busy, projectId
     void load(id, false, true).finally(() => setRestoredScope(scope));
   }, [projectId, requested, restoredScope, load, host.mode, draftRef, setRestoredScope]);
 
+  const syncRequested = useEffectEvent((id: string) => {
+    if (id === (draftRef.current?.id ?? "")) return;
+    if (!id) { adopt(undefined, true); return; }
+    void load(id, tabRef.current === "drafts");
+  });
   useEffect(() => {
-    if (requested === (draftRef.current?.id ?? "")) return;
-    if (!requested) { adopt(undefined, true); return; }
-    void load(requested, tabRef.current === "drafts");
-  }, [requested, projectId, adopt, load, draftRef, tabRef]);
+    syncRequested(requested);
+  }, [requested, projectId]);
 
   useEffect(() => { onDraftChange?.(draft, !!draft && !busy && !preview); }, [draft, busy, preview, onDraftChange]);
   useEffect(() => localStorage.setItem(PREFERENCES, JSON.stringify(preferences)), [preferences]);
   useEffect(() => () => {
     const running = latestWork.current;
     if (running.kind === "searching" || running.kind === "building") running.request.abort();
-    reviewRequest.current?.abort();
-  }, [latestWork, reviewRequest]);
+    setReviewAbort(null);
+  }, [latestWork, setReviewAbort]);
 
   const [idle, setIdle] = useState<AuthoritiesProduct>();
   useEffect(() => {
     if (!draft || preview || idle === draft) return;
-    if (idle?.id !== draft.id) { setIdle(draft); return; }
+    if (idle?.id !== draft.id) {
+      let timer = 0;
+      const frame = requestAnimationFrame(() => { timer = window.setTimeout(() => setIdle(draft), 120); });
+      return () => { cancelAnimationFrame(frame); clearTimeout(timer); };
+    }
     const timer = setTimeout(() => setIdle(draft), 1500);
     return () => clearTimeout(timer);
   }, [draft, preview, idle]);
@@ -408,18 +368,19 @@ function useWorkspaceLifecycle({ host, draft, draftRef, preview, busy, projectId
 
   const reviewKey = useMemo(() => discrepancyKey(settled), [settled]);
   useEffect(() => {
-    reviewRequest.current?.abort();
-    if (!draftId || !host.review || !reviewKey || appReviewOff) return;
-    const request = new AbortController(); reviewRequest.current = request;
+    setReviewAbort(null);
+    if (!draftId || !host.review || appReviewOff) return;
+    if (!reviewKey) { if (settled) setReview({ id: draftId, key: "", items: [], error: "" }); return; }
+    const request = new AbortController(); setReviewAbort(request);
     const id = draftId, key = reviewKey;
     void host.review(id, request.signal).then((items) => {
       if (!request.signal.aborted) setReview({ id, key, items, error: "" });
     }).catch((caught) => {
-      if (!request.signal.aborted && (caught as { name?: string })?.name !== "AbortError")
+      if (!request.signal.aborted && !isAbortError(caught))
         setReview({ id, key, items: [], error: `Source check unavailable. ${errorText(caught)}` });
-    }).finally(() => { if (reviewRequest.current === request) reviewRequest.current = null; });
+    }).finally(() => { setReviewAbort(null); });
     return () => request.abort();
-  }, [draftId, reviewKey, host, appReviewOff, reviewRequest, setReview]);
+  }, [draftId, reviewKey, host, appReviewOff, setReviewAbort, setReview]);
 
   useEffect(() => {
     const current = draftRef.current;
@@ -431,16 +392,17 @@ function useWorkspaceLifecycle({ host, draft, draftRef, preview, busy, projectId
   return { settled, citationKey, scannedSources, reviewKey };
 }
 
-function useDraftInspection({ host, draftId, draftRef, sourceKey, sourceAccessVersion, refreshToken, inspectionRequest,
-  relinked, setSourceIssueState, adoptSourceWrite, relinkAdopted, setFailure }: {
+function useDraftInspection({ host, draftId, draftRef, sourceKey, sourceAccessVersion, refreshToken, bumpInspection,
+  isCurrentInspection, setSourceIssueState, adoptSourceWrite, relinkAdopted, setFailure }: {
   host: AuthoritiesHost; draftId?: string; draftRef: React.MutableRefObject<AuthoritiesProduct | undefined>;
   sourceKey: string; sourceAccessVersion: number; refreshToken?: WorkProductRefresh;
-  inspectionRequest: React.MutableRefObject<number>; relinked: React.MutableRefObject<Set<string>>;
+  bumpInspection: () => number; isCurrentInspection: (request: number) => boolean;
   setSourceIssueState: React.Dispatch<React.SetStateAction<{ draftId: string; sourceKey: string; issues: Record<string, AuthoritiesSourceIssue> }>>;
   adoptSourceWrite: (next: AuthoritiesProduct) => boolean;
   relinkAdopted: (next: AuthoritiesProduct, role: string) => void;
   setFailure: React.Dispatch<React.SetStateAction<{ text: string; inStep?: boolean } | undefined>>;
 }) {
+  const relinked = useRef(new Set<string>());
   const relinkChanged = useEffectEvent((id: string, role: string) => host.relinkSource!(id, role)
     .then((next) => relinkAdopted(next, role)).catch((caught) => setFailure({ text: errorText(caught) })));
 
@@ -448,9 +410,9 @@ function useDraftInspection({ host, draftId, draftRef, sourceKey, sourceAccessVe
     let active = true;
     const current = draftRef.current;
     if (!current || current.id !== draftId) return () => { active = false; };
-    const request = ++inspectionRequest.current;
+    const request = bumpInspection();
     void host.inspectDraft(current).then((inspection) => {
-      if (!active || request !== inspectionRequest.current) return;
+      if (!active || !isCurrentInspection(request)) return;
       setSourceIssueState({ draftId: current.id, sourceKey: sourceIssueKey(current), issues: inspection.sourceIssues });
       const changed = Object.entries(inspection.sourceIssues).find(([role, issue]) =>
         issue.status === "changed" && !relinked.current.has(`${current.id}\0${role}`));
@@ -460,7 +422,7 @@ function useDraftInspection({ host, draftId, draftRef, sourceKey, sourceAccessVe
       }
     }).catch((caught) => active && setFailure({ text: errorText(caught) }));
     return () => { active = false; };
-  }, [draftId, sourceKey, sourceAccessVersion, refreshToken, host, draftRef, inspectionRequest, relinked, setFailure, setSourceIssueState]);
+  }, [draftId, sourceKey, sourceAccessVersion, refreshToken, host, draftRef, bumpInspection, isCurrentInspection, setFailure, setSourceIssueState]);
 
   useEffect(() => {
     const current = draftRef.current;
@@ -538,12 +500,12 @@ function useDraftEditing({ host, draftRef, saving, history, selectedRef, setPrev
   return { applyPending, change, travel };
 }
 
-function useImportAndBuild({ host, app, projectId, preferences, setPreferences, draftRef, importRequest, pendingImport,
+function useImportAndBuild({ host, app, projectId, preferences, setPreferences, draftRef, importRequest, setImportKey, pendingImport,
   setPendingImport, closeDialog, setFailure, setMessage, setDrafts, newDraft, adopt, adoptSourceWrite, gather, run,
   setDialog, inspectionRequest, setSourceIssueState, setBuildLinks }: {
   host: AuthoritiesHost; app?: AuthoritiesApp; projectId?: string; preferences: Remembered;
   setPreferences: (value: Remembered) => void; draftRef: React.MutableRefObject<AuthoritiesProduct | undefined>;
-  importRequest: React.MutableRefObject<number>; pendingImport?: PendingImport;
+  importRequest: React.MutableRefObject<number>; setImportKey: (next: number) => void; pendingImport?: PendingImport;
   setPendingImport: React.Dispatch<React.SetStateAction<PendingImport | undefined>>;
   closeDialog: () => void;
   setFailure: React.Dispatch<React.SetStateAction<{ text: string; inStep?: boolean } | undefined>>;
@@ -560,7 +522,8 @@ function useImportAndBuild({ host, app, projectId, preferences, setPreferences, 
 }) {
   function startImport(source: NonNullable<Parameters<AuthoritiesHost["create"]>[0]["source"]>, name: string) {
     closeDialog(); setFailure(undefined); setMessage("");
-    const request = ++importRequest.current, title = name.replace(/\.[^.]+$/u, "") || "Authorities";
+    const request = importRequest.current + 1; setImportKey(request);
+    const title = name.replace(/\.[^.]+$/u, "") || "Authorities";
     const staged = host.create({ source, title, projectId, settings: preferences }).then((next) => {
       if (request !== importRequest.current) { void host.drafts.remove(next.id).catch(() => undefined); return undefined; }
       adopt(next, true);
@@ -583,7 +546,7 @@ function useImportAndBuild({ host, app, projectId, preferences, setPreferences, 
     startImport({ kind: "file", selected }, selected.file.name);
   };
   function cancelImport() {
-    importRequest.current += 1; setPendingImport(undefined);
+    setImportKey(importRequest.current + 1); setPendingImport(undefined);
     const current = draftRef.current;
     if (!current) return;
     newDraft();
@@ -597,7 +560,7 @@ function useImportAndBuild({ host, app, projectId, preferences, setPreferences, 
     void pendingImport?.staged.then((created) => {
       if (!created || request !== importRequest.current) return;
       setPreferences(chosen); setPendingImport(undefined);
-      const pending = draftRef.current ? pendingImportActions(draftRef.current.state, actionsFor(draftRef.current.state)) : [];
+      const pending = draftRef.current ? filterSettingsActions(draftRef.current.state, actionsFor(draftRef.current.state)) : [];
       if (!draftRef.current || (!pending.length && !own.length)) return;
       void run(async () => {
         let current = draftRef.current!;
@@ -652,6 +615,12 @@ function workspaceSourceStatus(host: AuthoritiesHost, draft: AuthoritiesProduct 
   };
 }
 
+const busyTextOf = (stepOperation: string, building: boolean, pendingImport: boolean, operation: string) =>
+  stepOperation ? "" : building ? "Building outputs" : pendingImport ? "Finding citations" : operation || "Updating authorities";
+
+const reviewStatusOf = (hasResult: boolean, reviewKey: string, app: boolean, gathered: boolean, phase: string) =>
+  hasResult ? "done" as const : reviewKey || (!app && !gathered) ? "running" as const : phase === "failed" ? "failed" as const : "unavailable" as const;
+
 function workspaceUiStatus({ host, projectId, draft, sourceKey, sourceIssueState,
   accessPrompt, work, held, building, pendingImport, failure, error, message, reviewError, LibraryPicker, loading, requested, restoredScope, stage }: {
   host: AuthoritiesHost; projectId?: string; draft?: AuthoritiesProduct; sourceKey: string;
@@ -670,7 +639,7 @@ function workspaceUiStatus({ host, projectId, draft, sourceKey, sourceIssueState
   return {
     ...src, stepError, stepOperation, reviewable, libraryAvailable,
     status: (stepError ? "" : error) || message || reviewError,
-    busyText: workspaceBusyText(stepOperation, building, !!pendingImport, operation),
+    busyText: busyTextOf(stepOperation, building, !!pendingImport, operation),
     attachLibraryAvailable: libraryAvailable && !!host.attachLibraryPdf,
     sourceLabel: (draft?.projectId ?? projectId) ? "Project" : "Library",
     reviewing: reviewable && stage === "citations",
@@ -678,78 +647,51 @@ function workspaceUiStatus({ host, projectId, draft, sourceKey, sourceIssueState
   };
 }
 
-function workspaceStepMeta({ app, draft, tab, reached, stage, reviewing, preview, findingId, gather, viewStep, advance }: {
-  app?: AuthoritiesApp; draft?: AuthoritiesProduct; tab: WorkspaceTab; reached: Step; stage: Step;
-  reviewing: boolean; preview?: AuthoritiesProduct; findingId: string;
-  gather: ReturnType<typeof useSourceGathering>; viewStep: (value: Step) => void; advance: (next: Step) => void;
-}) {
-  const steps = STEPS.filter(({ value }) => (value !== "citations" || draft?.state.import.kind !== "manual") && (!app || value in app.steps))
-    .map(step => ({
-      ...step, label: app?.steps[step.value] ?? step.label,
-      disabled: STEPS.findIndex(({ value }) => value === step.value) > STEPS.findIndex(({ value }) => value === reached),
-    }));
-  const stepNext = app?.embedded ? app.embedded.onNext : reviewing ? () => reached === "citations" || !!preview ? gather.findSources() : viewStep("sources")
-    : stage === "sources" ? () => advance(app ? "build" : "highlights")
-      : stage === "highlights" ? () => advance("build") : undefined;
-  return {
-    steps, stepNext,
-    citationsVisible: reviewing && !findingId && tab !== "drafts",
-    stepping: !!draft && tab !== "drafts",
-  };
+type ReviewSlice = { id: string; key: string; items: AuthoritiesDiscrepancy[]; error: string };
+function workspaceStepContext(app: AuthoritiesApp | undefined, draft: AuthoritiesProduct | undefined, settled: AuthoritiesProduct | undefined,
+  viewedStep: ViewedStep | undefined, review: ReviewSlice | undefined, reviewKey: string, globalTab: boolean) {
+  const reached = reachedStep(draft), stage = activeStep(draft, viewedStep, app?.embedded?.stage);
+  const currentReview = review && draft && review.id === draft.id && review.key === reviewKey ? review
+    : draft && settled && !reviewKey ? { id: draft.id, key: "", items: [], error: "" } : undefined;
+  return { reached, stepKey: `${draft?.id}:${reached}`, stage, currentReview, reviewError: !globalTab ? currentReview?.error || "" : "" };
 }
 
-function workspaceDerivedCitations({ draft, preview, draftId, authorityPlan, review, currentReview, appReviewOff }: {
-  draft?: AuthoritiesProduct; preview?: AuthoritiesProduct; draftId?: string;
-  authorityPlan: ReturnType<typeof authorityProcedure>;
-  review?: { id: string; key: string; items: AuthoritiesDiscrepancy[]; error: string };
-  currentReview?: { id: string; key: string; items: AuthoritiesDiscrepancy[]; error: string };
-  appReviewOff: boolean;
-}) {
-  const shown = preview ?? draft;
-  const occurrences = orderedOccurrences(shown);
-  const discrepancies = currentReview?.items ?? [];
+function workspaceDerivedCitations(draft: AuthoritiesProduct | undefined, preview: AuthoritiesProduct | undefined, draftId: string | undefined,
+  authorityPlan: ReturnType<typeof authorityProcedure>, review: ReviewSlice | undefined, currentReview: ReviewSlice | undefined, appReviewOff: boolean) {
+  const shown = preview ?? draft, occurrences = orderedOccurrences(shown), discrepancies = currentReview?.items ?? [];
   const quoteFindings = review && review.id === draftId ? review.items : [];
-  const findings = allFindings(shown, appReviewOff ? [] : quoteFindings);
-  const openFindings = allFindings(shown, discrepancies);
   const authorities = shown ? authorityPlan.map(({ id }) => shown.state.authorities[id]) : [];
-  const authorityTabs = new Map(authorityPlan.map(({ id, tab }) => [id, tab]));
-  const authorityGroups = new Map(authorityPlan.map(({ id, group }) => [id, group]));
   const units = shown?.state.units ?? [], labels = noteLabels(units);
-  const notes = new Map(units.flatMap((unit) => unit.footnoteId === null ? [] : [[String(unit.footnoteId), labels.get(unit.id)]]));
-  return { shown, occurrences, discrepancies, findings, openFindings, authorities, authorityTabs, authorityGroups, notes };
-}
-
-function workspaceStepContext({ app, draft, viewedStep, review, reviewKey, globalTab }: {
-  app?: AuthoritiesApp; draft?: AuthoritiesProduct; viewedStep?: ViewedStep;
-  review?: { id: string; key: string; items: AuthoritiesDiscrepancy[]; error: string };
-  reviewKey: string; globalTab: boolean;
-}) {
-  const reached = reachedStep(draft), stepKey = `${draft?.id}:${reached}`;
-  const stage = activeStep(draft, viewedStep, app?.embedded?.stage);
-  const currentReview = review && draft && review.id === draft.id && review.key === reviewKey ? review : undefined;
-  const reviewError = !globalTab ? currentReview?.error || "" : "";
   return {
-    reached, stepKey, stage, currentReview, reviewError,
-    reviewOff: app?.review === false,
-    embeddedFinding: app?.embedded?.finding,
+    shown, occurrences, authorities,
+    findings: allFindings(shown, appReviewOff ? [] : quoteFindings),
+    openFindings: allFindings(shown, discrepancies),
+    authorityTabs: new Map(authorityPlan.map(({ id, tab }) => [id, tab])),
+    authorityGroups: new Map(authorityPlan.map(({ id, group }) => [id, group])),
+    notes: new Map(units.flatMap((unit) => unit.footnoteId === null ? [] : [[String(unit.footnoteId), labels.get(unit.id)]])),
   };
 }
 
-function useWorkspaceSideEffects({ draft, busy, reviewing, reviewed, setReviewed, appSourceSettings, selectedId, onFocusChange, act }: {
-  draft?: AuthoritiesProduct; busy: boolean; reviewing: boolean; reviewed: string; setReviewed: (id: string) => void;
-  appSourceSettings?: AuthoritiesApp["sourceSettings"]; selectedId?: string;
-  onFocusChange?: (focus?: WorkProductFocus) => void; act: ActionHandler;
-}) {
-  const selectedRef = useRef(selectedId);
-  selectedRef.current = selectedId;
+function workspaceStepMeta(app: AuthoritiesApp | undefined, draft: AuthoritiesProduct | undefined, tab: WorkspaceTab, reached: Step,
+  stage: Step, reviewing: boolean, preview: AuthoritiesProduct | undefined, findingId: string,
+  gather: ReturnType<typeof useSourceGathering>, viewStep: (value: Step) => void, advance: (next: Step) => void) {
+  const steps = STEPS.filter(({ value }) => (value !== "citations" || draft?.state.import.kind !== "manual") && (!app || value in app.steps))
+    .map(step => ({ ...step, label: app?.steps[step.value] ?? step.label,
+      disabled: STEPS.findIndex(({ value }) => value === step.value) > STEPS.findIndex(({ value }) => value === reached) }));
+  const stepNext = app?.embedded ? app.embedded.onNext : reviewing ? () => reached === "citations" || !!preview ? gather.findSources() : viewStep("sources")
+    : stage === "sources" ? () => advance(app ? "build" : "highlights") : stage === "highlights" ? () => advance("build") : undefined;
+  return { steps, stepNext, citationsVisible: reviewing && !findingId && tab !== "drafts", stepping: !!draft && tab !== "drafts" };
+}
+
+function useWorkspaceSideEffects(draft: AuthoritiesProduct | undefined, busy: boolean, reviewing: boolean, reviewed: string,
+  setReviewed: (id: string) => void, fixed: AuthoritiesApp["sourceSettings"], selectedId: string | undefined,
+  onFocusChange: WorkspaceProps["onFocusChange"], act: ActionHandler) {
   useEffect(() => { if (!selectedId) onFocusChange?.(); }, [selectedId, onFocusChange]);
   useEffect(() => {
-    const fixed = appSourceSettings;
     if (draft && fixed && !busy && Object.entries(fixed).some(([key, value]) =>
       draft.state.settings[key as keyof typeof fixed] !== value)) act({ type: "set-settings", settings: fixed });
-  }, [draft?.id, draft?.state.settings.sourceMode, draft?.state.settings.scannedPdfPolicy, busy, appSourceSettings]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [draft?.id, draft?.state.settings.sourceMode, draft?.state.settings.scannedPdfPolicy, busy, fixed]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { if (reviewing && draft && reviewed !== draft.id) setReviewed(draft.id); }, [reviewing, draft, reviewed, setReviewed]);
-  return selectedRef;
 }
 
 function useWorkspaceActions({ host, draftRef, modeDrafts, dialog, inspectionRequest,
@@ -803,7 +745,7 @@ function useWorkspaceActions({ host, draftRef, modeDrafts, dialog, inspectionReq
   };
   async function pickFiles(multiple: boolean, accept: "source" | "pdf", done: (files: AuthoritiesFile[]) => void) {
     try { done(await host.pickFiles?.({ multiple, accept }) ?? []); }
-    catch (caught) { if ((caught as { name?: string })?.name !== "AbortError") setFailure({ text: errorText(caught) }); }
+    catch (caught) { if (!isAbortError(caught)) setFailure({ text: errorText(caught) }); }
   }
   function chooseLibrary(document: Document) {
     if (dialog.kind !== "library") return;
@@ -854,19 +796,19 @@ function useWorkspaceActions({ host, draftRef, modeDrafts, dialog, inspectionReq
   return { requestSourceAccess, changeTab, resolveDiscrepancy, pickFiles, chooseLibrary, openSource, viewStep, advance, openFinding, bookFiles };
 }
 
-function useWorkspaceDraftOps({ host, projectId, draftRef, openingRequest, saving, history, reviewRequest, inspectionRequest,
-  latestWork, ocr, modeDrafts, setLoading, setDraft, setPreview, setViewedStep, setReview, setFindingId, setSelectedId,
+function useWorkspaceDraftOps({ host, projectId, draftRef, openingRequestRef, savingRef, historyRef, reviewRequestRef, inspectionRequestRef,
+  latestWork, ocr, modeDraftsRef, setLoading, setDraft, setPreview, setViewedStep, setReview, setFindingId, setSelectedId,
   setFailure, setMessage, setBuildLinks, setTab, setManualTitle, setDrafts, setSourceAccessVersion, setWork, setHeld, closeDialog }: {
   host: AuthoritiesHost; projectId?: string;
   draftRef: React.MutableRefObject<AuthoritiesProduct | undefined>;
-  openingRequest: React.MutableRefObject<number>;
-  saving: React.MutableRefObject<AuthoritiesAction[]>;
-  history: React.MutableRefObject<{ done: UndoStep[]; undone: UndoStep[] }>;
-  reviewRequest: React.MutableRefObject<AbortController | null>;
-  inspectionRequest: React.MutableRefObject<number>;
+  openingRequestRef: React.MutableRefObject<number>;
+  savingRef: React.MutableRefObject<AuthoritiesAction[]>;
+  historyRef: React.MutableRefObject<{ done: UndoStep[]; undone: UndoStep[] }>;
+  reviewRequestRef: React.MutableRefObject<AbortController | null>;
+  inspectionRequestRef: React.MutableRefObject<number>;
   latestWork: React.MutableRefObject<GatherWork>;
   ocr: ReturnType<typeof useSourceOcr>;
-  modeDrafts: React.MutableRefObject<{ automatic?: string; manual?: string }>;
+  modeDraftsRef: React.MutableRefObject<{ automatic?: string; manual?: string }>;
   setLoading: (value: boolean) => void;
   setDraft: (next: AuthoritiesProduct | undefined) => void;
   setPreview: (next: AuthoritiesProduct | undefined) => void;
@@ -884,25 +826,25 @@ function useWorkspaceDraftOps({ host, projectId, draftRef, openingRequest, savin
   closeDialog: () => void;
 }) {
   const resetOcr = ocr.reset;
-  const adopt = useCallback((next?: AuthoritiesProduct, navigate = false, preserveTab = false) => {
+  const adopt = (next?: AuthoritiesProduct, navigate = false, preserveTab = false) => {
     const current = draftRef.current;
     if (!navigate && (!next || current?.id !== next.id || next.revision < current.revision)) return false;
     setViewedStep((prev) => nextViewedStep(prev, current, next, navigate));
     if (navigate) {
-      saving.current = []; history.current = { done: [], undone: [] };
-      reviewRequest.current?.abort(); reviewRequest.current = null; setReview(undefined); setFindingId("");
+      savingRef.current = []; historyRef.current = { done: [], undone: [] };
+      reviewRequestRef.current?.abort(); reviewRequestRef.current = null; setReview(undefined); setFindingId("");
       const running = latestWork.current;
       if (running.kind === "searching") running.request.abort();
       resetOcr(); closeDialog();
       setSelectedId(orderedOccurrences(next)[0]?.id ?? "");
       setFailure(undefined); setMessage(""); setBuildLinks(undefined);
     }
-    draftRef.current = next; setDraft(next);
-    setPreview(next && saving.current.length
-      ? saving.current.reduce((product, item) => previewEdit(product, item) ?? product, next) : undefined);
+    setDraft(next);
+    setPreview(next && savingRef.current.length
+      ? savingRef.current.reduce((product, item) => previewEdit(product, item) ?? product, next) : undefined);
     if (next) {
       const mode = draftMode(next);
-      modeDrafts.current[mode] = next.id;
+      modeDraftsRef.current[mode] = next.id;
       if (navigate && !preserveTab) setTab(mode);
       if (mode === "manual") setManualTitle(next.title);
       localStorage.setItem(lastDraftKey(projectId, host.mode), next.id);
@@ -910,78 +852,74 @@ function useWorkspaceDraftOps({ host, projectId, draftRef, openingRequest, savin
         .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)));
     }
     return true;
-  }, [projectId, host.mode, resetOcr, latestWork]); // eslint-disable-line react-hooks/exhaustive-deps
+  };
 
   function adoptSourceWrite(next: AuthoritiesProduct) {
     if (!adopt(next)) return false;
-    inspectionRequest.current += 1;
+    inspectionRequestRef.current += 1;
     setSourceAccessVersion((value) => value + 1);
     return true;
   }
 
-  const load = useCallback(async (id: string, preserveTab = false, remembered = false) => {
-    const request = ++openingRequest.current;
+  const load = (id: string, preserveTab = false, remembered = false) => {
+    const request = ++openingRequestRef.current;
     if (!draftRef.current) setLoading(true);
-    try {
-      const next = await host.drafts.get<AuthoritiesProduct["state"]>(id);
-      if (next.kind !== "authorities") throw new Error("This is not an Authorities draft.");
-      if (request !== openingRequest.current || draftRef.current?.id === next.id && draftRef.current.revision > next.revision) return;
+    return host.drafts.get<AuthoritiesProduct["state"]>(id).then((next) => {
+      if (next.kind !== "authorities") return Promise.reject(new Error("This is not an Authorities draft."));
+      if (request !== openingRequestRef.current || draftRef.current?.id === next.id && draftRef.current.revision > next.revision) return;
       adopt(next, true, preserveTab);
-    } catch (caught) {
-      if (request === openingRequest.current) {
+    }).catch((caught) => {
+      if (request === openingRequestRef.current) {
         setFailure({ text: errorText(caught) });
         if (remembered && localStorage.getItem(lastDraftKey(projectId, host.mode)) === id)
           localStorage.removeItem(lastDraftKey(projectId, host.mode));
       }
-    } finally { if (request === openingRequest.current) setLoading(false); }
-  }, [host, adopt, projectId]); // eslint-disable-line react-hooks/exhaustive-deps
+    }).then(() => { if (request === openingRequestRef.current) setLoading(false); });
+  };
 
-  const newDraft = useCallback((forget = true) => {
-    openingRequest.current += 1;
+  const newDraft = (forget = true) => {
+    openingRequestRef.current += 1;
     setLoading(false);
     if (forget) {
-      if (draftRef.current) delete modeDrafts.current[draftMode(draftRef.current)];
+      if (draftRef.current) delete modeDraftsRef.current[draftMode(draftRef.current)];
       localStorage.removeItem(lastDraftKey(projectId, host.mode));
     }
     adopt(undefined, true);
-  }, [adopt, projectId, host.mode]); // eslint-disable-line react-hooks/exhaustive-deps
+  };
 
   async function run<T>(operationFn: () => Promise<T>, done: (value: T) => void,
     success = "", started = working("Updating authorities")) {
     if (latestWork.current.kind !== "idle") return;
     setWork(started); setFailure(undefined);
-    try { const value = await operationFn(); setMessage(success); done(value); }
-    catch (caught) {
-      if ((caught as { name?: string })?.name === "AbortError")
+    await operationFn().then((value) => { setMessage(success); done(value); }, (caught) => {
+      if (isAbortError(caught))
         setMessage(started.kind === "searching" ? "Search cancelled" : "Build cancelled");
       else setFailure({ text: errorText(caught), inStep: "label" in started && STEP_PROGRESS.has(started.label) });
-    }
-    finally { setWork(NO_WORK); }
+    });
+    setWork(NO_WORK);
   }
-  async function doing<T>(label: string, task: () => Promise<T>) {
+  function doing<T>(label: string, task: () => Promise<T>) {
     setHeld((current) => ({ ...current, doing: label }));
-    try { return await task(); }
-    finally { setHeld((current) => ({ ...current, doing: "" })); }
+    const clear = () => setHeld((current) => ({ ...current, doing: "" }));
+    return task().then((value) => { clear(); return value; }, (caught) => { clear(); return Promise.reject(caught); });
   }
   return { adopt, adoptSourceWrite, load, newDraft, run, doing };
 }
 
-function WorkspaceShell({ ctx }: { ctx: WorkspaceCtx }) {
-  const { host, app, draft, shown, tab, globalTab, busy, locked, headerActions, drafts, draftsLoading,
-    awaitingRestore, stepping, reviewing, reviewable, status, reviewError, error, message, busyText, importedRole,
-    importedIssue, briefMoved, gather, work, stepOperation, stepError, stepNext, sourceLabel, preferences,
-    jurisdictionOrder, draftRef, dialog, closeDialog, pendingImport, importKey, cancelImport, finishImport,
-    projectId, LibraryPicker, chooseLibrary, accessOpen, unreadable, accessPrompt, setAccessPrompt,
-    requestSourceAccess, setDrafts, changeTab, newDraft, act, adopt, build, doing, viewStep, setDialog, run,
-    missingPdfs, authorityTabs } = ctx;
+function WorkspaceShell() {
+  const { host, app, draft, tab, globalTab, busy, locked, headerActions, drafts, draftsLoading,
+    awaitingRestore, stepping, reviewing, reviewable, status, reviewError, error, message, busyText,
+    stepNext, sourceLabel, preferences, jurisdictionOrder, draftRef, dialog, closeDialog, pendingImport,
+    importKey, cancelImport, finishImport, projectId, LibraryPicker, chooseLibrary, accessOpen, unreadable,
+    accessPrompt, setAccessPrompt, requestSourceAccess, setDrafts, changeTab, newDraft, gather, act, adopt,
+    build, doing, viewStep, setDialog, run, missingPdfs, authorityTabs } = useWorkspace();
   const recognition = host.recognitionAvailable !== false;
   const sourceSettings = draft && !app?.sourceSettings && (reviewable || recognition) && <SourceChoices settings={draft.state.settings}
     sources={reviewable} recognition={recognition}
     disabled={busy} onChange={({ sourceMode, ...patch }) => sourceMode
       ? setDialog({ kind: "source-mode", sourceMode }) : act({ type: "set-settings", settings: patch })} />;
   const statusLine = <Status busy={busy} inline={stepping} busyText={busyText} status={status} error={!!(error || (!message && reviewError))} />;
-  const stepActions = <StepActionBar statusLine={statusLine} host={host} importedRole={importedRole} importedIssue={importedIssue}
-    briefMoved={briefMoved} busy={busy} gather={gather} work={work} stepOperation={stepOperation} stepError={stepError} stepNext={stepNext} />;
+  const stepActions = <StepActionBar statusLine={statusLine} stepNext={stepNext} />;
   return <div className={cn("authorities-workspace @container/workspace relative bg-app-background [scrollbar-gutter:stable]", app?.className,
     app?.embedded ? "" : host.mode === "standalone" ? "h-dvh overflow-y-auto" : "min-h-full lg:h-full lg:min-h-0 lg:overflow-y-auto")}>
     <AuthoritiesHeaderBar host={host} app={app} draft={draft} tab={tab} busy={busy} locked={locked} headerActions={headerActions}
@@ -1001,8 +939,8 @@ function WorkspaceShell({ ctx }: { ctx: WorkspaceCtx }) {
               onOpen={(id) => void run(() => host.drafts.get<AuthoritiesProduct["state"]>(id), (next) => {
                 adopt(next, true);
               }, "", working("Opening draft"))} />}
-            {draft ? <DraftStepView ctx={{ ...ctx, draft, shown: shown! }} sourceSettings={sourceSettings} stepActions={stepActions} />
-              : <WorkspaceStartView ctx={ctx} />}
+            {draft ? <DraftStepView sourceSettings={sourceSettings} stepActions={stepActions} />
+              : <WorkspaceStartView />}
           </>}
         </div>
       </main>
@@ -1017,37 +955,20 @@ function WorkspaceShell({ ctx }: { ctx: WorkspaceCtx }) {
   </div>;
 }
 
-export function AuthoritiesWorkspace({ host, headerActions, onDraftChange, initialDraftId,
+function useAuthoritiesModel({ host, headerActions, onDraftChange, initialDraftId,
   onFocusChange, refreshToken, locked = false, LibraryPicker, projectId, jurisdictionOrder = [],
-  initialNewDraft = false, onInitialConsumed, app }: {
-  host: AuthoritiesHost;
-  app?: AuthoritiesApp;
-  headerActions?: ReactNode;
-  onDraftChange?: (draft: AuthoritiesProduct | undefined, synced: boolean) => void;
-  onFocusChange?: (focus?: WorkProductFocus) => void;
-  refreshToken?: WorkProductRefresh;
-  initialDraftId?: string;
-  projectId?: string;
-  locked?: boolean;
-  LibraryPicker?: LibraryPicker;
-  jurisdictionOrder?: string[];
-  /** A workflow launch asks for a fresh draft instead of the remembered one. */
-  initialNewDraft?: boolean;
-  onInitialConsumed?: () => void;
-}) {
+  initialNewDraft = false, onInitialConsumed, app }: WorkspaceProps) {
   const requested = initialDraftId ?? "";
   const [loading, setLoading] = useState(!!requested);
   const openingRequest = useRef(0);
-  const [tab, setTab] = useState<WorkspaceTab>("automatic");
-  const tabRef = useRef(tab);
-  tabRef.current = tab;
+  const [tab, setTab, tabRef] = useMachine(toValue<WorkspaceTab>, "automatic");
   const globalTab = tab === "drafts";
   const [preferences, setPreferences] = useState(loadPreferences);
   const [manualTitle, setManualTitle] = useState("Book of Authorities");
   const [drafts, setDrafts] = useState<WorkProductMetadata[]>([]);
   const [draftsLoading, setDraftsLoading] = useState(true);
   const [restoredScope, setRestoredScope] = useState("");
-  const [draft, setDraft] = useState<AuthoritiesProduct>();
+  const [draft, setDraft, draftRef] = useMachine(toValue<AuthoritiesProduct | undefined>, undefined);
   const [selectedId, setSelectedId] = useState("");
   const [work, setWork, latestWork] = useMachine(toValue<GatherWork>, NO_WORK);
   const [held, setHeld] = useState({ changes: 0, doing: "" });
@@ -1057,7 +978,7 @@ export function AuthoritiesWorkspace({ host, headerActions, onDraftChange, initi
   const error = failure?.text ?? "";
   const [dialog, setDialog] = useState<Dialog>(NO_DIALOG), closeDialog = () => setDialog(NO_DIALOG);
   const [pendingImport, setPendingImport] = useState<PendingImport>();
-  const importRequest = useRef(0);
+  const [importKey, setImportKey, importRequest] = useMachine(toValue<number>, 0);
   const [findingId, setFindingId] = useState("");
   const findingTrigger = useRef<HTMLElement | null>(null), citationsPanel = useRef<HTMLElement>(null);
   useLayoutEffect(() => {
@@ -1079,17 +1000,23 @@ export function AuthoritiesWorkspace({ host, headerActions, onDraftChange, initi
   const [accessPrompt, setAccessPrompt] = useState<{ draftId: string; denied: boolean }>();
   const [review, setReview] = useState<{ id: string; key: string;
     items: AuthoritiesDiscrepancy[]; error: string }>();
-  const draftRef = useRef(draft);
   const reviewRequest = useRef<AbortController | null>(null);
-  const inspectionRequest = useRef(0), relinked = useRef(new Set<string>());
+  const setReviewAbort = useCallback((next: AbortController | null) => {
+    reviewRequest.current?.abort();
+    reviewRequest.current = next;
+  }, []);
+  const inspectionRequest = useRef(0);
+  const bumpInspection = useCallback(() => ++inspectionRequest.current, []);
+  const isCurrentInspection = useCallback((request: number) => request === inspectionRequest.current, []);
   const history = useRef<{ done: UndoStep[]; undone: UndoStep[] }>({ done: [], undone: [] });
   const saving = useRef<AuthoritiesAction[]>([]);
   const [preview, setPreview] = useState<AuthoritiesProduct>();
   const modeDrafts = useRef<{ automatic?: string; manual?: string }>({});
 
   const { adopt, adoptSourceWrite, load, newDraft, run, doing } = useWorkspaceDraftOps({
-    host, projectId, draftRef, openingRequest, saving, history, reviewRequest, inspectionRequest,
-    latestWork, ocr, modeDrafts, setLoading, setDraft, setPreview, setViewedStep, setReview, setFindingId,
+    host, projectId, draftRef, openingRequestRef: openingRequest, savingRef: saving, historyRef: history,
+    reviewRequestRef: reviewRequest, inspectionRequestRef: inspectionRequest,
+    latestWork, ocr, modeDraftsRef: modeDrafts, setLoading, setDraft, setPreview, setViewedStep, setReview, setFindingId,
     setSelectedId, setFailure, setMessage, setBuildLinks, setTab, setManualTitle, setDrafts,
     setSourceAccessVersion, setWork, setHeld, closeDialog,
   });
@@ -1098,50 +1025,44 @@ export function AuthoritiesWorkspace({ host, headerActions, onDraftChange, initi
   const { settled, citationKey, scannedSources, reviewKey } = useWorkspaceLifecycle({
     host, draft, draftRef, preview, busy, projectId, requested, initialNewDraft, restoredScope,
     setRestoredScope, load, newDraft, adopt, setDrafts, setDraftsLoading, setFailure, setWordToPdf,
-    setReview, tabRef, latestWork, reviewRequest, ocr, refreshToken, onDraftChange, onInitialConsumed,
+    setReview, setReviewAbort, tabRef, latestWork, ocr, refreshToken, onDraftChange, onInitialConsumed,
     preferences, appReviewOff: app?.review === false,
   });
 
   const authorityPlan = useMemo(() => draft ? authorityProcedure(draft.state) : [], [draft]);
-  const { reached, stepKey, stage, currentReview, reviewError, reviewOff, embeddedFinding } = workspaceStepContext({
-    app, draft, viewedStep, review, reviewKey, globalTab,
-  });
+  const { reached, stepKey, stage, currentReview, reviewError } = workspaceStepContext(app, draft, settled, viewedStep, review, reviewKey, globalTab);
   const { sourceIssues, importedRole, importedIssue, unreadable, stepError, stepOperation, reviewable,
     libraryAvailable, briefMoved, accessOpen, status, busyText, attachLibraryAvailable, sourceLabel, reviewing, awaitingRestore } =
     workspaceUiStatus({
       host, projectId, draft, sourceKey, sourceIssueState, accessPrompt,
       work, held, building, pendingImport, failure, error, message, reviewError, LibraryPicker, loading, requested, restoredScope, stage,
     });
-  const missingPdfs = useMemo(() => draft ? missingSources(draft, sourceIssues, authorityPlan) : [],
-    [draft, sourceIssues, authorityPlan]);
+  const missingPdfs = draft ? missingSources(draft, sourceIssues, authorityPlan) : [];
 
   const gather = useSourceGathering({
     host, draft, draftRef, settled, citationKey, stage, busy, projectId, manualTitle, preferences,
-    missingPdfsCount: missingPdfs.length, app: !!app, appFinding: embeddedFinding, latestWork, setWork,
+    missingPdfsCount: missingPdfs.length, app: !!app, appFinding: app?.embedded?.finding, latestWork, setWork,
     adopt, adoptSourceWrite, run, doing, setMessage, setFailure,
     setLanguageDialog: (authorityId, selected) => setDialog({ kind: "language", authorityId, selected }),
     setSourceIssueState,
   });
   useDraftInspection({
-    host, draftId, draftRef, sourceKey, sourceAccessVersion, refreshToken, inspectionRequest,
-    relinked, setSourceIssueState, adoptSourceWrite, relinkAdopted: gather.relinkAdopted, setFailure,
+    host, draftId, draftRef, sourceKey, sourceAccessVersion, refreshToken, bumpInspection,
+    isCurrentInspection, setSourceIssueState, adoptSourceWrite, relinkAdopted: gather.relinkAdopted, setFailure,
   });
 
   const { shown, occurrences, findings, openFindings, authorities, authorityTabs, authorityGroups, notes } =
-    useMemo(() => workspaceDerivedCitations({
-      draft, preview, draftId, authorityPlan, review, currentReview, appReviewOff: reviewOff,
-    }), [draft, preview, draftId, authorityPlan, review, currentReview, reviewOff]);
+    workspaceDerivedCitations(draft, preview, draftId, authorityPlan, review, currentReview, app?.review === false);
   const selected = occurrences.find(({ id }) => id === selectedId) ?? occurrences[0];
   const selectedRef = useRef<string | undefined>(selected?.id);
-  selectedRef.current = selected?.id;
+  useLayoutEffect(() => { selectedRef.current = selected?.id; }, [selected?.id]);
 
-  const { change, travel } = useDraftEditing({
+  const { change: act, travel } = useDraftEditing({
     host, draftRef, saving, history, selectedRef, setPreview, setSelectedId, setHeld, setFailure, adopt,
   });
-  const act: ActionHandler = (action, done, failed) => change(action, done, failed);
 
   const { startImport, queueFile, cancelImport, finishImport, build } = useImportAndBuild({
-    host, app, projectId, preferences, setPreferences, draftRef, importRequest, pendingImport,
+    host, app, projectId, preferences, setPreferences, draftRef, importRequest, setImportKey, pendingImport,
     setPendingImport, closeDialog, setFailure, setMessage, setDrafts, newDraft, adopt, adoptSourceWrite, gather, run,
     setDialog, inspectionRequest, setSourceIssueState, setBuildLinks,
   });
@@ -1155,31 +1076,31 @@ export function AuthoritiesWorkspace({ host, headerActions, onDraftChange, initi
       openFindings, findings, occurrences, attachLibraryAvailable,
     });
 
-  const copies = useSourceCopies(host, draft, shown, stage === "sources");
-  const { steps, stepNext, citationsVisible, stepping } = workspaceStepMeta({
+  const { steps, stepNext, citationsVisible, stepping } = workspaceStepMeta(
     app, draft, tab, reached, stage, reviewing, preview, findingId, gather, viewStep, advance,
-  });
+  );
   const [reviewed, setReviewed] = useState("");
-  useWorkspaceSideEffects({
-    draft, busy, reviewing, reviewed, setReviewed, appSourceSettings: app?.sourceSettings,
-    selectedId: selected?.id, onFocusChange, act,
-  });
+  useWorkspaceSideEffects(draft, busy, reviewing, reviewed, setReviewed, app?.sourceSettings, selected?.id, onFocusChange, act);
+  const citationsCheck = reviewStatusOf(!!(currentReview || reviewError), reviewKey, !!app, gather.gathered, gather.gathering.phase);
 
-  const citationsCheck = draftReviewStatus(!!(currentReview || reviewError), reviewKey, !!app, gather.gathered, gather.gathering.phase);
-
-  return <WorkspaceShell ctx={{
+  return {
     host, app, draft, shown, tab, globalTab, busy, building, locked, headerActions, drafts, draftsLoading,
     awaitingRestore, stepping, reviewing, reviewable, status, reviewError, error, message, busyText,
     importedRole, importedIssue, briefMoved, gather, work, stepOperation, stepError, stepNext, stage, steps,
     citationsVisible, reviewed, citationsPanel, occurrences, authorities, authorityTabs, authorityGroups,
-    authorityPlan, missingPdfs, copies, sourceIssues, sourceAccessVersion, sourceLabel, convertsWord,
+    authorityPlan, missingPdfs, sourceIssues, sourceLabel, convertsWord,
     jurisdictionOrder, buildLinks, bookFiles, ocr, scannedSources, selected, findings, openFindings,
     currentReview, findingId, revealFinding, revealed, notes, citationsCheck, attachLibraryAvailable,
     libraryAvailable, manualTitle, setManualTitle, preferences, setPreferences, draftRef, dialog, closeDialog,
-    pendingImport, importKey: importRequest.current, cancelImport, finishImport, projectId, LibraryPicker,
+    pendingImport, importKey, cancelImport, finishImport, projectId, LibraryPicker,
     chooseLibrary, accessOpen, unreadable, accessPrompt, setAccessPrompt, requestSourceAccess, setDrafts,
     changeTab, newDraft, openSource, openFinding, resolveDiscrepancy, viewStep, act, adopt, pickFiles,
     setDialog, setSelectedId, setFailure, setFindingId, build, doing, travel, onFocusChange, queueFile, run,
+    sourceAccessVersion,
     abortBuilding: () => { if (work.kind === "building") work.request.abort(); },
-  }} />;
+  };
+}
+
+export function AuthoritiesWorkspace(props: WorkspaceProps) {
+  return <WorkspaceContext.Provider value={useAuthoritiesModel(props)}><WorkspaceShell /></WorkspaceContext.Provider>;
 }

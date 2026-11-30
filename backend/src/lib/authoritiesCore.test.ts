@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { PDFDocument } from "pdf-lib";
-import { buildAuthoritiesDraft } from "./authoritiesBookCore";
-import { createAuthoritiesDraft } from "./authoritiesDomain";
+import { buildAuthoritiesDraft } from "./authoritiesBook";
+import { createAuthoritiesDraft } from "./authoritiesDraft";
 import { openDocument, preparePdf } from "./sourceDocument";
 import { sha256 } from "./hash";
 

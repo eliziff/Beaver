@@ -13,8 +13,8 @@ const require = createRequire(path.join(root, 'backend/package.json'));
 const express = require('express'), pdf = require('pdf-lib');
 const { structureNative } = require('../backend/dist/lib/structureNative');
 const { sha256 } = require('../backend/dist/lib/hash');
-const { prepareAuthorityAnnotations, buildAuthorities } = require('../backend/dist/lib/authoritiesBuild');
-const { reduceAuthoritiesDraft } = require('../backend/dist/lib/authoritiesDomain');
+const { prepareAuthorityAnnotations, buildAuthorities } = require('../backend/dist/lib/authoritiesBook');
+const { reduceAuthoritiesDraft } = require('../backend/dist/lib/authoritiesDraft');
 const keepOutputs = process.argv.includes('--keep-outputs') || !!process.env.AUTHORITIES_HIGHLIGHT_OUTPUT;
 const quotationsOnly = process.argv.includes('--quotations-only');
 const output = path.resolve(process.env.AUTHORITIES_HIGHLIGHT_OUTPUT || path.join(root, '.tmp/authorities-highlight-results'));
@@ -34,7 +34,7 @@ api.post('/prepare', async (req, res, next) => {
   } catch (error) { next(error); }
 });
 // Real deterministic findings, so the dialog can only show what the backend actually produces.
-const { findAuthoritiesDiscrepancies } = require('../backend/dist/lib/authoritiesDiscrepancy');
+const { findAuthoritiesDiscrepancies } = require('../backend/dist/lib/authoritiesSources');
 function quotationFindings(id, body, pinpoint, cited) {
   const note = `2024 SCC 1 at para ${pinpoint}`;
   const occurrence = { id, unitId: 'footnote:1', start: 0, end: note.length, text: note,

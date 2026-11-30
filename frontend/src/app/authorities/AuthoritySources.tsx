@@ -1,4 +1,4 @@
-import { Fragment, memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Fragment, memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { CircleAlert, ExternalLink, Eye, FileCheck2, FilePlus2, FileType2, FileX2, LockKeyhole,
   ChevronDown, FolderInput, FolderSearch, Loader2, Pencil, Plus, RotateCw, ScrollText, SlidersHorizontal, Square, Upload } from "lucide-react";
 import { Modal } from "@/app/components/modals/Modal";
@@ -8,15 +8,49 @@ import { Button } from "@/app/components/ui/button";
 import { Input } from "@/app/components/ui/input";
 import { cn } from "@/app/lib/utils";
 import { FileInputButton } from "./FileInputButton";
+import { attachedAuthoritySources, authorityExcerpt, authorityPassagesCited } from "../../../../shared/authorities-sources.mjs";
 import { authorityName, authorityLabel, authorityCitationLine, authorityNameItalic, requiresBilingualSources,
   requiresPdf, sourceLanguageLabel, relinkable } from "./workspaceHelpers";
 import type { AuthoritiesAction, AuthoritiesProduct,
   AuthorityIdentity, AuthorityOccurrence } from "./types";
-import type { AuthoritiesBookSlot, AuthoritiesFile, AuthoritiesSourceIssue } from "./host";
-import { SourceOcrInline } from "./AuthoritiesHighlightEditor";
-import type { SourceOcrPanel, SourceOcrStatus } from "./sourceOcr";
-import type { SourceCopy } from "./sourceCopies";
+import type { AuthoritiesBookSlot, AuthoritiesFile, AuthoritiesHost, AuthoritiesSourceIssue } from "./host";
+import { SourceOcrInline, type SourceOcrPanel, type SourceOcrStatus } from "./sourceOcr";
 import canliiLogo from "./canlii.ico";
+
+type SourceCopy = { choosable: boolean; excerpt?: boolean; cited?: boolean };
+
+function useSourceCopies(excerptPages: AuthoritiesHost["excerptPages"], draft: AuthoritiesProduct) {
+  const [counted, setCounted] = useState<{ id: string; pages: Record<string, number | null> }>();
+  useEffect(() => {
+    if (!excerptPages) return;
+    let current = true;
+    void excerptPages(draft).then((pages) => { if (current) setCounted({ id: draft.id, pages }); }, () => {});
+    return () => { current = false; };
+  }, [excerptPages, draft]);
+  return useMemo(() => {
+    const rows = new Map<string, SourceCopy>(), { state } = draft;
+    if (state.import.kind !== "document" || (state.outputMode === "table" && !state.settings.finalPdf)) return rows;
+    for (const id of state.authorityOrder) {
+      const authority = state.authorities[id];
+      if (!authority) continue;
+      const sources = attachedAuthoritySources(authority.source);
+      if (authority.excluded) { rows.set(id, { choosable: false }); continue; }
+      // A row still waiting for its PDF is chosen now, the book's setting until it is: the choice holds once it arrives.
+      if (!sources.length) {
+        const copy = authority.kind === "legislation" ? state.settings.legislationCopy
+          : authority.kind === "case" ? state.settings.caseCopy : state.settings.otherCopy;
+        rows.set(id, { choosable: true, excerpt: authority.excerpt ?? (copy === "excerpt" ? true : copy === "whole" ? false : undefined),
+          cited: authority.kind === "legislation" || authorityPassagesCited(state, authority) });
+        continue;
+      }
+      const counts = authority.kind !== "legislation" ? undefined : sources.map(({ pageCount }) => pageCount);
+      const whole = counted?.id === draft.id && counted.pages[id] === null;
+      rows.set(id, { choosable: true, excerpt: !whole && authorityExcerpt(state, authority, counts),
+        cited: !whole && (authority.kind === "legislation" || authorityPassagesCited(state, authority)) });
+    }
+    return rows;
+  }, [draft, counted]);
+}
 
 const control = "h-8 shrink-0 border-gray-300 px-2.5 text-[0.8125rem]";
 /** A row's action: quiet, as the citation bar's, one width and icon size wherever a list of sources
@@ -49,7 +83,7 @@ export type BookFiles = {
 export function Sources({ draft, authorities, tabs, occurrences, busy, sourceIssues,
   onAction, onAdd, onPickMany, onLibraryAdd, onFiles, onPick, onLibrary,
   sourceLabel = "Library", onAttach, onRelink, onOpenSource, onRetrySource, onEditIdentity, onWatchFolder, watchedFolder,
-  ocr, copies, groups, settings, finding = false, citedIn }: {
+  ocr, excerptPages, groups, settings, finding = false, citedIn }: {
   draft: AuthoritiesProduct; authorities: AuthorityIdentity[]; tabs: ReadonlyMap<string, string>; busy: boolean;
   sourceIssues: Record<string, AuthoritiesSourceIssue>; occurrences: AuthorityOccurrence[];
   onAction: (action: AuthoritiesAction) => void; onAdd: () => void;
@@ -59,15 +93,18 @@ export function Sources({ draft, authorities, tabs, occurrences, busy, sourceIss
   onRetrySource?: (id: string) => void; onEditIdentity: (authority: AuthorityIdentity) => void;
   onWatchFolder?: () => void; watchedFolder?: string;
   onPickMany?: () => void; onLibraryAdd?: () => void; onFiles?: (files: File[]) => void;
-  ocr?: SourceOcrPanel; copies?: ReadonlyMap<string, SourceCopy>; groups?: ReadonlyMap<string, string>;
+  ocr?: SourceOcrPanel; excerptPages?: AuthoritiesHost["excerptPages"]; groups?: ReadonlyMap<string, string>;
   finding?: boolean; settings?: ReactNode; citedIn?: ReadonlyMap<string, string>;
 }) {
   const { state } = draft;
+  const copies = useSourceCopies(excerptPages, draft);
   const [settingsOpen, setSettingsOpen] = useState(false);
   // A row is drawn again only when what it shows changes. The workspace's own changes (a source opened, a
   // status line) give the panel new callbacks each time; the rows get stable ones that call the latest.
   const live = useRef({ onAction, onPick, onLibrary, onAttach, onRelink, onOpenSource, onRetrySource, onEditIdentity, authorities, ocr });
-  live.current = { onAction, onPick, onLibrary, onAttach, onRelink, onOpenSource, onRetrySource, onEditIdentity, authorities, ocr };
+  useLayoutEffect(() => {
+    live.current = { onAction, onPick, onLibrary, onAttach, onRelink, onOpenSource, onRetrySource, onEditIdentity, authorities, ocr };
+  });
   // One file input serves the whole list; a row that asks for it says where its file goes.
   const picker = useRef<HTMLInputElement>(null), picked = useRef<(file: File) => void>(undefined);
   const calls = useMemo<RowCalls>(() => ({
@@ -80,12 +117,20 @@ export function Sources({ draft, authorities, tabs, occurrences, busy, sourceIss
     retry: (id) => live.current.onRetrySource?.(id),
     edit: (id) => { const authority = live.current.authorities.find((item) => item.id === id); if (authority) live.current.onEditIdentity(authority); },
   }), []);
-  const recognition = useMemo(() => ocr && {
+  const hasOcr = !!ocr;
+  const recognition = useMemo(() => hasOcr ? {
     begin: (...args: Parameters<SourceOcrPanel["begin"]>) => live.current.ocr!.begin(...args),
-    stop: (...args: Parameters<SourceOcrPanel["stop"]>) => live.current.ocr!.stop(...args) }, [!!ocr]); // eslint-disable-line react-hooks/exhaustive-deps
+    stop: (...args: Parameters<SourceOcrPanel["stop"]>) => live.current.ocr!.stop(...args) } : undefined, [hasOcr]);
   const orderKey = authorities.map(({ id }) => id).join("\0");
   const shown = useMemo(() => orderKey ? orderKey.split("\0") : [], [orderKey]);
-  const headed = authorities.some(({ id }) => groups?.get(id) && groups.get(id) !== "Authorities");
+  const headed = useMemo(
+    () => authorities.some(({ id }) => groups?.get(id) && groups.get(id) !== "Authorities"),
+    [authorities, groups],
+  );
+  const citedAuthorityIds = useMemo(
+    () => new Set(occurrences.map(({ authorityId }) => authorityId)),
+    [occurrences],
+  );
   // A long list opens a screen of rows at a time, one slice a frame, so drawing it never holds the page.
   const [drawn, setDrawn] = useState(SLICE);
   useEffect(() => {
@@ -93,8 +138,14 @@ export function Sources({ draft, authorities, tabs, occurrences, busy, sourceIss
     const frame = requestAnimationFrame(() => setDrawn((count) => count + SLICE));
     return () => cancelAnimationFrame(frame);
   }, [drawn, authorities.length]);
-  const longestTab = authorities.map((authority) => authority.excluded ? "Excluded" : tabs.get(authority.id) ?? "").reduce((longest, tab) => tab.length > longest.length ? tab : longest, "");
-  return <><section className="@container/sources mt-3 rounded-xl border border-gray-300 bg-white shadow-sm">
+  const longestTab = useMemo(
+    () => authorities.reduce((longest, authority) => {
+      const tab = authority.excluded ? "Excluded" : tabs.get(authority.id) ?? "";
+      return tab.length > longest.length ? tab : longest;
+    }, ""),
+    [authorities, tabs],
+  );
+  return <section className="@container/sources mt-3 rounded-xl border border-gray-300 bg-white shadow-sm">
     <div className="p-3 sm:p-4"
       onDragOver={(event) => { if (!busy && onFiles && event.dataTransfer.types.includes("Files")) event.preventDefault(); }}
       onDrop={(event) => {
@@ -143,7 +194,7 @@ export function Sources({ draft, authorities, tabs, occurrences, busy, sourceIss
           requireLanguages={requiresBilingualSources(state, authority)} sourceIssues={sourceIssues}
           editableIdentity={state.import.kind === "manual" || !!authority.userAdded}
           rebuildsFromText={state.settings.sourceMode !== "manual-originals"}
-          removable={!occurrences.some(({ authorityId }) => authorityId === authority.id)}
+          removable={!citedAuthorityIds.has(authority.id)}
           calls={calls} hasLibrary={!!onLibrary} sourceLabel={sourceLabel}
           canOpen={!!onOpenSource} canRetry={!!onRetrySource} ocr={recognition}
           recognition={sourceRecognition(authority, ocr)} /></Fragment>)}
@@ -156,7 +207,7 @@ export function Sources({ draft, authorities, tabs, occurrences, busy, sourceIss
           if (file) picked.current?.(file);
         }} />
     </div>
-  </section></>;
+  </section>;
 }
 
 type RowCalls = { action: (action: AuthoritiesAction) => void; relink: (role: string) => void; open: (role: string) => void;
@@ -461,15 +512,23 @@ function LookupFailures({ authorities, busy, onRetry }: {
   const limited = failed.filter(({ sourceLookupFailure }) => sourceLookupFailure!.reason === "rate-limited");
   const again = useLimitRetry(limited, busy, onRetry);
   if (!failed.length) return null;
-  const reasons = [...new Set(failed.map(({ sourceLookupFailure }) => lookupReason(sourceLookupFailure!)))];
+  const nameCounts = new Map<string, number>();
+  for (const authority of authorities) {
+    const name = authorityName(authority);
+    nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
+  }
   // Decisions sharing a style of cause in the book are told apart by their citations.
-  const named = (authority: AuthorityIdentity) => authorities.filter((other) =>
-    authorityName(other) === authorityName(authority)).length > 1 ? authorityLabel(authority) : authorityName(authority);
+  const named = (authority: AuthorityIdentity) => (nameCounts.get(authorityName(authority)) ?? 0) > 1
+    ? authorityLabel(authority) : authorityName(authority);
+  const byReason = new Map<string, AuthorityIdentity[]>();
+  for (const item of failed) {
+    const reason = lookupReason(item.sourceLookupFailure!);
+    byReason.set(reason, [...(byReason.get(reason) ?? []), item]);
+  }
   return <div role="status" className="mb-3 flex flex-wrap items-center gap-x-3 gap-y-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-950">
     <CircleAlert className="h-4 w-4 shrink-0 text-amber-700" aria-hidden />
     <div className="min-w-0 flex-1">
-      {reasons.map((reason) => {
-        const items = failed.filter(({ sourceLookupFailure }) => lookupReason(sourceLookupFailure!) === reason);
+      {[...byReason].map(([reason, items]) => {
         const names = items.map(named);
         // A few are named; more are left to their rows, each marked.
         return <p key={reason}>{reason}, so {names.length === 1 ? "this authority wasn't" : `${names.length} authorities weren't`} checked{names.length <= 3

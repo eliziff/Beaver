@@ -1,7 +1,7 @@
-//! Node-API binding over `dispatch`: the engine's operations, called the way the browser's
+//! Node-API binding over `rpc`: the engine's operations, called the way the browser's
 //! WebAssembly runtime calls them. `callAsync` runs one off the JS thread.
 
-use crate::dispatch;
+use crate::rpc;
 use napi::bindgen_prelude::{AsyncTask, Buffer, FnArgs, Function};
 use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi::{Env, Task};
@@ -29,7 +29,7 @@ fn init() {
 /// One operation, run now: a dispatch request in, its reply out.
 #[napi]
 pub fn call(request: Buffer) -> Buffer {
-    dispatch::call(&request, None).into()
+    rpc::call(&request, None).into()
 }
 
 type ProgressFunction =
@@ -49,7 +49,7 @@ impl Task for CallTask {
             progress.call(FnArgs::from((done as u32, total as u32)), ThreadsafeFunctionCallMode::NonBlocking);
         });
         let report = report.as_ref().map(|report| report as &(dyn Fn(usize, usize) + Sync));
-        Ok(dispatch::call(&self.request, report))
+        Ok(rpc::call(&self.request, report))
     }
 
     fn resolve(&mut self, _env: Env, output: Self::Output) -> napi::Result<Self::JsValue> {

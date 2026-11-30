@@ -222,6 +222,7 @@ export function DocxCanvas({
         const containerEl = containerRef.current;
         lastScrollTopRef.current = scrollEl.scrollTop;
         const thisRender = ++renderKeyRef.current;
+        const fontsReady = document.fonts ? document.fonts.ready : undefined;
         (async () => {
             try {
                 const doc = await parseAsync(bytes, DOCX_RENDER_OPTIONS) as PreviewDocument & DocxNoteModel;
@@ -239,7 +240,7 @@ export function DocxCanvas({
                 pageElementsRef.current = rendered.pages;
                 quietBrokenDocxImages(rendered.images);
                 await Promise.all([
-                    document.fonts?.ready,
+                    fontsReady,
                     ...rendered.images.map((image) => image.decode?.().catch(() => undefined)),
                 ]);
                 if (cancelled) return;
@@ -284,12 +285,11 @@ export function DocxCanvas({
                     setRenderedBytes(bytes);
                     ready?.();
                 });
+                if (cancelled) dispose();
             } catch (e) {
                 console.error("docx-preview render failed", e);
                 dispose();
                 if (!cancelled) { setRenderFailure(bytes); current().onUnavailable?.(); }
-            } finally {
-                if (cancelled) dispose();
             }
         })();
         return () => {

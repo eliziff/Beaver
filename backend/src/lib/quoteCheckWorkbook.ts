@@ -1,5 +1,5 @@
 import type { checkQuotes } from "./quoteCheck";
-import type { AuthoritiesDraft } from "./authoritiesDomain";
+import type { AuthoritiesDraft } from "./authoritiesDraft";
 import type { DocumentScope, DocumentStore } from "./documentStore";
 import { reject } from "./applicationError";
 
@@ -14,7 +14,7 @@ export async function saveQuoteCheckWorkbook(documents: Pick<DocumentStore, "met
   scope: DocumentScope, inputDocumentId: string, draft: AuthoritiesDraft, result: Result, analysis?: QuoteAnalysis,
   inputVersionId?: string, signal?: AbortSignal) {
   const input = await documents.metadata(scope, inputDocumentId) ?? reject(404, "The input document is no longer available.");
-  const { verificationResults } = await import("./quoteVerification/verifier");
+  const { verificationResults } = await import("./quoteVerification/workbookOutputs");
   const written = await verificationResults(input.filename, draft, result, { options: analysis ? { analysis } : {}, signal });
   return documents.create(scope, { filename: isIncompleteCheck(result) ? written.name.replace(/\.xlsx$/u, " (incomplete).xlsx") : written.name,
     fileType: "xlsx", projectId: input.project_id, folderId: input.folder_id, bytes: Buffer.from(written.workbook),

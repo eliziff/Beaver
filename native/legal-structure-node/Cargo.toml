@@ -56,12 +56,10 @@ legal-structure-markup.workspace = true
 legal-structure-features.workspace = true
 legal-structure-model.workspace = true
 serde = { version = "1.0", features = ["derive"] }
-serde_json = { version = "1.0", features = ["preserve_order", "float_roundtrip"] }
+serde_json = { version = "1.0", features = ["preserve_order", "float_roundtrip", "raw_value"] }
 regex = "1.13"
 sha2 = "0.11"
 ts-rs = { version = "12", optional = true, features = ["serde-json-impl"] }
-# A number written as JavaScript prints it (assembly/authority.rs).
-ryu-js = "1.0.3"
 engine-bytes = { path = "../engine-bytes" }
 legal-assembly = { path = "../legal-assembly", default-features = false, optional = true }
 document-formats = { path = "../document-formats", optional = true }
@@ -83,5 +81,6 @@ libmimalloc-sys = { version = "0.1.49", features = ["extended"] }
 legalpdf = { package = "legal-pdf-parser", path = "../../legal-pdf-parser", features = ["pdf"], optional = true }
 
 [build-dependencies]
+flate2 = "1"
 napi-build = "2"
 

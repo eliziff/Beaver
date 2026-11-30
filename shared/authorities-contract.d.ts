@@ -388,7 +388,6 @@ export type AuthoritiesDraft = WorkProductState & {
   cover: AuthoritiesCover;
   bookParts: AuthoritiesBookParts;
   insertIntoDocument: boolean;
-  ledger: AuthorityCitationLedger | null;
   units: AuthoritiesReviewUnit[];
   occurrences: Record<string, AuthorityOccurrence>;
   authorities: Record<string, AuthorityIdentity>;

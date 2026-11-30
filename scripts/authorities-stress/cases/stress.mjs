@@ -404,6 +404,8 @@ export const STRESS_CASES = [{
     await app.close();
   },
 }, {
+  // Warm/repeated book-build speed is not a real user priority (users overwhelmingly build once) and
+  // sits here only for completeness; never trade cold build speed, memory, or simplicity for it.
   name: "repeated-builds",
   title: "Five builds in a row, one cancelled, a setting changed between: each current, each as quick, none different",
   async run({ open, fixtures, record }) {

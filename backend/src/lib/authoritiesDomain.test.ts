@@ -15,8 +15,8 @@ import {
   decodeAuthoritiesDraft,
   reduceAuthoritiesDraft,
   validateAuthoritiesDraft,
-} from "./authoritiesDomain";
-import { authorityCitationForms, authoritySeedFromReceipts } from "./authoritiesLedger";
+} from "./authoritiesDraft";
+import { authorityCitationForms, authoritySeedFromReceipts } from "./authoritiesDraft";
 
 const snapshot = { documentId: "brief", versionId: "v1", sha256: "b".repeat(64) };
 const sourceImport = {
@@ -394,26 +394,27 @@ describe("authorities draft domain", () => {
 
     const text = "2009 SCC 32; Ibid";
     const initial = createAuthoritiesDraft(sourceImport, sourceBindings);
-    const next = reduceAuthoritiesDraft(initial, { type: "ingest-ledger", ledger: {
-      schemaVersion: "beaver.authority-ledger.v1",
+    const ledger = {
+      schemaVersion: "beaver.authority-ledger.v1" as const,
       document: snapshot,
       seeds: [seed],
       occurrences: [
         { id: "cite-1", markerId: "m1", targetId: "t1", authorityKey: seed.key,
-          unit: { id: "footnote:1", kind: "footnote", ordinal: 1, footnoteId: 1,
+          unit: { id: "footnote:1", kind: "footnote" as const, ordinal: 1, footnoteId: 1,
             footnoteRefs: [], pageNumbers: [], text, sourceTextSha256: "unit-sha" },
           start: 0, end: 11,
-          text: "2009 SCC 32", displayedForm: "full",
-          pinpoints: [{ kind: "paragraph", text: "12" }],
+          text: "2009 SCC 32", displayedForm: "full" as const,
+          pinpoints: [{ kind: "paragraph" as const, text: "12" }],
           evidenceIds: ["e1"], localOrdinal: 0 },
         { id: "cite-2", markerId: "m2", targetId: "t1", authorityKey: seed.key,
-          unit: { id: "footnote:1", kind: "footnote", ordinal: 1, footnoteId: 1,
+          unit: { id: "footnote:1", kind: "footnote" as const, ordinal: 1, footnoteId: 1,
             footnoteRefs: [], pageNumbers: [], text, sourceTextSha256: "unit-sha" },
           start: 13, end: 17,
-          text: "Ibid", displayedForm: "ibid", pinpoints: [],
+          text: "Ibid", displayedForm: "ibid" as const, pinpoints: [],
           evidenceIds: ["e2"], localOrdinal: 1 },
       ],
-    } });
+    };
+    const next = reduceAuthoritiesDraft(initial, { type: "ingest-ledger", ledger });
 
     expect(initial.authorityOrder).toEqual([]);
     expect(next.authorities["grant-key"]).toMatchObject({
@@ -430,7 +431,7 @@ describe("authorities draft domain", () => {
       createAuthoritiesDraft(
         { ...sourceImport, snapshot: { ...snapshot, versionId: "v2" } }, sourceBindings,
       ),
-      { type: "ingest-ledger", ledger: next.ledger! },
+      { type: "ingest-ledger", ledger },
     )).toThrow("does not match");
   });
 

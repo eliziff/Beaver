@@ -51,7 +51,6 @@ export const DECISIA_HOSTS = new Set([
   "decisions.chrt-tcdp.gc.ca",
   "decisions.citt-tcce.gc.ca",
   "decisions.cmac-cacm.ca",
-  "decisions.courts.ns.ca",
   "decisions.ct-tc.gc.ca",
   "decisions.fca-caf.gc.ca",
   "decisions.fct-cf.gc.ca",

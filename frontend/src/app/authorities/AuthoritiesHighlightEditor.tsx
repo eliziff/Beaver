@@ -1,89 +1,22 @@
-import { startTransition, useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type ComponentProps, type ReactNode } from 'react';
-import { flushSync } from 'react-dom';
-import { ChevronDown, ChevronLeft, ChevronRight, Highlighter, MousePointer2, Pause, Pencil, Play, Redo2,
+import { memo, startTransition, useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type ComponentProps } from 'react';
+import { ChevronDown, ChevronLeft, ChevronRight, Highlighter, MousePointer2, Pencil, Redo2,
   Trash2, Undo2, X } from 'lucide-react';
 import { Modal } from '@/app/components/modals/Modal';
-import { Button, buttonClassName } from '@/app/components/ui/button';
-import { StepSection } from './StepSection';
+import { Button } from '@/app/components/ui/button';
 import { PdfView } from '@/app/components/shared/views/PdfView';
-import type { AnnotationTool } from '../../../../shared/pdf/pdfAnnotationLayer';
+import { takePdfSelection, type AnnotationTool } from '../../../../shared/pdf/pdfAnnotationLayer';
 import { cn, errorMessage } from '@/app/lib/utils';
 import { emptyAnnotationSet,
   type PdfAnnotation, type PdfAnnotationSet } from '../../../../shared/pdf-annotations.mjs';
 import type { AuthoritiesHost } from './host';
-import { OptionCards, type CardOption } from './OptionCards';
-import { authoritiesProfile } from './profiles';
-import { recognizing, type SourceOcrPanel, type SourceOcrStatus } from './sourceOcr';
+import { OptionCards } from './OptionCards';
+import { passageOptions } from './BookFront';
+import { SourceOcrProgress, type SourceOcrPanel, type SourceOcrStatus } from './sourceOcr';
 import { toValue, useMachine } from '@/app/lib/useMachine';
-import type { AuthoritiesAction, AuthoritiesBuildSettings, AuthoritiesProduct, AuthoritiesProfileId } from './types';
+import type { AuthoritiesAction, AuthoritiesBuildSettings, AuthoritiesProduct } from './types';
 import { sourcePageLabels } from './workspaceHelpers';
 
-const ocrMessage = (status: SourceOcrStatus, total = status.textlessPages.length) =>
-  status.state === 'done' ? 'Text recognition complete'
-    : status.state === 'failed' ? status.error || 'Text recognition failed'
-    : status.state === 'paused' ? `Recognition paused · ${status.recognized}/${total} pages`
-    : status.state === 'cancelled' ? 'Text recognition cancelled'
-    : `${status.state === 'waiting' ? 'Waiting to recognize' : 'Recognizing text'} · ${status.recognized}/${total} pages`;
-const ocrTone = (status: SourceOcrStatus) => status.state === 'failed' ? 'text-red-800' : 'text-gray-600';
-
-/** Pause (or Resume) and Cancel for one recognition, in slots that stay put whatever its state. */
-function OcrControls({ status, ocr, className, label }: { status: SourceOcrStatus; ocr: Omit<SourceOcrPanel, 'tracked'>; className: string; label: string }) {
-  const pending = recognizing(status);
-  const resumable = ['paused', 'failed', 'cancelled'].includes(status.state);
-  return <>
-    <button type="button" className={cn(className, status.state === 'done' && 'invisible')}
-      disabled={status.state === 'done'} title={resumable ? 'Resume' : 'Pause'}
-      aria-label={`${resumable ? 'Resume' : 'Pause'} text recognition for ${status.name}`}
-      onClick={() => resumable ? void ocr.begin([status], status.pages?.length ? status.pages : undefined)
-        : void ocr.stop([status.role], true)}>
-      {resumable ? <Play /> : <Pause />}<span className={label}>{resumable ? 'Resume' : 'Pause'}</span></button>
-    <button type="button" className={cn(className, !pending && 'invisible')} disabled={!pending} title="Cancel"
-      aria-label={`Cancel text recognition for ${status.name}`} onClick={() => void ocr.stop([status.role], false)}>
-      <X /><span className={label}>Cancel</span></button>
-  </>;
-}
-const ocrButton = cn(buttonClassName({ variant: 'outline', size: 'compact' }), 'border-gray-400');
-const ocrBar = 'appearance-none overflow-hidden rounded-full bg-gray-100 [&::-moz-progress-bar]:bg-gray-500 [&::-webkit-progress-bar]:bg-gray-100 [&::-webkit-progress-value]:bg-gray-500';
-
-/**
- * Text recognition for one scanned source, watched where the source is being used. Its two
- * controls keep fixed slots, so toggling Pause and Resume or finishing never moves anything.
- */
-function SourceOcrProgress({ status, ocr }: { status: SourceOcrStatus; ocr: SourceOcrPanel }) {
-  const total = status.textlessPages.length;
-  const pending = recognizing(status);
-  return <div className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 text-xs">
-    <span role="status" className={cn('min-w-0 truncate', ocrTone(status))}
-      title={status.state === 'failed' ? status.error : undefined}>{ocrMessage(status, total)}</span>
-    <span className="flex h-8 items-center justify-end gap-1">
-      <OcrControls status={status} ocr={ocr} className={cn(ocrButton, 'w-8 px-0')} label="sr-only" /></span>
-    <progress value={status.recognized} max={total} aria-label={`Pages recognized in ${status.name}`}
-      className={cn('col-span-full h-0.5 w-full', ocrBar, !pending && 'invisible')} />
-  </div>;
-}
-
-/**
- * The same recognition inside one line of a list row: a short count in a fixed slot, a hairline
- * of progress under it and two icon buttons, so the row keeps its height from start to finish.
- * The full sentence is what assistive technology announces.
- */
-const OCR_WORDS = { done: 'Recognized', failed: 'Failed', cancelled: 'Cancelled', paused: 'Paused', waiting: 'Waiting',
-  starting: 'Recognizing', running: 'Recognizing' } as const;
-
-export function SourceOcrInline({ status, ocr, className }: { status: SourceOcrStatus; ocr: Omit<SourceOcrPanel, 'tracked'>; className?: string }) {
-  const total = status.textlessPages.length, pending = recognizing(status);
-  const word = OCR_WORDS[status.state], count = pending ? `${status.recognized}/${total}` : '';
-  return <div className={cn('@container/ocr flex min-w-0 items-center gap-1 text-xs', className)}>
-    <span role="status" className={cn('relative min-w-0 flex-1 truncate tabular-nums', ocrTone(status))}
-      title={status.state === 'failed' ? status.error : ocrMessage(status, total)}>
-      <span className="sr-only">{ocrMessage(status, total)}</span>
-      <span aria-hidden><span className={cn(count && 'hidden @min-[6.5rem]/ocr:inline')}>{word} </span>{count}</span>
-      <progress value={status.recognized} max={total} aria-hidden tabIndex={-1}
-        className={cn('absolute inset-x-0 -bottom-0.5 h-0.5 w-full', ocrBar, !pending && 'invisible')} />
-    </span>
-    <OcrControls status={status} ocr={ocr} className={cn(ocrButton, 'size-8 shrink-0 px-0 [&_svg]:size-3.5')} label="sr-only" />
-  </div>;
-}
+type Marking = AuthoritiesBuildSettings['passageMarking'];
 
 type Fragments = PdfAnnotation['fragments'];
 const rectsTouch = ([a0, b0, a1, b1]: Fragments[number]['rects'][number], [c0, d0, c1, d1]: Fragments[number]['rects'][number]) => {
@@ -130,68 +63,15 @@ type OpenPdf = {
   saved: PdfAnnotation[]; review: 'preparing' | 'ready' | 'edited';
 };
 const choicesFor = (product: AuthoritiesProduct, tabs: ReadonlyMap<string,string>): Choice[] =>
-  product.state.authorityOrder.flatMap(id => {
+  (tabs.size ? Array.from(tabs.keys()) : product.state.authorityOrder).flatMap(id => {
     const authority = product.state.authorities[id];
-    if (authority.excluded || authority.source.kind !== 'attached') return [];
+    if (!authority || authority.excluded || authority.source.kind !== 'attached') return [];
     const sources = authority.source.sources;
     return sources.map(source => ({ authorityId: id, bindingRole: source.bindingRole,
       sourceSha256: source.sourceSha256,
       title: [tabs.get(id), authority.displayName || authority.name || authority.citation,
         ...(sources.length > 1 ? [source.language === 'fr' ? 'French' : 'English'] : [])].filter(Boolean).join(' — ') }));
   });
-
-type Marking = AuthoritiesBuildSettings['passageMarking'];
-// The colours the book's marks are written in (authoritiesAnnotations.ts), at their opacity.
-const RED_LINE = 'rgb(191 20 20 / .9)', BLACK_LINE = 'rgb(20 20 20 / .9)';
-export const YELLOW = 'rgb(255 235 153 / .45)';
-/** A page in miniature whose middle paragraph is cited, marked as the built book marks it. */
-function MarkPreview({ type }: { type: Marking }) {
-  const line = type === 'margin' ? RED_LINE : type === 'sidelined' ? BLACK_LINE : undefined;
-  return <span aria-hidden="true" className="relative block h-10 w-14 shrink-0 overflow-hidden rounded border border-gray-400 bg-white">
-    {[[5, 36], [14, 38], [20, 30], [29, 34]].map(([top, width]) =>
-      <span key={top} className="absolute left-2.5 h-0.5 bg-gray-500" style={{ top, width }} />)}
-    {line && <span className="absolute left-1 w-0.5" style={{ top: 12, height: 12, background: line }} />}
-    {type === 'paragraph' && [12, 18].map(top => <span key={top} className="absolute left-2 h-1.5 mix-blend-multiply"
-      style={{ top, width: 42, background: YELLOW }} />)}
-    {(type === 'margin' || type === 'text') && <span className="absolute h-1.5 mix-blend-multiply"
-      style={{ top: 12, left: 22, width: 20, background: YELLOW }} />}
-  </span>;
-}
-/** A sample decision page, the same every time, its cited paragraph marked as `type` marks it: what a
- *  marking does, shown whatever the brief's own sources are. */
-export function MarkingSample({ type }: { type: Marking }) {
-  const quote = 'the conduct must be assessed as a whole, and not piece by piece';
-  const highlight = { background: YELLOW, boxDecorationBreak: 'clone' as const, WebkitBoxDecorationBreak: 'clone' as const };
-  const paragraph = (number: number, text: ReactNode, cited = false) => <p key={number} className="relative m-0 pl-7"
-    style={cited && type === 'paragraph' ? highlight : undefined}>
-    {cited && type === 'margin' && <span aria-hidden="true" className="absolute -left-3 inset-y-0 w-[3px]" style={{ background: RED_LINE }} />}
-    <span className="absolute left-0">[{number}]</span>{text}</p>;
-  // The page is a container, so its text is sized to it and always fits, however small it is drawn.
-  return <div role="img" aria-label="A sample page marked as chosen" style={{ containerType: 'size' }}
-    className="mx-auto aspect-[8.5/11] h-full max-w-full bg-white shadow-[0_1px_3px_rgb(0_0_0/.15)]">
-    <div style={{ fontFamily: '"Times New Roman", Times, serif', fontSize: '2.6cqh' }}
-      className="flex h-full flex-col gap-[1.6cqh] px-[9%] py-[8%] leading-[1.45] text-gray-900">
-    <p className="m-0 text-center font-semibold">R v Sample, 2024 ABKB 1</p>
-    {paragraph(11, 'The Crown relies on the accused’s statements to the officers and on the evidence of the two witnesses who saw the vehicle leave the lot shortly after midnight.')}
-    {paragraph(12, <>Where the question is whether the accused acted with the required intent, <span style={type === 'margin' || type === 'text' ? highlight : undefined}>{quote}</span>. A single remark, taken alone, will rarely decide it.</>, true)}
-    {paragraph(13, 'Counsel for the accused says the statements were made in a state of shock and should be given little weight. I do not accept that submission for the reasons that follow.')}
-    {paragraph(14, 'The witnesses were consistent with one another and with the video, and neither was shaken in cross-examination on the points that matter.')}
-    </div>
-  </div>;
-}
-export const PASSAGE_OPTIONS: ReadonlyArray<CardOption<Marking>> = [
-  { value: 'paragraph', label: 'Paragraph highlight', preview: <MarkPreview type="paragraph" />,
-    detail: 'Highlights each cited paragraph or section in yellow.' },
-  { value: 'margin', label: 'Red line and quote highlight', preview: <MarkPreview type="margin" />,
-    detail: 'Draws a red line beside each cited passage and highlights the quoted words in yellow.' },
-  { value: 'text', label: 'Quote highlight', preview: <MarkPreview type="text" />,
-    detail: 'Highlights only the quoted words in yellow.' },
-  { value: 'none', label: 'No passage marks', preview: <MarkPreview type="none" />,
-    detail: 'Leaves the source pages unmarked.' },
-];
-const MARKED_PASSAGE_OPTIONS = PASSAGE_OPTIONS.filter(({ value }) => value !== 'none');
-export const passageOptions = (profileId: AuthoritiesProfileId) =>
-  authoritiesProfile(profileId).requirements?.markedPassages ? MARKED_PASSAGE_OPTIONS : PASSAGE_OPTIONS;
 
 const savedSet = (product: AuthoritiesProduct, choice: Choice) => {
   const saved = product.state.authorities[choice.authorityId].annotations?.[choice.bindingRole];
@@ -264,18 +144,24 @@ export function AuthoritiesHighlights({ product, tabs, host, busy, ocr, onAction
     onAction({ type: 'set-settings', settings: { passageMarking } });
   };
   // The marking chosen at import is shown here too, closed under its name, and can be changed at any time.
-  return <><StepSection title="Highlights" className="mt-3"
-    // Preparing or failing reports in the subtitle's own line, so nothing moves and no room is held for it.
-    subtitle={preparing ? `Preparing highlights: ${remarking.done} of ${remarking.total} PDFs.` : remarking.stage === 'failed' ? remarking.message
-      : (choices.length ? 'Review and adjust passage marks in your source PDFs.' : 'No source PDFs to mark yet.')}
-    actions={<Button type="button" variant="outline" className="h-9 border-gray-400"
-      disabled={busy || preparing || !host.readSource || !choices.length} onClick={() => setOpen(true)}><Highlighter /> Edit in PDF</Button>}>
+  const subtitle = preparing ? `Preparing highlights: ${remarking.done} of ${remarking.total} PDFs.`
+    : remarking.stage === 'failed' ? remarking.message
+      : choices.length ? 'Review and adjust passage marks in your source PDFs.' : 'No source PDFs to mark yet.';
+  return <><section aria-label="Highlights" className="mt-3 rounded-xl border border-gray-300 bg-white shadow-sm">
+    <div className="flex min-h-16 flex-wrap items-center justify-between gap-3 border-b border-gray-200 px-4 py-3">
+      <div className="min-w-0"><h2 className="font-semibold text-gray-950">Highlights</h2>
+        <p className="truncate text-sm text-gray-600">{subtitle}</p></div>
+      <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
+        <Button type="button" variant="outline" className="h-9 border-gray-400"
+          disabled={busy || preparing || !host.readSource || !choices.length} onClick={() => setOpen(true)}><Highlighter /> Edit in PDF</Button>
+      </div>
+    </div>
     <div className="p-4">
       <OptionCards legend="Passage marking" value={product.state.settings.passageMarking}
         options={passageOptions(product.state.settings.profileId)} columns collapsed disabled={busy || preparing}
         onChange={choose} />
     </div>
-  </StepSection>
+  </section>
     {open && <AuthoritiesHighlightEditor product={product} choices={choices} host={host} ocr={ocr}
       onClose={() => setOpen(false)} onSaved={onSaved} />}
   </>;
@@ -316,35 +202,65 @@ function handleHighlightKeyDown(event: React.KeyboardEvent, ctx: HighlightKeyCon
   if (!ctx.disabled) runHighlightEditShortcut(event, ctx);
 }
 
-function HighlightEditorPdfs({ base, host, choices, kept, pdfs, role, shown, tool, selectedId, focus, highlightSelection, disabled,
-  loading, marksOf, loadRecognizedText, setDrawn, setSelectedId, edit }: {
-  base: AuthoritiesProduct; host: AuthoritiesHost; choices: Choice[]; kept: string[];
-  pdfs: Record<string, { bytes: Uint8Array }>; role: string; shown: string; tool: AnnotationTool;
-  selectedId: string | null; focus?: { id: string; request: number }; highlightSelection: number;
-  disabled: boolean; loading: boolean; marksOf: (key: string) => PdfAnnotation[];
-  loadRecognizedText: ComponentProps<typeof PdfView>['loadRecognizedText'];
-  setDrawn: React.Dispatch<React.SetStateAction<ReadonlySet<string>>>;
-  setSelectedId: (id: string | null) => void; edit: (update: (marks: PdfAnnotation[]) => PdfAnnotation[]) => void;
+type RoleTextLoader = (role: string, page: number, signal: AbortSignal) =>
+  ReturnType<NonNullable<ComponentProps<typeof PdfView>['loadRecognizedText']>>;
+
+const EditorPdfSlot = memo(function EditorPdfSlot({ roleKey, bytes, pageLabels, isShown, tool, selectedId, focus,
+  disabled, marks, recognitionKey, readRecognizedText, onDrawn, onSelect, onCreate }: {
+  roleKey: string; bytes: Uint8Array; pageLabels: ComponentProps<typeof PdfView>['pageLabels']; isShown: boolean;
+  tool: AnnotationTool; selectedId: string | null; focus?: { id: string; request: number };
+  disabled: boolean; marks: PdfAnnotation[];
+  recognitionKey: string;
+  readRecognizedText?: RoleTextLoader;
+  onDrawn: (key: string) => void;
+  onSelect: (id: string | null) => void;
+  onCreate: (key: string, fragments: Fragments, text: string) => void;
 }) {
-  return <div className="relative flex min-h-0 min-w-0 overflow-hidden rounded-lg border border-gray-300 bg-gray-100 md:mr-3">
+  const onRendered = useCallback(() => onDrawn(roleKey), [onDrawn, roleKey]);
+  const onUnavailable = useCallback(() => onDrawn(roleKey), [onDrawn, roleKey]);
+  const loadRecognizedText = useMemo(() => readRecognizedText
+    ? (page: number, signal: AbortSignal) => readRecognizedText(roleKey, page, signal)
+    : undefined, [readRecognizedText, roleKey, recognitionKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  const annotationEditor = useMemo(() => ({
+    marks, tool, selectedId, focus, disabled, onSelect,
+    onCreate: (fragments: Fragments, text: string) => onCreate(roleKey, fragments, text),
+  }), [marks, tool, selectedId, focus, disabled, onSelect, onCreate, roleKey]);
+  return <div className={cn('absolute inset-0 flex', isShown && 'z-10')}>
+    <PdfView doc={null} bytes={bytes} rounded={false} ariaLabel="Authority PDF editor" hidden={!isShown}
+      pageLabels={pageLabels} loadRecognizedText={loadRecognizedText}
+      onRendered={onRendered} onUnavailable={onUnavailable} annotationEditor={annotationEditor} />
+  </div>;
+});
+
+const HighlightEditorPdfs = memo(function HighlightEditorPdfs({ pdfsRef, base, ocrTracked, choices, kept, pdfs, role, shown, tool, selectedId, focus, disabled,
+  loading, documents, readRecognizedText, onDrawn, setSelectedId, onCreate }: {
+  pdfsRef: React.RefObject<HTMLDivElement | null>;
+  base: AuthoritiesProduct; ocrTracked: SourceOcrPanel['tracked']; choices: Choice[]; kept: string[];
+  pdfs: Record<string, { bytes: Uint8Array }>; role: string; shown: string; tool: AnnotationTool;
+  selectedId: string | null; focus?: { id: string; request: number };
+  disabled: boolean; loading: boolean; documents: Record<string, OpenPdf>;
+  readRecognizedText?: RoleTextLoader;
+  onDrawn: (key: string) => void;
+  setSelectedId: (id: string | null) => void;
+  onCreate: (key: string, fragments: Fragments, text: string) => void;
+}) {
+  const labelsByRole = useMemo(() => Object.fromEntries(choices.map((c) =>
+    [c.bindingRole, sourcePageLabels(base, c.bindingRole)])), [base, choices]);
+  const empty = useMemo<PdfAnnotation[]>(() => [], []);
+  return <div ref={pdfsRef} className="relative flex min-h-0 min-w-0 overflow-hidden rounded-lg border border-gray-300 bg-gray-100 md:mr-3">
     {choices.map(choice => choice.bindingRole).filter(key => kept.includes(key) && pdfs[key]).map(key => {
-      const pdf = pdfs[key], on = key === role;
-      const draw = () => setDrawn(values => values.has(key) ? values : new Set(values).add(key));
-      return <div key={key} className={cn('absolute inset-0 flex', key === shown && 'z-10')}>
-        <PdfView doc={null} bytes={pdf.bytes} rounded={false} ariaLabel="Authority PDF editor" hidden={key !== shown}
-          pageLabels={sourcePageLabels(base, key)} loadRecognizedText={on && host.readSourceText ? loadRecognizedText : undefined}
-          onRendered={() => { if (on) flushSync(draw); else draw(); }} onUnavailable={draw}
-          annotationEditor={{ marks: marksOf(key), tool, selectedId: on ? selectedId : null, focus: on ? focus : undefined,
-            highlightSelection, disabled: disabled || key === shown && !on, onSelect: setSelectedId,
-            onCreate: (fragments, text) => {
-              const merged = mergeHighlight(marksOf(key), fragments, text);
-              if (merged.next) edit(() => merged.next!);
-              setSelectedId(merged.select);
-            } }} /></div>;
+      const on = key === role, doc = documents[key], recognition = ocrTracked[key];
+      const marks = doc ? doc.history[doc.position] : empty;
+      const recognitionKey = `${recognition?.state ?? ''}\n${recognition?.recognized ?? ''}`;
+      return <EditorPdfSlot key={key} roleKey={key} bytes={pdfs[key].bytes} pageLabels={labelsByRole[key]}
+        isShown={key === shown} tool={on ? tool : 'select'} selectedId={on ? selectedId : null} focus={on ? focus : undefined}
+        disabled={disabled || (key === shown && !on)} marks={marks}
+        recognitionKey={recognitionKey} readRecognizedText={readRecognizedText}
+        onDrawn={onDrawn} onSelect={setSelectedId} onCreate={onCreate} />;
     })}
     {!pdfs[shown] && <div className="grid min-h-48 flex-1 place-items-center bg-gray-100 text-sm text-gray-600" role="status">{!loading && 'PDF unavailable'}</div>}
   </div>;
-}
+});
 
 function HighlightsSidebarControls({ role, choices, saving, disabled, tool, current, selectedId, neighbour,
   onSelectRole, onGo, onTool, onUndo, onRedo, onDeleteSelected }: {
@@ -379,37 +295,45 @@ function HighlightsSidebarControls({ role, choices, saving, disabled, tool, curr
   </div>;
 }
 
+const MarkRow = memo(function MarkRow({ mark, selected, cardRefs, onSelect, onDelete }: {
+  mark: PdfAnnotation; selected: boolean; cardRefs: React.MutableRefObject<Map<string, HTMLLIElement>>;
+  onSelect: (id: string) => void; onDelete: (id: string) => void;
+}) {
+  return <li ref={node => { if (node) cardRefs.current.set(mark.id, node); else cardRefs.current.delete(mark.id); }}
+    className={cn('flex rounded-md border', selected ? 'border-accent-700 bg-accent-50' : 'border-gray-200 bg-white hover:border-gray-400')}>
+    <button type="button" aria-pressed={selected} className="min-w-0 flex-1 px-2.5 py-2 text-left outline-none focus-visible:ring-2 focus-visible:ring-accent-600" onClick={() => onSelect(mark.id)}>
+      <span className="flex items-baseline justify-between gap-2 text-sm font-medium text-gray-950">{mark.label}<span className="shrink-0 text-xs font-normal text-gray-500">p {mark.fragments.map(f => f.pageNumber).join(', ')}</span></span>
+      {mark.excerpt && <span className="mt-0.5 line-clamp-2 text-xs leading-5 text-gray-600">{mark.excerpt}</span>}
+    </button>
+    <Button type="button" variant="ghost" size="icon-sm" className="m-1 shrink-0" aria-label={`Delete ${mark.label}`} onClick={() => onDelete(mark.id)}><Trash2 /></Button>
+  </li>;
+});
+
 function HighlightsMarkList({ marks, current, selectedId, visibleError, cardRefs, onSelect, onDelete }: {
   marks: PdfAnnotation[]; current?: OpenPdf; selectedId: string | null; visibleError: string;
   cardRefs: React.MutableRefObject<Map<string, HTMLLIElement>>;
   onSelect: (id: string) => void; onDelete: (id: string) => void;
 }) {
+  const ordered = useMemo(() => inReadingOrder(marks), [marks]);
   return <div className="min-h-0 flex-1 overflow-y-auto p-2">
-    <ul className="space-y-1">{inReadingOrder(marks).map(mark => <li key={mark.id}
-      ref={node => { if (node) cardRefs.current.set(mark.id, node); else cardRefs.current.delete(mark.id); }}
-      className={cn('flex rounded-md border', mark.id === selectedId ? 'border-accent-700 bg-accent-50' : 'border-gray-200 bg-white hover:border-gray-400')}>
-      <button type="button" aria-pressed={mark.id === selectedId} className="min-w-0 flex-1 px-2.5 py-2 text-left outline-none focus-visible:ring-2 focus-visible:ring-accent-600" onClick={() => onSelect(mark.id)}>
-        <span className="flex items-baseline justify-between gap-2 text-sm font-medium text-gray-950">{mark.label}<span className="shrink-0 text-xs font-normal text-gray-500">p {mark.fragments.map(f => f.pageNumber).join(', ')}</span></span>
-        {mark.excerpt && <span className="mt-0.5 line-clamp-2 text-xs leading-5 text-gray-600">{mark.excerpt}</span>}
-      </button>
-      <Button type="button" variant="ghost" size="icon-sm" className="m-1 shrink-0" aria-label={`Delete ${mark.label}`} onClick={() => onDelete(mark.id)}><Trash2 /></Button>
-    </li>)}</ul>
+    <ul className="space-y-1">{ordered.map(mark => <MarkRow key={mark.id} mark={mark}
+      selected={mark.id === selectedId} cardRefs={cardRefs} onSelect={onSelect} onDelete={onDelete} />)}</ul>
     {current?.review === 'preparing' ? <p role="status" className="px-1 py-4 text-sm text-gray-500">Preparing highlights</p>
       : !visibleError && !marks.length && current && <p className="px-1 py-4 text-sm text-gray-500">No highlights. Select text or draw on the PDF to add one.</p>}
   </div>;
 }
 
 function HighlightsSidebar({ role, choices, saving, disabled, tool, current, selectedId, marks, count, shown, shownRecognition,
-  visibleError, error, dirty, ocr, cardRefs, focusRequests, neighbour, setRole, go, setTool, setHighlightSelection,
-  undo, redo, remove, setSelectedId, setFocus, close, save }: {
+  visibleError, error, dirty, ocr, cardRefs, neighbour, setRole, go, onTool,
+  undo, redo, remove, onSelectMark, close, save }: {
   role: string; choices: Choice[]; saving: boolean; disabled: boolean; tool: AnnotationTool;
   current?: OpenPdf; selectedId: string | null; marks: PdfAnnotation[]; count?: number; shown: string;
   shownRecognition?: SourceOcrStatus; visibleError: string; error: string; dirty: boolean; ocr: SourceOcrPanel;
-  cardRefs: React.MutableRefObject<Map<string, HTMLLIElement>>; focusRequests: React.MutableRefObject<number>;
+  cardRefs: React.MutableRefObject<Map<string, HTMLLIElement>>;
   neighbour: (step: number) => Choice; setRole: (role: string) => void; go: (step: number) => void;
-  setTool: (tool: AnnotationTool) => void; setHighlightSelection: React.Dispatch<React.SetStateAction<number>>;
+  onTool: (tool: AnnotationTool) => void;
   undo: () => void; redo: () => void; remove: (id: string) => void;
-  setSelectedId: (id: string | null) => void; setFocus: (next: { id: string; request: number }) => void;
+  onSelectMark: (id: string) => void;
   close: () => void; save: () => Promise<void>;
 }) {
   return <aside aria-label="Highlights" aria-busy={shown !== role} className="flex min-h-0 flex-col overflow-hidden rounded-lg border border-gray-300">
@@ -419,10 +343,10 @@ function HighlightsSidebar({ role, choices, saving, disabled, tool, current, sel
     </div>
     <HighlightsSidebarControls role={role} choices={choices} saving={saving} disabled={disabled} tool={tool}
       current={current} selectedId={selectedId} neighbour={neighbour} onSelectRole={setRole} onGo={go}
-      onTool={(value) => { setTool(value); if (value === 'highlight') setHighlightSelection(n => n + 1); }}
+      onTool={onTool}
       onUndo={undo} onRedo={redo} onDeleteSelected={() => selectedId && remove(selectedId)} />
     <HighlightsMarkList marks={marks} current={current} selectedId={selectedId} visibleError={visibleError}
-      cardRefs={cardRefs} onSelect={(id) => { setSelectedId(id); setFocus({ id, request: ++focusRequests.current }); }}
+      cardRefs={cardRefs} onSelect={onSelectMark}
       onDelete={remove} />
     {shownRecognition && <div className="shrink-0 border-t border-gray-200 px-3 py-2">
       <SourceOcrProgress status={shownRecognition} ocr={ocr} /></div>}
@@ -439,19 +363,19 @@ function AuthoritiesHighlightEditor({ product, choices: initialChoices, host, oc
 }) {
   // A review edits one known revision; a concurrent write must not be silently overwritten.
   const [base] = useState(product);
-  const savedDraft = useRef(product);
   const [choices] = useState(initialChoices);
   const [role, setRole] = useState(choices[0].bindingRole);
+  const pdfsRef = useRef<HTMLDivElement>(null);
   const [documents, setDocuments] = useState<Record<string,OpenPdf>>({});
   const [pdfs, setPdfs] = useState<Record<string, { bytes: Uint8Array }>>({});
   const [tool, setTool] = useState<AnnotationTool>('select');
-  const [highlightSelection, setHighlightSelection] = useState(0);
   const [selectedId, setSelectedId] = useState<string|null>(null);
   const [focus, setFocus] = useState<{ id: string; request: number }>();
   // Numbered across sources: a viewer skips a request number it has already scrolled to, so one
   // that started again at 1 for each source dropped the first card click after a single click before.
   const focusRequests = useRef(0);
   const [saving, setSaving, latestSaving] = useMachine(toValue<boolean>, false);
+  const [showSaving, setShowSaving] = useState(false);
   const [error, setError] = useState(''), [textError, setTextError] = useState('');
   const cardRefs = useRef(new Map<string,HTMLLIElement>());
   const source = choices.find(choice => choice.bindingRole === role)!;
@@ -466,37 +390,39 @@ function AuthoritiesHighlightEditor({ product, choices: initialChoices, host, oc
   const [last, setLast] = useState(role);
   const shown = drawn.has(role) || error || !pdfs[last] ? role : last, shownRecognition = ocr.tracked[shown];
   useEffect(() => { if (shown === role && last !== role) setLast(role); }, [shown, role, last]);
-  const near = [...new Set([role, neighbour(1).bindingRole, neighbour(-1).bindingRole])];
-  const kept = [...new Set([shown, ...near])], wanted = drawn.has(role) ? near : [role];
+  const nearKey = `${role}\0${neighbour(1).bindingRole}\0${neighbour(-1).bindingRole}`;
+  const keptRaw = `${shown}\0${nearKey}`;
+  const kept = useMemo(() => [...new Set(keptRaw.split('\0'))], [keptRaw]);
+  const wanted = useMemo(() => drawn.has(role) ? [...new Set(nearKey.split('\0'))] : [role], [drawn, nearKey, role]);
   const loading = !pdfs[role] && !error;
   const current = documents[shown], marks = current?.history[current.position] ?? [];
-  const marksOf = (key: string) => { const document = documents[key]; return document?.history[document.position] ?? []; };
   // The count is the shown source's own, and only once its marks are known.
   const count = current && current.review !== 'preparing' ? marks.length : undefined;
   const visibleError = error || current?.warning || textError;
   const dirty = Object.values(documents).some(document => document.saved !== document.history[document.position]);
   // Edits wait while the next source opens; the controls keep their look meanwhile.
   const disabled = loading || !current;
-  const changeDocument = (update: (document: OpenPdf) => OpenPdf) => setDocuments(values => {
+  const changeDocument = useCallback((update: (document: OpenPdf) => OpenPdf) => setDocuments(values => {
     const document = values[role]; return document ? { ...values, [role]: update(document) } : values;
-  });
-  const edit = (update: (marks: PdfAnnotation[]) => PdfAnnotation[]) => {
+  }), [role]);
+  const edit = useCallback((update: (marks: PdfAnnotation[]) => PdfAnnotation[]) => {
     if (disabled) return;
     changeDocument(document => {
       const next = update(document.history[document.position]);
-      const history = [...document.history.slice(0,document.position+1),next];
+      const history = [...document.history.slice(0, document.position + 1), next];
       // Shared immutable annotations keep undo inexpensive; do not clone entire PDFs or mark sets.
-      return { ...document, history, position: history.length-1, review: 'edited' };
+      return { ...document, history, position: history.length - 1, review: 'edited' };
     });
-  };
-  const undo = () => { if (!disabled) changeDocument(document => ({...document,position:Math.max(0,document.position-1)})); };
-  const redo = () => { if (!disabled) changeDocument(document => ({...document,position:Math.min(document.history.length-1,document.position+1)})); };
-  const remove = (id: string) => { edit(marks => marks.filter(mark => mark.id !== id)); if (selectedId===id) setSelectedId(null); };
-  const close = () => { if (!saving && !dirty) onClose(); };
+  }, [disabled, changeDocument]);
+  const undo = useCallback(() => { if (!disabled) changeDocument(document => ({...document, position: Math.max(0, document.position - 1)})); }, [disabled, changeDocument]);
+  const redo = useCallback(() => { if (!disabled) changeDocument(document => ({...document, position: Math.min(document.history.length - 1, document.position + 1)})); }, [disabled, changeDocument]);
+  const remove = useCallback((id: string) => { edit(marks => marks.filter(mark => mark.id !== id)); setSelectedId(prev => prev === id ? null : prev); }, [edit]);
+  const selectMark = useCallback((id: string) => { setSelectedId(id); setFocus({ id, request: ++focusRequests.current }); }, []);
+  const close = () => { if (!saving && !dirty) startTransition(() => onClose()); };
 
   useEffect(() => {
     setSelectedId(null); setFocus(undefined); setError(''); setTextError('');
-  }, [role, source, base, host]);
+  }, [role, source]);
   const readDocument = useEffectEvent((key: string) => documents[key]);
   const currentRole = useEffectEvent(() => role);
   /** Reads, checks and opens one source's PDF and its marks. */
@@ -526,11 +452,11 @@ function AuthoritiesHighlightEditor({ product, choices: initialChoices, host, oc
     if (!automatic) return place({ set, warning: '' }, 'ready');
     place({ set, warning: '' }, 'preparing');
     let prepared: Prepared;
-    try {
-      if (!marks) throw new Error('Automatic marking is unavailable.');
-      prepared = await marks;
-    } catch (cause) {
-      signal.throwIfAborted(); prepared = { set: emptyAnnotationSet(hash), warning: errorMessage(cause) };
+    if (!marks) {
+      prepared = { set: emptyAnnotationSet(hash), warning: 'Automatic marking is unavailable.' };
+    } else {
+      try { prepared = await marks; }
+      catch (cause) { signal.throwIfAborted(); prepared = { set: emptyAnnotationSet(hash), warning: errorMessage(cause) }; }
     }
     signal.throwIfAborted();
     place(prepared, 'ready');
@@ -552,9 +478,10 @@ function AuthoritiesHighlightEditor({ product, choices: initialChoices, host, oc
     };
     const pending = choices.filter(choice => wanted.includes(choice.bindingRole) && !opening.current.has(choice.bindingRole));
     for (const choice of pending) if (choice.bindingRole === role) startChoice(choice);
-    const warmTimer = setTimeout(() => {
-      for (const choice of pending) if (choice.bindingRole !== role) startChoice(choice);
-    });
+    const background = pending.filter(choice => choice.bindingRole !== role);
+    const warmHandle = background.length ? (typeof requestIdleCallback === 'function'
+      ? { idle: true, id: requestIdleCallback(() => { for (const choice of background) startChoice(choice); }, { timeout: 600 }) }
+      : { idle: false, id: window.setTimeout(() => { for (const choice of background) startChoice(choice); }, 150) }) : undefined;
     const timer = setTimeout(() => {
       const closed = [...opening.current.keys()].filter(key => !kept.includes(key));
       if (!closed.length) return;
@@ -562,30 +489,32 @@ function AuthoritiesHighlightEditor({ product, choices: initialChoices, host, oc
       const drop = <T,>(values: Record<string, T>) => Object.fromEntries(Object.entries(values).filter(([key]) => !closed.includes(key)));
       setPdfs(drop); setDrawn(values => new Set([...values].filter(key => !closed.includes(key))));
     });
-    return () => { clearTimeout(warmTimer); clearTimeout(timer); };
+    return () => {
+      if (warmHandle) if (warmHandle.idle) cancelIdleCallback(warmHandle.id); else clearTimeout(warmHandle.id);
+      clearTimeout(timer);
+    };
   }, [wantedKey, keptKey]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => () => { for (const abort of opening.current.values()) abort.abort(); }, []);
-  const loadRecognizedText = useCallback(async (page: number, signal: AbortSignal) => {
-    try {
-      const text = await host.readSourceText?.(base, role, signal, [page]);
-      return text?.pages.find(item => item.number === page);
-    } catch (cause) {
-      if (!signal.aborted) setTextError(errorMessage(cause));
-      return undefined;
-    }
-  }, [role, recognition?.state, recognition?.recognized, base, host]); // eslint-disable-line react-hooks/exhaustive-deps
+  const readRecognizedText = useMemo(() => {
+    const read = host.readSourceText;
+    if (!read) return undefined;
+    return async (targetRole: string, page: number, signal: AbortSignal) => read(base, targetRole, signal, [page]).then(
+      text => text.pages.find(item => item.number === page),
+      cause => { if (!signal.aborted) setTextError(errorMessage(cause)); return undefined; },
+    );
+  }, [base, host]);
   const textKey = `${role}\n${recognition?.state}\n${recognition?.recognized}`;
   useEffect(() => { setTextError(''); }, [textKey]);
-  useEffect(() => { if(selectedId) cardRefs.current.get(selectedId)?.scrollIntoView({block:'nearest'}); },[selectedId]);
+  useEffect(() => {
+    if (!selectedId) return;
+    const frame = requestAnimationFrame(() => cardRefs.current.get(selectedId)?.scrollIntoView({ block: 'nearest' }));
+    return () => cancelAnimationFrame(frame);
+  }, [selectedId]);
   useEffect(() => {
     if(!dirty) return;
     const guard=(event:BeforeUnloadEvent)=>{event.preventDefault();event.returnValue='';};
     window.addEventListener('beforeunload',guard); return ()=>window.removeEventListener('beforeunload',guard);
   },[dirty]);
-  // Each edit is saved once nothing else is saving, loading or failed.
-  const autosave = useEffectEvent(() => { if (dirty && !saving && !loading && !error) void save(); });
-  useEffect(() => autosave(), [documents, saving, loading, error]);
-
   async function save() {
     if(latestSaving.current || loading) return;
     const entries:Entry[]=choices.flatMap(choice=>{
@@ -595,19 +524,50 @@ function AuthoritiesHighlightEditor({ product, choices: initialChoices, host, oc
         annotations:{...document.set,marks:document.history[document.position]}}] : [];
     });
     if(!entries.length) return;
-    setSaving(true);setError('');
-    try {
-      const next = await host.act(base.id, {type:'set-annotations',entries});
-      savedDraft.current = next;
+    setSaving(true); setError('');
+    const showTimer = window.setTimeout(() => setShowSaving(true), 150);
+    const finish = () => { clearTimeout(showTimer); setShowSaving(false); setSaving(false); };
+    await host.act(base.id, { type: 'set-annotations', entries }).then((next) => {
       setDocuments(values => {
-        const updated = {...values};
-        for (const entry of entries) updated[entry.bindingRole] = { ...values[entry.bindingRole], saved:entry.annotations.marks };
+        const updated = { ...values };
+        for (const entry of entries) updated[entry.bindingRole] = { ...values[entry.bindingRole], saved: entry.annotations.marks };
         return updated;
       });
       onSaved(next);
-    } catch(cause) { setError(errorMessage(cause)); }
-    finally { setSaving(false); }
+    }, (cause) => setError(errorMessage(cause)));
+    finish();
   }
+  // Each edit paints first, then persists without blocking the highlight frame.
+  const autosave = useEffectEvent(() => { if (dirty && !saving && !loading && !error) void save(); });
+  useEffect(() => {
+    if (!dirty || saving || loading || error) return;
+    let timer = 0;
+    const frame = requestAnimationFrame(() => { timer = window.setTimeout(() => autosave(), 80); });
+    return () => { cancelAnimationFrame(frame); clearTimeout(timer); };
+  }, [dirty, documents, saving, loading, error]);
+  const docsRef = useRef(documents);
+  useEffect(() => { docsRef.current = documents; });
+  const onDrawn = useCallback((key: string) => setDrawn(values => values.has(key) ? values : new Set(values).add(key)), []);
+  const handleCreate = useCallback((key: string, fragments: Fragments, text: string) => {
+    const currentDoc = docsRef.current[key];
+    const merged = mergeHighlight(currentDoc ? currentDoc.history[currentDoc.position] : [], fragments, text);
+    if (merged.next && currentDoc) {
+      setDocuments(values => {
+        const latest = values[key];
+        if (!latest) return values;
+        const history = [...latest.history.slice(0, latest.position + 1), merged.next!];
+        return { ...values, [key]: { ...latest, review: 'edited', history, position: history.length - 1 } };
+      });
+    }
+    setSelectedId(merged.select);
+  }, []);
+  const handleTool = useCallback((value: AnnotationTool) => {
+    if (value === 'highlight' && !disabled) {
+      const taken = takePdfSelection(pdfsRef.current?.querySelector(':scope > .z-10') ?? pdfsRef.current);
+      if (taken) handleCreate(role, taken.fragments, taken.text);
+    }
+    setTool(value);
+  }, [disabled, handleCreate, role]);
   return <>
     <Modal open onClose={close} ariaLabel="Highlights" size="2xl"
       className="h-[calc(100dvh-2rem)] max-w-[96rem]" bodyClassName="p-2">
@@ -615,15 +575,15 @@ function AuthoritiesHighlightEditor({ product, choices: initialChoices, host, oc
         saving, disabled, choiceCount: choices.length, selectedId, go, undo, redo, remove, clearSelection: () => setSelectedId(null),
       })}>
         <div className="grid min-h-0 flex-1 grid-cols-1 grid-rows-[minmax(16rem,1fr)_minmax(8rem,.45fr)] md:grid-cols-[minmax(0,1fr)_19rem] md:grid-rows-1">
-          <HighlightEditorPdfs base={base} host={host} choices={choices} kept={kept} pdfs={pdfs} role={role} shown={shown}
-            tool={tool} selectedId={selectedId} focus={focus} highlightSelection={highlightSelection} disabled={disabled}
-            loading={loading} marksOf={marksOf} loadRecognizedText={loadRecognizedText} setDrawn={setDrawn}
-            setSelectedId={setSelectedId} edit={edit} />
-          <HighlightsSidebar role={role} choices={choices} saving={saving} disabled={disabled} tool={tool} current={current}
+          <HighlightEditorPdfs pdfsRef={pdfsRef} base={base} ocrTracked={ocr.tracked} choices={choices} kept={kept} pdfs={pdfs}
+            role={role} shown={shown} tool={tool} selectedId={selectedId} focus={focus} disabled={disabled}
+            loading={loading} documents={documents} readRecognizedText={readRecognizedText}
+            onDrawn={onDrawn} setSelectedId={setSelectedId} onCreate={handleCreate} />
+          <HighlightsSidebar role={role} choices={choices} saving={showSaving} disabled={disabled} tool={tool} current={current}
             selectedId={selectedId} marks={marks} count={count} shown={shown} shownRecognition={shownRecognition}
-            visibleError={visibleError} error={error} dirty={dirty} ocr={ocr} cardRefs={cardRefs} focusRequests={focusRequests}
-            neighbour={neighbour} setRole={setRole} go={go} setTool={setTool} setHighlightSelection={setHighlightSelection}
-            undo={undo} redo={redo} remove={remove} setSelectedId={setSelectedId} setFocus={setFocus} close={close} save={save} />
+            visibleError={visibleError} error={error} dirty={dirty} ocr={ocr} cardRefs={cardRefs}
+            neighbour={neighbour} setRole={setRole} go={go} onTool={handleTool}
+            undo={undo} redo={redo} remove={remove} onSelectMark={selectMark} close={close} save={save} />
         </div>
       </div>
     </Modal>

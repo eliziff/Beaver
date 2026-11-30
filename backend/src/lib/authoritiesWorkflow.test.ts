@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { authorityProcedure } from "mike/shared/authorities-order.mjs";
 import { createAuthoritiesDraft, decodeAuthoritiesDraft, reduceAuthoritiesDraft,
-  type AuthorityIdentity } from "./authoritiesDomain";
-import { decodeAuthoritiesUserAction } from "./authoritiesActionContract";
+  type AuthorityIdentity } from "./authoritiesDraft";
+import { decodeAuthoritiesUserAction } from "./authoritiesDraft";
 
 const identity = (id: string): AuthorityIdentity => ({ id, key: id, kind: "case", citation: id,
   name: id, displayName: null, sourceIdentity: null, source: { kind: "unresolved" },

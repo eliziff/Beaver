@@ -10,15 +10,54 @@ import { cn } from "@/app/lib/utils";
 import { FileCard, OptionCard, OptionCards, type CardOption } from "./OptionCards";
 import { FileInputButton } from "./FileInputButton";
 import { AUTHORITIES_PROFILES, authoritiesProfile } from "./profiles";
-import { YELLOW } from "./AuthoritiesHighlightEditor";
 import type { AuthoritiesFile, AuthoritiesHost } from "./host";
+import { applyCourtProfile } from "../../../../shared/authorities-cover.mjs";
 import { canonicalJson } from "../../../../shared/canonical-json.mjs";
 import { excerptContext, federalPaperBook, STATUTE_EXCERPT_PAGES } from "../../../../shared/authorities-sources.mjs";
 import type { AuthoritiesAction, AuthoritiesBuildSettings, AuthoritiesCover, AuthoritiesProduct,
   AuthoritiesProfileId } from "./types";
-import { courtChange, courtState } from "./courtChange";
 import { FrontPreview, PagesPreview, Preview, PREVIEW_KEYS, previewActions, type FrontSlot } from "./FrontPreview";
 import { changedSettings } from "./workspaceHelpers";
+
+const ON_OFF = (value: unknown) => value ? "on" : "off";
+const COURT_WORDS: Partial<Record<keyof Settings, [string, (value: never) => string]>> = {
+  sourceMode: ["Source handling", (value: Settings["sourceMode"]) => ({ automatic: "automatic sources",
+    "manual-originals": "originals, the rest added by you", render: "rebuilt from text" })[value]],
+  passageMarking: ["Passage marking", (value: Settings["passageMarking"]) => ({ margin: "red line and quote highlight",
+    sidelined: "black line", paragraph: "paragraph highlight", text: "quote highlight", none: "none" })[value]],
+  scannedPdfPolicy: ["Scanned PDFs", (value: Settings["scannedPdfPolicy"]) => ({ "page-margin": "kept as images",
+    "cited-pages": "cited pages recognized", full: "every page recognized" })[value]],
+  indexShows: ["Index", (value: Settings["indexShows"]) => value === "tabs-and-pages" ? "tabs and pages" : "tabs"],
+  tabPages: ["TAB pages", ON_OFF],
+  rightHandStarts: ["Right-hand starts", ON_OFF],
+  grouping: ["Group", (value: Settings["grouping"]) => ({ "cases-first": "cases first",
+    "legislation-first": "legislation first", none: "none" })[value ?? "cases-first"]],
+  tableOrder: ["Order", (value: Settings["tableOrder"]) => ({ alphabetical: "alphabetical",
+    "first-reference": "first cited", custom: "as arranged" })[value]],
+  missingSourcePolicy: ["Missing sources", (value: Settings["missingSourcePolicy"]) =>
+    value === "omit" ? "left out of the book" : "keep their tabs"],
+  tableDelivery: ["Table", (value: Settings["tableDelivery"]) => ({ "native-append": "Word's table",
+    "linked-append": "linked table", "native-marks": "marked citations only", "ruled-append": "ruled table" })[value]],
+  tableLocation: ["Table locations", (value: Settings["tableLocation"]) => ({ pages: "pages",
+    pinpoints: "pinpoints", combined: "pages and pinpoints" })[value]],
+  filingMedium: ["Filing", (value: Settings["filingMedium"]) => value === "paper" ? "paper" : "electronic"],
+  bookRole: ["Filed by", (value: Settings["bookRole"]) => value ? value.replaceAll("-", " ") : "not chosen"],
+};
+function courtChange(before: AuthoritiesProduct["state"], after: AuthoritiesProduct["state"]) {
+  const changes = (Object.keys(COURT_WORDS) as Array<keyof Settings>).flatMap((key) => {
+    if (canonicalJson(before.settings[key]) === canonicalJson(after.settings[key])) return [];
+    const [name, read] = COURT_WORDS[key]!;
+    return [`${name}: ${read(after.settings[key] as never)}`];
+  });
+  if (before.outputMode !== after.outputMode) changes.unshift(`Outputs: ${({ book: "the book",
+    table: "the table", both: "the book and the table" })[after.outputMode]}`);
+  const roles = (state: AuthoritiesProduct["state"]) => state.cover.partyGroups.map(({ role }) => role).join(", ");
+  if (roles(before) !== roles(after)) changes.push(`Cover roles: ${roles(after) || "none"}`);
+  if (before.insertIntoDocument !== after.insertIntoDocument)
+    changes.push(`Filing PDF: ${after.insertIntoDocument ? "made" : "not made"}`);
+  const court = authoritiesProfile(after.settings.profileId).label;
+  return changes.length ? `Saving with ${court} also changes ${changes.join("; ")}.` : `${court} changes no other setting.`;
+}
 
 export type Settings = AuthoritiesProduct["state"]["settings"];
 /** The settings each authority's pages in the book are made from. */
@@ -51,10 +90,58 @@ export function AuthoritiesCourtField({ value, disabled, preferredKeys, onChange
 }
 
 /** The court chooser itself: jurisdictions, then their courts, in one dialog. */
+type Marking = AuthoritiesBuildSettings["passageMarking"];
+const RED_LINE = "rgb(191 20 20 / .9)", BLACK_LINE = "rgb(20 20 20 / .9)";
+export const YELLOW = "rgb(255 235 153 / .45)";
+
+function MarkPreview({ type }: { type: Marking }) {
+  const line = type === "margin" ? RED_LINE : type === "sidelined" ? BLACK_LINE : undefined;
+  return <span aria-hidden="true" className="relative block h-10 w-14 shrink-0 overflow-hidden rounded border border-gray-400 bg-white">
+    {[[5, 36], [14, 38], [20, 30], [29, 34]].map(([top, width]) =>
+      <span key={top} className="absolute left-2.5 h-0.5 bg-gray-500" style={{ top, width }} />)}
+    {line && <span className="absolute left-1 w-0.5" style={{ top: 12, height: 12, background: line }} />}
+    {type === "paragraph" && [12, 18].map(top => <span key={top} className="absolute left-2 h-1.5 mix-blend-multiply"
+      style={{ top, width: 42, background: YELLOW }} />)}
+    {(type === "margin" || type === "text") && <span className="absolute h-1.5 mix-blend-multiply"
+      style={{ top: 12, left: 22, width: 20, background: YELLOW }} />}
+  </span>;
+}
+
+export function MarkingSample({ type }: { type: Marking }) {
+  const quote = "the conduct must be assessed as a whole, and not piece by piece";
+  const highlight = { background: YELLOW, boxDecorationBreak: "clone" as const, WebkitBoxDecorationBreak: "clone" as const };
+  const paragraph = (number: number, text: ReactNode, cited = false) => <p key={number} className="relative m-0 pl-7"
+    style={cited && type === "paragraph" ? highlight : undefined}>
+    {cited && type === "margin" && <span aria-hidden="true" className="absolute -left-3 inset-y-0 w-[3px]" style={{ background: RED_LINE }} />}
+    <span className="absolute left-0">[{number}]</span>{text}</p>;
+  return <div role="img" aria-label="A sample page marked as chosen" style={{ containerType: "size" }}
+    className="mx-auto aspect-[8.5/11] h-full max-w-full bg-white shadow-[0_1px_3px_rgb(0_0_0/.15)]">
+    <div style={{ fontFamily: '"Times New Roman", Times, serif', fontSize: "2.6cqh" }}
+      className="flex h-full flex-col gap-[1.6cqh] px-[9%] py-[8%] leading-[1.45] text-gray-900">
+      <p className="m-0 text-center font-semibold">R v Sample, 2024 ABKB 1</p>
+      {paragraph(11, "The Crown relies on the accused\u2019s statements to the officers and on the evidence of the two witnesses who saw the vehicle leave the lot shortly after midnight.")}
+      {paragraph(12, <>Where the question is whether the accused acted with the required intent, <span style={type === "margin" || type === "text" ? highlight : undefined}>{quote}</span>. A single remark, taken alone, will rarely decide it.</>, true)}
+      {paragraph(13, "Counsel for the accused says the statements were made in a state of shock and should be given little weight. I do not accept that submission for the reasons that follow.")}
+      {paragraph(14, "The witnesses were consistent with one another and with the video, and neither was shaken in cross-examination on the points that matter.")}
+    </div>
+  </div>;
+}
+
+export const PASSAGE_OPTIONS: ReadonlyArray<CardOption<Marking>> = [
+  { value: "paragraph", label: "Paragraph highlight", preview: <MarkPreview type="paragraph" /> },
+  { value: "margin", label: "Red line and quote highlight", preview: <MarkPreview type="margin" /> },
+  { value: "text", label: "Quote highlight", preview: <MarkPreview type="text" /> },
+  { value: "none", label: "No passage marks", preview: <MarkPreview type="none" /> },
+];
+const MARKED_PASSAGE_OPTIONS = PASSAGE_OPTIONS.filter(({ value }) => value !== "none");
+export const passageOptions = (profileId: AuthoritiesProfileId) =>
+  authoritiesProfile(profileId).requirements?.markedPassages ? MARKED_PASSAGE_OPTIONS : PASSAGE_OPTIONS;
+
 export function CourtPicker({ open, value, preferredKeys, bookOnly = false, onChange, onClose }: {
   open: boolean; value: AuthoritiesProfileId; preferredKeys: string[]; bookOnly?: boolean;
   onChange: (value: AuthoritiesProfileId) => void; onClose: () => void;
 }) {
+  if (!open) return null;
   const available = AUTHORITIES_PROFILES.filter((item) => !bookOnly || item.locked?.outputMode !== "table");
   return <CourtChoiceModal open={open} title="Choose court" searchLabel="Search courts"
     value={value} preferredKeys={preferredKeys}
@@ -65,7 +152,7 @@ export function CourtPicker({ open, value, preferredKeys, bookOnly = false, onCh
 /** The changes a new court makes to a draft, as Build's Book dialog saves them. */
 export function courtActions(state: AuthoritiesProduct["state"], profileId: AuthoritiesProfileId): AuthoritiesAction[] {
   if (profileId === state.settings.profileId) return [];
-  const court = courtState(state, profileId);
+  const court = applyCourtProfile(state, profileId);
   return [{ type: "set-profile", profileId }, ...frontActions(court, court.cover, {})];
 }
 
@@ -176,8 +263,7 @@ function Check({ label, checked, onChange }: { label: string; checked: boolean; 
       className="size-4 shrink-0 accent-accent-700" />{label}</label>;
 }
 
-/** How the authorities are grouped and ordered, and whether a case's later history has its own tab. A choice the
- *  court fixes is not offered. */
+/** How the authorities are grouped and ordered. A choice the court fixes is not offered. */
 export function ArrangementChoices({ settings, disabled, onChange }: {
   settings: Settings; disabled?: boolean; onChange: (patch: Partial<Settings>) => void;
 }) {
@@ -192,9 +278,20 @@ export function ArrangementChoices({ settings, disabled, onChange }: {
         options={settings.tableOrder === "custom" ? ORDER_OPTIONS : ORDER_OPTIONS.filter(({ value }) => value !== "custom")}
         onChange={(tableOrder) => onChange({ tableOrder })} />}
     </div>}
-    <Check label="Give a case’s later history its own tab" checked={(settings.subsequentHistory ?? "include") === "include"}
-      onChange={(include) => onChange({ subsequentHistory: include ? "include" : "omit" })} />
   </fieldset>;
+}
+
+/** Integer input that preserves un-committed typing until it forms a valid number in `[min, max]`. */
+function BoundedIntInput({ value, min, max, onValue, ...props }: Omit<React.ComponentProps<typeof Input>, "value" | "onChange" | "type" | "min" | "max"> & {
+  value: number; min: number; max?: number; onValue: (next: number) => void;
+}) {
+  const [typed, setTyped] = useState<string>();
+  return <Input type="number" min={min} max={max} inputMode="numeric" value={typed ?? String(value)}
+    onBlur={() => setTyped(undefined)} onChange={(event) => {
+      const text = event.target.value, count = Number(text); setTyped(text);
+      if (text.trim() && Number.isSafeInteger(count) && count >= min && (max === undefined || count <= max) && count !== value)
+        onValue(count);
+    }} {...props} />;
 }
 
 /** What the index gives, how it groups and orders the authorities, how the tabs are numbered, and how each tab
@@ -204,7 +301,6 @@ export function IndexFields({ settings, disabled, onChange, own = false }: {
   /** The index is the user's own PDF: what it lists is not asked. */
   own?: boolean;
 }) {
-  const [start, setStart] = useState<string>();
   // The Federal Court's index links each authority from a source column of its own.
   const federal = !!authoritiesProfile(settings.profileId).requirements?.federalFormatting;
   return <fieldset className="grid min-w-0 gap-4" disabled={disabled}>
@@ -214,12 +310,8 @@ export function IndexFields({ settings, disabled, onChange, own = false }: {
       <Choice label="Tab numbering" value={settings.tabStyle} options={TAB_STYLES} disabled={disabled}
         onChange={(tabStyle) => onChange({ tabStyle })} />
       <label className={LABEL}>Starts at
-        <Input type="number" min={1} max={10_000} inputMode="numeric" value={start ?? String(settings.tabStart ?? 1)}
-          onBlur={() => setStart(undefined)} className={FIELD} onChange={(event) => {
-            const text = event.target.value, number = Number(text); setStart(text);
-            if (text.trim() && Number.isSafeInteger(number) && number >= 1 && number <= 10_000 && number !== (settings.tabStart ?? 1))
-              onChange({ tabStart: number });
-          }} /></label>
+        <BoundedIntInput min={1} max={10_000} value={settings.tabStart ?? 1} className={FIELD}
+          onValue={(tabStart) => onChange({ tabStart })} /></label>
       <label className={LABEL}>Prefix
         <Input value={settings.tabPrefix ?? "Tab "} maxLength={80} className={FIELD}
           onChange={(event) => onChange({ tabPrefix: event.target.value })} /></label>
@@ -253,11 +345,11 @@ const caseCopyOptions = (federalPaper: boolean): ReadonlyArray<CardOption<NonNul
 const LEGISLATION_COPY_OPTIONS: ReadonlyArray<CardOption<NonNullable<AuthoritiesBuildSettings["legislationCopy"]>>> = [
   { value: "length", label: "By length", detail: `Includes statutes over ${STATUTE_EXCERPT_PAGES} pages as excerpts.` },
   { value: "whole", label: "Whole", detail: "Includes each statute in full." },
-  { value: "excerpt", label: "Excerpts", detail: "Includes the pages with the cited provisions." },
+  { value: "excerpt", label: "Excerpts", detail: "Include the cited provisions only" },
 ];
 const OTHER_COPY_OPTIONS: ReadonlyArray<CardOption<NonNullable<AuthoritiesBuildSettings["otherCopy"]>>> = [
-  { value: "whole", label: "Whole", detail: "Includes each other source in full." },
-  { value: "excerpt", label: "Excerpts", detail: "Includes the pages of each other source that your brief cites." },
+  { value: "whole", label: "Whole" },
+  { value: "excerpt", label: "Excerpts" },
 ];
 /** A sample case of eight pages, cited at a paragraph on page 5 whose paragraph before begins on page 4: whole, or
  *  as the excerpt the settings make of it, the pages left out faded; its link atop its first page where printed. */
@@ -285,12 +377,8 @@ function ExcerptSample({ settings }: { settings: Settings }) {
 function ContextCount({ label, detail, value, disabled, onChange }: {
   label: string; detail: string; value: number; disabled?: boolean; onChange: (value: number) => void;
 }) {
-  const [typed, setTyped] = useState<string>();
-  return <FileCard label={label} detail={detail} disabled={disabled} action={<Input type="number" min={0} inputMode="numeric"
-    aria-label={label} value={typed ?? String(value)} disabled={disabled} onBlur={() => setTyped(undefined)}
-    onChange={(event) => { const text = event.target.value, count = Number(text); setTyped(text);
-      if (text.trim() && Number.isSafeInteger(count) && count >= 0 && count !== value) onChange(count); }}
-    className="h-8 w-16 border-gray-300 text-sm md:text-sm" />} />;
+  return <FileCard label={label} detail={detail} disabled={disabled} action={<BoundedIntInput min={0} aria-label={label}
+    value={value} disabled={disabled} onValue={onChange} className="h-8 w-16 border-gray-300 text-sm md:text-sm" />} />;
 }
 
 /** Each authority's pages in the book: whole or excerpts by kind, what an excerpt keeps, and each case's link
@@ -299,12 +387,14 @@ export function PagesStep({ settings, disabled, onChange }: {
   settings: Settings; disabled?: boolean; onChange: (patch: Partial<Settings>) => void;
 }) {
   const { paragraphs, pages, firstPage } = excerptContext(settings), links = settings.caseLinks ?? false;
+  const historyOwnTab = (settings.subsequentHistory ?? "include") === "include";
   return <FrontLayout preview={<Preview label="Preview of a case in the book"><div className="flex min-h-0 flex-1 p-4">
     <ExcerptSample settings={settings} /></div></Preview>}>
     <OptionCards legend="Cases" value={settings.caseCopy ?? "whole"} columns disabled={disabled}
       options={caseCopyOptions(federalPaperBook(settings))} onChange={(caseCopy) => onChange({ caseCopy })} />
-    <OptionCard type="checkbox" checked={links} disabled={disabled} onChange={() => onChange({ caseLinks: !links })}
-      label="Print each case’s link" detail="Prints each case’s web address at the top of its first page, as a link." />
+    <OptionCard type="checkbox" checked={historyOwnTab} disabled={disabled}
+      onChange={() => onChange({ subsequentHistory: historyOwnTab ? "omit" : "include" })}
+      label="Give a case’s later history its own tab" />
     <OptionCards legend="Legislation" value={settings.legislationCopy ?? "length"} columns={3} disabled={disabled}
       options={LEGISLATION_COPY_OPTIONS} onChange={(legislationCopy) => onChange({ legislationCopy })} />
     <OptionCards legend="Other sources" value={settings.otherCopy ?? "whole"} columns disabled={disabled}
@@ -314,15 +404,17 @@ export function PagesStep({ settings, disabled, onChange }: {
       <legend className="mb-1.5 text-[0.8125rem] font-medium text-gray-700">Excerpts</legend>
       <div className="grid gap-2 sm:grid-cols-2">
         <ContextCount label="Pages of context" value={pages} disabled={disabled}
-          detail="Includes this many pages before and after each cited page. 0 includes none."
+          detail="This number controls the amount of pages of context that surround the excerpted page."
           onChange={(contextPages) => onChange({ contextPages })} />
         <ContextCount label="Paragraphs of context" value={paragraphs} disabled={disabled}
-          detail="Includes this many paragraphs before and after each cited paragraph. 0 includes none."
+          detail="This number controls the amount of paragraphs of context that surround the excerpted paragraph."
           onChange={(contextParagraphs) => onChange({ contextParagraphs })} />
         <OptionCard type="checkbox" checked={firstPage} disabled={disabled} onChange={() => onChange({ excerptFirstPage: !firstPage })}
-          label="Include the first page" detail="Includes the first page of each excerpt." />
+          label="Include the first page" />
       </div>
     </fieldset>
+    <OptionCard type="checkbox" checked={links} disabled={disabled} onChange={() => onChange({ caseLinks: !links })}
+      label="Print source's link in header" />
   </FrontLayout>;
 }
 
@@ -377,9 +469,9 @@ export function BookFrontModal({ host, draft, busy, step: first, jurisdictionOrd
   const [own, setOwn] = useState<Record<FrontSlot, OwnFront>>(() =>
     ({ cover: { own: !!before.bookParts.cover }, index: { own: !!before.bookParts.index } }));
   // The draft as the court chosen here leaves it, then the cover and settings changed here.
-  const court = courtState(before, profileId);
+  const court = applyCourtProfile(before, profileId);
   const cover = edited ?? court.cover;
-  useFilingContact(host, cover, profileId, (change) => setEdited((current) => change(current ?? courtState(before, profileId).cover)));
+  useFilingContact(host, cover, profileId, (change) => setEdited((current) => change(current ?? applyCourtProfile(before, profileId).cover)));
   const shown = { ...court.settings, ...settings };
   const chosen = FRONT_SLOTS.flatMap((slot) => own[slot].own && own[slot].chosen ? [[slot, own[slot].chosen!] as const] : []);
   const actions: AuthoritiesAction[] = [...profileId === before.settings.profileId ? [] : [{ type: "set-profile", profileId } as const],
@@ -480,7 +572,7 @@ const frontSourceDetail = (value: OwnFront, kept: KeptPdf | undefined, name: str
   value.chosen ? "Added to the book when you save."
     : kept?.issue === "denied" ? "File access was denied. Allow access to use it."
     : kept?.issue === "unavailable" ? "This PDF is unavailable. Upload it again."
-    : kept ? `The book's ${name} now.` : `Upload the ${name} as a PDF.`;
+    : kept ? `The book's ${name} now.` : "";
 
 function FrontSourceActions({ slot, value, kept, pdfs, disabled, onChange }: {
   slot: FrontSlot; value: OwnFront; kept?: KeptPdf; pdfs: OwnPdfs; disabled?: boolean;
@@ -513,8 +605,8 @@ function FrontSource({ slot, value, pdfs, disabled, onChange, children, own }: {
   if (!pdfs.attach && !kept) return children;
   return <>
     <OptionCards legend={slot === "cover" ? "Cover" : "Index"} columns value={value.own ? "own" : "generated"} disabled={disabled}
-      options={[{ value: "generated", label: "Generated", detail: slot === "cover" ? "Made from the details below." : "Made from the choices below." },
-        { value: "own", label: "Your own PDF", detail: `Use ${slot === "cover" ? "a cover" : "an index"} you made yourself.` }]}
+      options={[{ value: "generated", label: "Generated" },
+        { value: "own", label: "Your own PDF" }]}
       onChange={(choice) => onChange({ ...value, own: choice === "own" })} />
     {value.own ? <>
       <FileCard disabled={disabled}

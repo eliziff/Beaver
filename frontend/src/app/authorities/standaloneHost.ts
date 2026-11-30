@@ -1,7 +1,11 @@
 import type { PdfProgress } from "@/app/lib/pdfPreparation";
 import { oneAtATime } from "../../../../shared/one-at-a-time.mjs";
+import {
+  applyAuthoritiesInitialSettings, applyGatheredActions, applyPureAuthoritiesAction, createAuthoritiesDraft,
+} from "../../../../shared/authorities-draft.mjs";
 import type { PdfRecognizedText } from "@/app/lib/api/documents";
-import { attachedAuthoritySources, authoritiesInputPlan, authorityExcerpt } from "../../../../shared/authorities-sources.mjs";
+import { attachedAuthoritySources, attachedSourceByRole, authoritiesInputPlan, authorityExcerpt } from "../../../../shared/authorities-sources.mjs";
+import type { AnnotationPreparation } from "../../../../shared/pdf-annotations.mjs";
 import type { AuthoritiesProduct } from "./types";
 import {
   bindStandaloneFile, chooseStandaloneOutputFolder, clearStandaloneData, clearStandaloneOutputFolder,
@@ -12,6 +16,7 @@ import {
   standaloneWorkProducts, writeStandaloneArtifactsToOutputFolder,
   type StandaloneArtifact,
 } from "@/app/lib/standaloneWorkProducts";
+import type { OfflineLegalDataPort, OfflineLegalDataProgress, OfflineLegalDataState } from "@/app/components/shared/OfflineLegalDataSetting";
 import { authoritiesOperation, type AuthoritiesRequest } from "./runtimeClient";
 import type { AuthoritiesOperation } from "mike/shared/runtime/authoritiesRuntime.mjs";
 import type { WorkProductInput } from "@/app/lib/workProducts";
@@ -19,8 +24,60 @@ import type { AuthoritiesAction, AuthoritiesBuildReceipt, AuthoritiesDraft } fro
 import { draftChanges, gatheredSaves, renameDraft, type AuthoritiesFile, type AuthoritiesHost, type AuthoritiesSourceIssue,
   type GatheringOptions } from "./host";
 import { authoritiesProfile } from "./profiles";
-import { prepareAnnotations } from "./annotationPreparation";
-import { prepareSourceText, readSourceText, recognitionWaiting } from './standalonePdfText';
+
+declare global {
+  var AUTHORITIES_PDF_TEXT: { read: (hash: string, pages?: number[]) => Promise<PdfRecognizedText> } | undefined;
+}
+
+const recognizedPages = new Map<string, Map<number, PdfRecognizedText["pages"][number]>>();
+// The runtime recognizes one pass at a time; a pass waits here, not in an upload slot.
+const oneRecognitionPass = oneAtATime();
+const recognitionWaitingCount = new Map<string, number>();
+/** Whether a recognition pass for this PDF is waiting behind another PDF's pass. */
+const recognitionWaiting = (hash: string) => (recognitionWaitingCount.get(hash) ?? 0) > 0;
+const doneCount = (message: string) => Number(message.split("/")[0]);
+const toFile = (bytes: Uint8Array, name: string, type = "application/pdf") =>
+  new File([bytes.slice().buffer as ArrayBuffer], name, { type, lastModified: 0 });
+
+async function prepareSourceText(product: AuthoritiesProduct, role: string, file: File,
+  priority: number[] | undefined, scanned: number[] | undefined, signal: AbortSignal,
+  completed: (count: number) => void) {
+  const binding = product.state.bindings[role];
+  if (binding.kind !== "local-file" || !binding.lastSeen.sha256) return;
+  const hash = binding.lastSeen.sha256;
+  const rest = scanned?.filter(page => !priority?.includes(page));
+  const passes = [...priority?.length ? [priority] : [], ...!rest ? [undefined] : rest.length ? [rest] : []];
+  const seen = new Set<number>();
+  const count = () => scanned ? scanned.filter(page => seen.has(page)).length : seen.size;
+  for (const pages of passes) {
+    signal.throwIfAborted();
+    recognitionWaitingCount.set(hash, (recognitionWaitingCount.get(hash) ?? 0) + 1);
+    let queued = true;
+    const settle = () => { if (queued) { queued = false; recognitionWaitingCount.set(hash, recognitionWaitingCount.get(hash)! - 1); } };
+    await oneRecognitionPass(async () => {
+      settle();
+      const done = [...seen].filter(page => !pages || !pages.includes(page)).length;
+      const response = await authoritiesOperation("source-text", {
+        draft: product.state, role, files: [file], prepareOnly: "true", pages,
+      }, { signal, progress: (message) => {
+        const recognized = doneCount(message);
+        if (Number.isFinite(recognized)) completed(Math.min(scanned?.length ?? Infinity, done + recognized));
+      } });
+      const resultPages = (response.data as PdfRecognizedText).pages;
+      for (const page of resultPages) seen.add(page.number);
+      if (!globalThis.AUTHORITIES_PDF_TEXT?.read) {
+        let kept = recognizedPages.get(hash);
+        if (!kept) recognizedPages.set(hash, kept = new Map());
+        for (const page of resultPages) kept.set(page.number, page);
+      }
+      completed(count());
+    }, signal).finally(settle);
+  }
+}
+
+const readSourceText = async (hash: string, pages?: number[]): Promise<PdfRecognizedText> =>
+  globalThis.AUTHORITIES_PDF_TEXT?.read ? globalThis.AUTHORITIES_PDF_TEXT.read(hash, pages)
+    : { pages: [...(recognizedPages.get(hash)?.values() ?? [])].filter(page => !pages || pages.includes(page.number)) };
 // The runtime asks the page for publisher PDFs it verified before, and for answers sources gave
 // before (Authorities.html's page bridge).
 Object.assign(globalThis, { AUTHORITIES_SOURCE_PDFS: { read: readSourcePdf, remember: rememberSourcePdf },
@@ -61,8 +118,8 @@ async function findSourceIssues(state: AuthoritiesDraft) {
 
 const savedProducts = new Map<string, AuthoritiesProduct>();
 function remember(product: AuthoritiesProduct): AuthoritiesProduct {
-  const next = product.state === supportedDraft(product.state)
-    ? product : { ...product, state: supportedDraft(product.state) };
+  const state = supportedDraft(product.state);
+  const next = state === product.state ? product : { ...product, state };
   savedProducts.set(next.id, next);
   return next;
 }
@@ -83,26 +140,78 @@ function change(id: string, make: (product: AuthoritiesProduct) => Promise<Autho
 
 // Reads go one at a time, in tab order.
 const readingAhead = oneAtATime();
+const speculativeReads = new Set<AbortController>();
 /** Reads a source as a build of the draft would, so the build finds the pages it recognizes kept.
  *  A failure here is the build's to report; the scan is still recognized for the highlights. */
 async function readAsBuild(product: AuthoritiesProduct, role: string, file: File, signal: AbortSignal,
   recognized: (count: number) => void) {
-  await readingAhead(() => authoritiesOperation("source-read", { draft: product.state, role, files: [file] }, {
-    signal, progress: (message) => {
-      const done = Number(message.split("/")[0]);
-      if (Number.isFinite(done)) recognized(done);
-    },
-  }), signal).catch((error) => { if (signal.aborted) throw error; });
+  const controller = new AbortController();
+  const onAbort = () => controller.abort();
+  signal.addEventListener("abort", onAbort, { once: true });
+  speculativeReads.add(controller);
+  try {
+    await readingAhead(() => authoritiesOperation("source-read", { draft: product.state, role, files: [file] }, {
+      signal: controller.signal, progress: (message) => {
+        const done = doneCount(message);
+        if (Number.isFinite(done)) recognized(done);
+      },
+    }), controller.signal).catch((error) => { if (signal.aborted) throw error; });
+  } finally {
+    speculativeReads.delete(controller);
+    signal.removeEventListener("abort", onAbort);
+  }
 }
 async function runtimeDraft(operation: AuthoritiesOperation, input: AuthoritiesRequest) {
   return supportedDraft((await authoritiesOperation(operation, input)).data as AuthoritiesDraft);
 }
+/** Local legal data for a page whose runtime reads it (Authorities, ALR): the file goes to the
+ *  runtime Worker as it is, read there in place, never copied. */
+export const standaloneLocalStores: NonNullable<AuthoritiesHost["localStores"]> = {
+  async mount(store, file, options) {
+    await globalThis.AUTHORITIES_OPERATIONS!("mount-store" as AuthoritiesOperation,
+      { store, file, localOnly: !!options?.localOnly });
+  },
+};
+
+/** One-click browser OPFS A2AJ installer and manager (used by Authorities.html and ALR). */
+export const standaloneOfflineLegalData: OfflineLegalDataPort = {
+  async status(fetchRemote = true) {
+    const { data } = await globalThis.AUTHORITIES_OPERATIONS!(
+      "a2aj-status" as AuthoritiesOperation,
+      { fetchRemote } as unknown as Parameters<NonNullable<typeof globalThis.AUTHORITIES_OPERATIONS>>[1],
+    );
+    return data as OfflineLegalDataState;
+  },
+  async install(courts, remove, onProgress, signal) {
+    const { data } = await globalThis.AUTHORITIES_OPERATIONS!(
+      "a2aj-install" as AuthoritiesOperation,
+      { courts, remove } as unknown as Parameters<NonNullable<typeof globalThis.AUTHORITIES_OPERATIONS>>[1],
+      { signal, progress: (message) => onProgress(message as unknown as OfflineLegalDataProgress) },
+    );
+    return data as OfflineLegalDataState;
+  },
+  async removeAll() {
+    const { data } = await globalThis.AUTHORITIES_OPERATIONS!(
+      "a2aj-remove" as AuthoritiesOperation,
+      {} as unknown as Parameters<NonNullable<typeof globalThis.AUTHORITIES_OPERATIONS>>[1],
+    );
+    return data as OfflineLegalDataState;
+  },
+  async setLocalOnly(localOnly) {
+    const { data } = await globalThis.AUTHORITIES_OPERATIONS!(
+      "a2aj-local-only" as AuthoritiesOperation,
+      { localOnly } as unknown as Parameters<NonNullable<typeof globalThis.AUTHORITIES_OPERATIONS>>[1],
+    );
+    return Boolean((data as { localOnly?: boolean } | undefined)?.localOnly);
+  },
+};
+
 /** The draft's sources gathered in the runtime, each PDF kept in this browser and each step saved as it comes.
  *  Steps gathered under source handling the user has since changed are dropped. */
 async function gather(id: string, options: GatheringOptions, keptOnly = false) {
   const product = await stored(id), { sourceMode } = product.state.settings;
   const saves = gatheredSaves((actions) => change(id, async (current) => current.state.settings.sourceMode !== sourceMode
-    ? null : runtimeDraft("apply-actions", { draft: current.state, actions })), options);
+    ? null : supportedDraft(applyGatheredActions(current.state, actions as Parameters<typeof applyGatheredActions>[1]))), options);
   // A step's PDF is kept in this browser before the step is saved: its attaching names it as keeping it does
   // (`stored:<hash>`, keptByPage).
   let kept = Promise.resolve();
@@ -111,8 +220,7 @@ async function gather(id: string, options: GatheringOptions, keptOnly = false) {
     sourceProgress: (step) => {
       kept = kept.then(async () => {
         const pdf = step.attachment;
-        if (pdf && (await retainStandaloneFile(new File([pdf.bytes.slice().buffer as ArrayBuffer], pdf.filename,
-          { type: "application/pdf", lastModified: 0 }))).lastSeen.sha256 !== pdf.sourceSha256)
+        if (pdf && (await retainStandaloneFile(toFile(pdf.bytes, pdf.filename))).lastSeen.sha256 !== pdf.sourceSha256)
           throw new Error(`The downloaded bytes do not match ${pdf.filename}.`);
         saves.step(step.actions, step.found);
       });
@@ -123,47 +231,55 @@ async function gather(id: string, options: GatheringOptions, keptOnly = false) {
   return stored(id);
 }
 
-async function refreshImported(state: AuthoritiesDraft, file: File, replace = false) {
-  const form: AuthoritiesRequest = {}; form["draft"] = state;
-  form.files = [file]; form["modified"] = String(file.lastModified);
-  if (replace) form["replace"] = "true";
-  return runtimeDraft("refresh", form);
+function refreshImported(state: AuthoritiesDraft, file: File, replace = false) {
+  return runtimeDraft("refresh", {
+    draft: state,
+    files: [file],
+    modified: String(file.lastModified),
+    ...(replace ? { replace: "true" } : {}),
+  });
 }
 const validPdf = async (file: File) => await file.slice(0, 5).text() === "%PDF-";
 
+async function resolveRoleFiles(product: AuthoritiesProduct, targetRoles: Iterable<string>,
+  optional: (role: string) => boolean = () => false, signal?: AbortSignal) {
+  const files: File[] = [], roles: string[] = [];
+  for (const role of targetRoles) {
+    signal?.throwIfAborted();
+    const file = await resolveExact(product.state.bindings[role], optional(role));
+    signal?.throwIfAborted();
+    if (!file) continue;
+    files.push(file);
+    roles.push(role);
+  }
+  return { files, roles };
+}
+
 async function buildInputs(product: AuthoritiesProduct, progress?: (message: string) => void,
   signal?: AbortSignal) {
-    const plan = authoritiesInputPlan(product.state,
-      authoritiesProfile(product.state.settings.profileId).requirements);
-    const authorityRoles = new Set(plan.authoritySources.map(({ source }) => source.bindingRole));
-    const requiredRoles = new Set([
-      ...plan.bookPdfs.map(({ bindingRole }) => bindingRole),
-      ...(product.state.import.kind === "document" ? [product.state.import.bindingRole] : []),
-    ]);
-    const roles: string[] = [];
-    const form: AuthoritiesRequest = {}; form["draft"] = product.state;
-    form["id"] = product.id; form["revision"] = String(product.revision);
-    form["title"] = product.title;
-    progress?.("Preparing sources");
-    for (const role of plan.byteRoles) {
-      signal?.throwIfAborted();
-      const file = await resolveExact(product.state.bindings[role],
-        !!product.state.settings.allowIncomplete && authorityRoles.has(role) && !requiredRoles.has(role));
-      signal?.throwIfAborted();
-      if (!file) continue;
-      (form.files ??= []).push(file);
-      roles.push(role);
-    }
-    form["roles"] = roles;
-    return form;
+  const plan = authoritiesInputPlan(product.state,
+    authoritiesProfile(product.state.settings.profileId).requirements);
+  const authorityRoles = new Set(plan.authoritySources.map(({ source }) => source.bindingRole));
+  const requiredRoles = new Set([
+    ...plan.bookPdfs.map(({ bindingRole }) => bindingRole),
+    ...(product.state.import.kind === "document" ? [product.state.import.bindingRole] : []),
+  ]);
+  progress?.("Preparing sources");
+  const { files, roles } = await resolveRoleFiles(product, plan.byteRoles,
+    (role) => !!product.state.settings.allowIncomplete && authorityRoles.has(role) && !requiredRoles.has(role),
+    signal);
+  return {
+    draft: product.state, id: product.id, revision: String(product.revision), title: product.title, files, roles,
+  } satisfies AuthoritiesRequest;
 }
 
 const attachPdf = (id: string, selected: AuthoritiesFile, fields: Record<string, string>) => change(id, async (product) => {
-  const form: AuthoritiesRequest = {};
-  form["draft"] = product.state; form.files = [selected.file];
-  form["modified"] = String(selected.file.lastModified);
-  for (const [key, value] of Object.entries(fields)) form[key] = value;
-  const state = await runtimeDraft("pdf", form);
+  const state = await runtimeDraft("pdf", {
+    draft: product.state,
+    files: [selected.file],
+    modified: String(selected.file.lastModified),
+    ...fields,
+  });
   const role = Object.keys(state.bindings).find((role) => {
     const input = state.bindings[role]; return input.kind === "local-file" && input.handleId === "standalone";
   });
@@ -192,13 +308,19 @@ const recognitionJobs = new Map<string, RecognitionJob>();
 function excerptInputs(product: AuthoritiesProduct) {
   const { state } = product;
   const excerpted = Object.values(state.authorities).filter((authority) => !authority.excluded && authorityExcerpt(state, authority));
+  const byAuthority = new Map<string, Array<[string, AuthoritiesDraft["occurrences"][string]["pinpoints"]]>>();
+  for (const occurrence of Object.values(state.occurrences)) {
+    if (!occurrence.authorityId) continue;
+    const list = byAuthority.get(occurrence.authorityId);
+    const entry: [string, AuthoritiesDraft["occurrences"][string]["pinpoints"]] = [occurrence.id, occurrence.pinpoints];
+    if (list) list.push(entry); else byAuthority.set(occurrence.authorityId, [entry]);
+  }
   return { excerpted, key: JSON.stringify([product.id, state.settings.passageMarking, state.settings.scannedPdfPolicy,
     state.settings.finalPdf, state.settings.linkPinpoints, state.settings.contextParagraphs, state.settings.contextPages,
     state.settings.excerptFirstPage,
     excerpted.map((authority) => [authority.id, authority.excerpt,
       attachedAuthoritySources(authority.source).map(({ bindingRole, sourceSha256 }) => [bindingRole, sourceSha256]),
-      Object.values(state.occurrences).filter(({ authorityId }) => authorityId === authority.id)
-        .map(({ id, pinpoints }) => [id, pinpoints]),
+      byAuthority.get(authority.id) ?? [],
       authority.annotations ?? null, authority.highlightExclusions ?? null])]) };
 }
 /** The last count asked for, by draft: a preview asks again only when what the count depends on changed. */
@@ -227,8 +349,13 @@ function excerptPages(product: AuthoritiesProduct) {
 }
 
 export const standaloneAuthoritiesHost: AuthoritiesHost = {
-  prepareAnnotations: (product, ...args) =>
-    prepareAnnotations({ ...product, state: supportedDraft(product.state) }, ...args),
+  prepareAnnotations: async (product, authorityId, bindingRole, file, signal) =>
+    (await authoritiesOperation("annotations", {
+      draft: supportedDraft(product.state),
+      authorityId,
+      bindingRole,
+      files: [file instanceof Blob ? file : await file()],
+    }, { signal })).data as AnnotationPreparation,
   mode: "standalone",
   recognitionAvailable,
   wordToPdf: () => authoritiesOperation("capabilities").then(result => (result.data as { wordToPdf: boolean }).wordToPdf),
@@ -278,18 +405,23 @@ export const standaloneAuthoritiesHost: AuthoritiesHost = {
       const extension = source.selected.file.name
         .split(".").at(-1)?.toLowerCase();
       if (extension !== "pdf" && extension !== "docx") throw new Error("Add a PDF or Word document.");
-      const form: AuthoritiesRequest = {}; form.files = [source.selected.file];
-      form["modified"] = String(source.selected.file.lastModified);
-      if (settings) form["settings"] = settings;
       const [imported, binding] = await Promise.all([
-        runtimeDraft("import", form), bindStandaloneFile(source.selected.file, source.selected.input),
+        runtimeDraft("import", {
+          files: [source.selected.file],
+          modified: String(source.selected.file.lastModified),
+          ...(settings ? { settings } : {}),
+        }),
+        bindStandaloneFile(source.selected.file, source.selected.input),
       ]);
       state = imported;
       state.bindings.source = binding;
-    } else state = await runtimeDraft("create", { settings });
+    } else state = supportedDraft(applyAuthoritiesInitialSettings(createAuthoritiesDraft({ kind: "manual" }), settings));
     return remember(await standaloneWorkProducts.create<AuthoritiesDraft>({ kind: "authorities", title, state }));
   },
-  act: (id, action: AuthoritiesAction) => change(id, (product) => runtimeDraft("action", { draft: product.state, action })),
+  act: (id, action: AuthoritiesAction) => change(id, async (product) => {
+    const pure = applyPureAuthoritiesAction(product.state, action);
+    return pure ? supportedDraft(pure) : runtimeDraft("action", { draft: product.state, action });
+  }),
   rename: renameDraft(changes, standaloneWorkProducts),
   async review(id, signal) {
     const product = await stored(id);
@@ -305,14 +437,14 @@ export const standaloneAuthoritiesHost: AuthoritiesHost = {
         throw new Error("Source corrections require an imported Word document.");
       const file = await resolveExact(product.state.bindings[imported.bindingRole]);
       form.files = [file];
-      form["modified"] = String(file.lastModified);
+      form.modified = String(file.lastModified);
     }
     const response = await authoritiesOperation("discrepancies/actions", form);
     if (!response.files?.length) return response.data as AuthoritiesDraft;
     const state = (response.data as { draft: AuthoritiesDraft }).draft;
     const source = response.files.find(file => file.role === "source"), corrected = state.import;
     if (!source || corrected.kind !== "document" || corrected.fileType !== "docx") throw new Error("The corrected Word document was invalid.");
-    const file = new File([source.bytes.slice().buffer as ArrayBuffer], corrected.filename, { type: source.mimeType, lastModified: 0 });
+    const file = toFile(source.bytes, corrected.filename, source.mimeType);
     const binding = await retainStandaloneFile(file), expected = state.bindings[corrected.bindingRole];
     if (expected?.kind !== "local-file" ||
         expected.lastSeen.sha256 !== binding.lastSeen.sha256) {
@@ -323,17 +455,17 @@ export const standaloneAuthoritiesHost: AuthoritiesHost = {
   }),
   refresh: (id, selected) => change(id, async (product) => {
     if (product.state.import.kind !== "document") return null;
-    const role = product.state.import.bindingRole, state = structuredClone(product.state);
-    if (selected) {
-      state.bindings[role] = await bindStandaloneFile(selected.file, selected.input);
-      return refreshImported(state, selected.file);
-    }
-    const resolved = await resolveStandaloneFile(product.state.bindings[role]);
+    const role = product.state.import.bindingRole;
+    const resolved = selected
+      ? { status: "ok" as const, input: await bindStandaloneFile(selected.file, selected.input), file: selected.file }
+      : await resolveStandaloneFile(product.state.bindings[role]);
     if (resolved.status === "missing") throw new Error(
       "The connected source could not be found. Relink it, then try again.",
     );
-    state.bindings[role] = resolved.input;
-    return refreshImported(state, resolved.file);
+    return refreshImported({
+      ...product.state,
+      bindings: { ...product.state.bindings, [role]: resolved.input },
+    }, resolved.file);
   }),
   prepareSources: (id, options = {}) => gather(id, options),
   keptOriginals: (id) => gather(id, {}, true),
@@ -354,39 +486,33 @@ export const standaloneAuthoritiesHost: AuthoritiesHost = {
   // In the draft's turn: its outputs are saved with the draft they were built from.
   build: (selected, progress, signal) => changes(selected.id, async () => {
     signal?.throwIfAborted();
+    for (const controller of speculativeReads) controller.abort();
     const product = await stored(selected.id);
     const form = await buildInputs(product, progress, signal);
     progress?.("Building outputs");
     const response = await authoritiesOperation("build", form, { signal, progress });
     signal?.throwIfAborted();
     const { receipt } = response.data as { receipt: AuthoritiesBuildReceipt };
-    const artifacts: Omit<StandaloneArtifact, "receipt">[] = await Promise.all(
-      Object.entries(receipt.outputs).map(async ([role, detail]) => {
-        const file = response.files?.find(file => file.role === role);
-        if (!detail || !file) throw new Error(`The ${role} output is missing.`);
-        return { role, ...detail, bytes: file.bytes };
-      }));
+    const artifacts: StandaloneArtifact[] = Object.entries(receipt.outputs).map(([role, detail]) => {
+      const file = response.files?.find(file => file.role === role);
+      if (!detail || !file) throw new Error(`The ${role} output is missing.`);
+      return { role, ...detail, bytes: file.bytes, receipt };
+    });
     signal?.throwIfAborted();
     progress?.("Saving outputs");
-    const saved = remember(await saveStandaloneArtifacts(product, artifacts.map((artifact) =>
-      ({ ...artifact, receipt }))));
-    let notice: string | null;
-    try { notice = await writeStandaloneArtifactsToOutputFolder(artifacts.map((artifact) =>
-      ({ ...artifact, receipt }))); }
-    catch { notice = "Built files are ready to download; the output folder could not be used."; }
+    const saved = remember(await saveStandaloneArtifacts(product, artifacts));
+    const notice = await writeStandaloneArtifactsToOutputFolder(artifacts);
     return { product: saved, receipt, ...(notice ? { notice } : {}) };
   }),
   async checkQuotes(selected, progress, signal, options) {
     signal?.throwIfAborted();
     const product = await stored(selected.id);
     // The PDFs attached for authorities: their quotations are checked against them.
-    const form: AuthoritiesRequest = { ...options, draft: product.state }, roles: string[] = [];
-    for (const { source } of authoritiesInputPlan(product.state,
-      authoritiesProfile(product.state.settings.profileId).requirements).authoritySources) {
-      const file = await resolveExact(product.state.bindings[source.bindingRole], true);
-      if (file) { (form.files ??= []).push(file); roles.push(source.bindingRole); }
-    }
-    form["roles"] = roles;
+    const authorityRoles = authoritiesInputPlan(product.state,
+      authoritiesProfile(product.state.settings.profileId).requirements)
+      .authoritySources.map(({ source }) => source.bindingRole);
+    const { files, roles } = await resolveRoleFiles(product, authorityRoles, () => true, signal);
+    const form: AuthoritiesRequest = { ...options, draft: product.state, ...(files.length ? { files } : {}), roles };
     return (await authoritiesOperation("quote-check", form, { signal, quoteProgress: (value) => {
       const { completed, total } = value as { completed: number; total: number };
       progress?.(`Checking quotations · ${completed} of ${total}`);
@@ -405,17 +531,13 @@ export const standaloneAuthoritiesHost: AuthoritiesHost = {
   relinkSource: (id, role) => change(id, async (product) => {
     const binding = product.state.bindings[role];
     if (binding?.kind !== "local-file") throw new Error("This source cannot be relinked.");
-    const state = structuredClone(product.state);
-    const imported = state.import.kind === "document" && state.import.bindingRole === role
-      ? state.import : null;
-    const authoritySource = Object.values(state.authorities).flatMap(({ source }) =>
-      source.kind === "attached" ? source.sources : []).find(({ bindingRole }) =>
-      bindingRole === role);
-    const bookPdf = [state.bookParts.cover, state.bookParts.index, state.bookParts.brief]
-      .find((part) => part?.bindingRole === role);
-    const boundPdf = authoritySource ?? bookPdf;
-    const resolved = await relinkStandaloneFile(binding, true,
-      authoritySource || bookPdf ? "pdf" : "source");
+    const { state: prev } = product;
+    const imported = prev.import.kind === "document" && prev.import.bindingRole === role ? prev.import : null;
+    const matched = attachedSourceByRole(prev, role);
+    const authoritySource = matched?.source;
+    const bookSlot = (["cover", "index", "brief"] as const).find((slot) => prev.bookParts[slot]?.bindingRole === role);
+    const boundPdf = authoritySource ?? (bookSlot ? prev.bookParts[bookSlot] : undefined);
+    const resolved = await relinkStandaloneFile(binding, true, authoritySource || bookSlot ? "pdf" : "source");
     if (resolved.status === "missing") throw new Error("Choose the source file to relink it.");
     if (resolved.input.kind !== "local-file") throw new Error("This source cannot be relinked.");
     const current = resolved.input.lastSeen;
@@ -425,31 +547,29 @@ export const standaloneAuthoritiesHost: AuthoritiesHost = {
       if (extension !== imported.fileType) throw new Error(
         `Choose a ${imported.fileType === "pdf" ? "PDF" : "Word document"}.`,
       );
-      imported.filename = resolved.file.name;
-    } else if (boundPdf) {
-      if (!await validPdf(resolved.file)) throw new Error("Choose a valid PDF.");
-      boundPdf.filename = resolved.file.name;
-      boundPdf.sourceSha256 = current.sha256!;
+    } else if (!await validPdf(resolved.file)) {
+      throw new Error("Choose a valid PDF.");
     }
-    state.bindings[role] = { ...resolved.input, lastSeen: current };
-    return imported ? refreshImported(state, resolved.file) : state;
+    const relinked = { filename: resolved.file.name, sourceSha256: current.sha256! };
+    const next: AuthoritiesDraft = {
+      ...prev,
+      bindings: { ...prev.bindings, [role]: { ...resolved.input, lastSeen: current } },
+      ...(imported && { import: { ...imported, filename: relinked.filename } }),
+      ...(matched && { authorities: { ...prev.authorities, [matched.authority.id]: { ...matched.authority,
+        source: matched.authority.source.kind === "attached" ? { ...matched.authority.source,
+          sources: matched.authority.source.sources.map((src) => src.bindingRole === role ? { ...src, ...relinked } : src) }
+          : matched.authority.source } } }),
+      ...(bookSlot && { bookParts: { ...prev.bookParts, [bookSlot]: { ...prev.bookParts[bookSlot]!, ...relinked } } }),
+    };
+    return imported ? refreshImported(next, resolved.file) : next;
   }),
   outputFolder: {
     get: getStandaloneOutputFolder,
     choose: chooseStandaloneOutputFolder,
     clear: clearStandaloneOutputFolder,
   },
+  localStores: standaloneLocalStores,
+  offlineLegalData: standaloneOfflineLegalData,
   clearData: clearStandaloneData,
   filingContact: { get: getStandaloneFilingContact, save: setStandaloneFilingContact },
-};
-
-
-/** Local legal data for a page whose runtime reads it (built with the localStores option, as the ALR
- *  Quote Verifier is): the file goes to the runtime Worker as it is, read there in place, never copied.
- *  Authorities' own page is built without it and has no such port. */
-export const standaloneLocalStores: NonNullable<AuthoritiesHost["localStores"]> = {
-  async mount(store, file, options) {
-    await globalThis.AUTHORITIES_OPERATIONS!("mount-store" as AuthoritiesOperation,
-      { store, file, localOnly: !!options?.localOnly });
-  },
 };

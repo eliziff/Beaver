@@ -2,8 +2,8 @@
 // the page to write into a Word copy: the workbook's rows (so each part's link is the workbook's) placed on the footnotes' text, and the spans whose text the check compares with the source, each with its
 // correction both ways: the workbook's ("marked": the author's changes in square brackets, omissions as ellipses) and
 // the source's own words ("source"). Only mapping: links, references, corrections and statuses are the primitives'.
-import { pinpointText } from "../authoritiesDiscrepancy";
-import type { AuthoritiesDraft } from "../authoritiesDomain";
+import { pinpointText } from "../authoritiesSources";
+import type { AuthoritiesDraft } from "../authoritiesDraft";
 import { structureNative } from "../structureNative";
 import type { checkQuotes, QuoteCheck } from "../quoteCheck";
 import type { AlrRow } from "./checkedWorkbook";

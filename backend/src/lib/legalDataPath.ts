@@ -2,6 +2,7 @@ import os from "node:os";
 import { existsSync, statSync, type Stats } from "node:fs";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
+import { sha256 } from "./hash";
 
 type Environment = Record<string, string | undefined>;
 
@@ -143,6 +144,28 @@ export function withSearchReadonlySqlite<T>(
   operation: (database: DatabaseSync) => T,
 ): T | null {
   return withReadonlySqlite(filename, operation, true);
+}
+
+const storeOverrides = new Map<string, string | null>();
+/** Overrides or clears a configured store path (`envVar`) in this runtime. */
+export function setConfiguredStorePath(envVar: string, filename: string | null) {
+  if (filename === null) storeOverrides.delete(envVar);
+  else storeOverrides.set(envVar, path.resolve(filename));
+}
+
+/** Configured store path from `envVar` (or null), else the default under `legalDataHome()`. */
+export function configuredStorePath(envVar: string): string | null;
+export function configuredStorePath(envVar: string, provider: string, filename: string): string;
+export function configuredStorePath(envVar: string, provider?: string, filename?: string): string | null {
+  if (storeOverrides.has(envVar)) return storeOverrides.get(envVar) ?? null;
+  const configured = process.env[envVar]?.trim();
+  if (configured) return path.resolve(configured);
+  return provider && filename ? legalProviderDatabase(provider, filename) : null;
+}
+
+export function pdfCacheDirectory() {
+  const key = sha256("legalpdf-cache-v1");
+  return path.join(path.resolve(mikeLocalDataHome()), "projections", "v1", "legalpdf-cache", key.slice(0, 2), key);
 }
 
 export function mikeLocalDataHome(options?: {

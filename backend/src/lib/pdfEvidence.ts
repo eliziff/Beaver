@@ -123,7 +123,7 @@ type EvidenceSource = { documentId: string; versionId: string; sourceSha256: str
 
 /** A lookup in a PDF by a locator, from its prepared reading where it has one; a unit found is evidence, its receipt
  *  written unless `persistEvidence` is false. */
-export async function lookupPdf(readBytes: () => Buffer | Promise<Buffer>, input: PdfLookupInput,
+export async function lookupPdf(readBytes: () => Uint8Array | Promise<Uint8Array>, input: PdfLookupInput,
   options: EvidenceSource & { persistEvidence?: boolean; pdfProfile?: PdfProfileSelection; pages?: number[];
     signal?: AbortSignal; progress?: (value: PdfPreparationProgress) => void | Promise<void> }) {
   const document = await openDocument({ ...options, readBytes }, options);

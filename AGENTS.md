@@ -94,6 +94,9 @@ whatever you LLMs like to do, but the end product is not going to contain it.
   changes; run the narrow integration gate and then the required candidate gates.
 - Test outcomes and durable contracts, not incidental copy, implementation presence
   or internal choreography.
+- When you find omissions or errors in gold benchmark data, fix them directly in the
+  gold file and re-audit it — no side ledgers or workarounds. As you audit misses,
+  flag any errors in the gold data to the user and offer to correct them.
 - Validate external input at its owning boundary; do not repeat validation of typed
   internal values or add guards/tests for states no real caller can produce.
 - Remove redundant headings, explanations, badges, icons and nested UI chrome. (and screenshot check this)

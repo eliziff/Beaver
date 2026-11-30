@@ -1,11 +1,30 @@
 //! A source's own PDF set from its provider's text, where there is no original PDF to put in a book: a statute laid
 //! out from its provisions, a judgment from its paragraphs, anything else from its Markdown.
 use super::pdf_text;
+use engine_bytes::Buffer;
 use legal_structure::PrimaryRole;
 use legal_structure_features::{OutlineEntry, OutlineKind};
 use legalpdf::compose::{nested_outline, Composer, Face, Meta, Outline};
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize)]
+#[cfg_attr(feature = "binding-types", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct SourcePdf {
+    pub bytes: Buffer,
+    pub page_count: usize,
+    pub outline: Vec<Outline>,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(feature = "binding-types", derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub struct ProvisionsPdf {
+    pub bytes: Buffer,
+    pub page_count: usize,
+    pub starts: Vec<Option<usize>>,
+}
 
 #[derive(Deserialize, Clone)]
 #[cfg_attr(feature = "binding-types", derive(ts_rs::TS))]
@@ -231,7 +250,7 @@ impl Setter {
 
 /// The statute's cited provisions alone, each cut from its text by its outline with everything under it, in the text's
 /// order: their pages, how many, and the page each label's provision begins on; none where the text holds none.
-pub fn render_provisions(input: &SourceText, labels: &[String]) -> Result<Option<(Vec<u8>, usize, Vec<Option<usize>>)>, String> {
+pub fn render_provisions(input: &SourceText, labels: &[String]) -> Result<Option<ProvisionsPdf>, String> {
     let spans = legal_structure::statute_provision_spans(&input.text, labels).map_err(|e| e.to_string())?;
     // The spans count UTF-16 units.
     let byte = |unit: usize| input.text.char_indices().scan(0, |at, (b, c)| { let here = *at; *at += c.len_utf16(); Some((here, b)) })
@@ -245,15 +264,21 @@ pub fn render_provisions(input: &SourceText, labels: &[String]) -> Result<Option
         opens[index] = Some(text.len());
         text.push_str(input.text[byte(start)..byte(end)].trim());
     }
-    let (bytes, pages, _, placed) = render_source_pdf(&SourceText { text, ..input.clone() })?;
+    let (bytes, page_count, _, placed) = render_source_pdf_placed(&SourceText { text, ..input.clone() })?;
     let starts = opens.into_iter().map(|open| open.and_then(|open| placed.iter().find(|(start, _)| *start >= open).map(|(_, page)| *page))).collect();
-    Ok(Some((bytes, pages, starts)))
+    Ok(Some(ProvisionsPdf { bytes: Buffer(bytes), page_count, starts }))
+}
+
+/// The source's pages, how many there are, and its bookmarks.
+pub fn render_source_pdf(input: &SourceText) -> Result<SourcePdf, String> {
+    let (bytes, page_count, outline, _) = render_source_pdf_placed(input)?;
+    Ok(SourcePdf { bytes: Buffer(bytes), page_count, outline })
 }
 
 /// The source's pages, how many there are, its bookmarks, and the page each placed part of its text (by where it starts)
 /// opens on.
 #[allow(clippy::type_complexity)]
-pub fn render_source_pdf(input: &SourceText) -> Result<(Vec<u8>, usize, Vec<Outline>, Vec<(usize, usize)>), String> {
+fn render_source_pdf_placed(input: &SourceText) -> Result<(Vec<u8>, usize, Vec<Outline>, Vec<(usize, usize)>), String> {
     if input.text.trim().is_empty() { return Err("Authority source text is empty.".into()); }
     let mut c = Composer::new();
     let (serif, bold, italic, bold_italic, mono) = (c.font(Face::Times), c.font(Face::TimesBold), c.font(Face::TimesItalic), c.font(Face::TimesBoldItalic), c.font(Face::Courier));

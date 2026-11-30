@@ -1,14 +1,20 @@
 import { Router } from "express";
 import { applicationScope, reject } from "../lib/applicationError";
 import type { AuthoritiesWorkspaceApplication } from "../lib/authoritiesWorkspaceApplication";
-import { bad, choice, decodeAuthoritiesDiscrepancyAction,
-  decodeAuthoritiesInitialSettings, decodeAuthoritiesUserAction, integer, object,
-  text } from "../lib/authoritiesActionContract";
+import {
+  applyAuthoritiesUserAction,
+  bad,
+  choice,
+  decodeAuthoritiesDiscrepancyAction,
+  decodeAuthoritiesDraft,
+  decodeAuthoritiesInitialSettings,
+  decodeAuthoritiesUserAction,
+  integer,
+  object,
+  text,
+} from "../lib/authoritiesDraft";
 import { asyncRoute } from "../lib/asyncRoute";
-import { applyAuthoritiesUserAction } from "../lib/authoritiesActions";
-import { excerptPageCounts } from "../lib/authoritiesBuild";
-import { authoritiesBookFrontPdf } from "../lib/authoritiesBookCore";
-import { decodeAuthoritiesDraft } from "../lib/authoritiesDomain";
+import { authoritiesBookFrontPdf, excerptPageCounts } from "../lib/authoritiesBook";
 import { followedRoute } from "../lib/followedRoute";
 import { wordToPdfAvailable } from "../lib/convert";
 import { AUTHORITIES_BOOK_SLOTS } from "mike/shared/authorities-sources.mjs";
@@ -74,7 +80,7 @@ export function createAuthoritiesRouter(application: AuthoritiesWorkspaceApplica
   router.post("/book-front", asyncRoute(async (req, res) => {
     const body = object(req.body);
     res.type("application/pdf").send(await authoritiesBookFrontPdf(
-      decodeAuthoritiesDraft({ ...object(body.draft), ledger: object(body.draft).ledger ?? null }) ?? bad(),
+      decodeAuthoritiesDraft(object(body.draft)) ?? bad(),
       frontActions(body), text(body.title, 300)));
   }));
   router.get("/", asyncRoute(async (req, res) => {
@@ -117,7 +123,7 @@ export function createAuthoritiesRouter(application: AuthoritiesWorkspaceApplica
     const saved = decodeAuthoritiesDraft(product.state) ?? reject(409, "Authorities draft state is invalid");
     const state = actions.reduce((state, action) => applyAuthoritiesUserAction(state, action), saved);
     // An authority the book excerpts counts the pages a build keeps of it, read from its stored file.
-    res.type("application/pdf").send(await authoritiesBookFrontPdf(saved, actions, product.title,
+    res.type("application/pdf").send(await authoritiesBookFrontPdf(state, [], product.title,
       await excerptPageCounts(state, application.sourceText(applicationScope(res), state))));
   }));
   router.post("/:id/refresh", asyncRoute(async (req, res) => {

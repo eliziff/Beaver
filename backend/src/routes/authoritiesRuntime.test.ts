@@ -4,8 +4,8 @@ import JSZip from "jszip";
 import { PDFDocument } from "pdf-lib";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import type { AuthoritiesDraft } from "../lib/authoritiesDomain";
-import type { AuthoritiesDiscrepancy } from "../lib/authoritiesDiscrepancy";
+import type { AuthoritiesDraft } from "../lib/authoritiesDraft";
+import type { AuthoritiesDiscrepancy } from "../lib/authoritiesSources";
 import { sha256 } from "../lib/hash";
 import { ANNOTATION_SCHEMA } from "mike/shared/pdf-annotations.mjs";
 import { assertAuthoritiesBuildUploadSize } from "../lib/authoritiesOperations";
@@ -36,7 +36,7 @@ const manualState = () => ({ schemaVersion: "beaver.authorities-draft.v1" as con
     passageMarking: "margin" as const, scannedPdfPolicy: "page-margin" as const,
     missingSourcePolicy: "placeholder" as const },
   bookParts: { cover: null, index: null },
-  insertIntoDocument: false, ledger: null, units: [], occurrences: {}, discrepancyDecisions: {},
+  insertIntoDocument: false, units: [], occurrences: {}, discrepancyDecisions: {},
   authorityOrder: ["case"], authorities: { case: {
     id: "case", key: "case", kind: "case" as const, citation: "2024 ABKB 123",
     name: "Example v Example", displayName: null,

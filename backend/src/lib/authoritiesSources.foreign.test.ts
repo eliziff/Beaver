@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { authoritySourceServices } from "./authoritiesSourceResolution";
+import { authoritySourceServices } from "./authoritiesSources";
 
 describe("case sources outside the Canadian corpus", () => {
   it("refuses citations no provider claims without reaching the network", async () => {

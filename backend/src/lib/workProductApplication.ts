@@ -1,5 +1,5 @@
 import { ApplicationError, reject, type ApplicationScope } from "./applicationError";
-import { decodeAuthoritiesDraft } from "./authoritiesDomain";
+import { decodeAuthoritiesDraft } from "./authoritiesDraft";
 import { acceptsWorkProductOutput } from "mike/shared/court-record-work-products.mjs";
 import { COURT_PROFILE_BY_ID } from "mike/shared/court-record-profiles.mjs";
 import { decodeCourtRecordDraftState } from "./courtRecordContract";

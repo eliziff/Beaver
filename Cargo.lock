@@ -1208,12 +1208,15 @@ name = "legal-assembly"
 version = "0.1.0"
 dependencies = [
  "engine-bytes",
+ "legal-citations-data",
  "legal-pdf-parser",
  "legal-structure",
  "legal-structure-features",
  "pulldown-cmark",
+ "ryu-js",
  "serde",
  "serde_json",
+ "sha2",
  "ts-rs",
  "unicode-normalization",
 ]
@@ -1250,6 +1253,7 @@ dependencies = [
  "legal-grammar",
  "legal-text",
  "serde_json",
+ "sha2",
  "unicode-normalization",
 ]
 
@@ -1279,12 +1283,9 @@ name = "legal-grammar"
 version = "0.1.0"
 dependencies = [
  "fancy-regex",
- "flate2",
  "regex",
  "regex-automata",
  "regex-syntax",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -1601,12 +1602,10 @@ dependencies = [
 name = "legal-pdf-support"
 version = "0.1.0"
 dependencies = [
- "image",
  "legal-document-query",
  "legal-locator",
  "legal-pdf-core",
  "legal-structure-model",
- "libloading 0.8.9",
  "regex",
  "serde",
  "serde_json",
@@ -1713,6 +1712,7 @@ dependencies = [
  "alr-verifier",
  "document-formats",
  "engine-bytes",
+ "flate2",
  "legal-assembly",
  "legal-citations",
  "legal-citations-data",
@@ -1729,7 +1729,6 @@ dependencies = [
  "napi-build",
  "napi-derive",
  "regex",
- "ryu-js",
  "serde",
  "serde_json",
  "sha2",

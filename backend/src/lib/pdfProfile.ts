@@ -12,11 +12,6 @@ function onnxRuntimeLibraryName(platform: NodeJS.Platform) {
   return `libonnxruntime.${platform === "darwin" ? "dylib" : "so"}`;
 }
 
-function openVinoLibraryName(platform: NodeJS.Platform) {
-  if (platform === "win32") return "openvino_c.dll";
-  return platform === "darwin" ? "libopenvino_c.dylib" : "libopenvino_c.so";
-}
-
 function configuredPath(env: NodeJS.ProcessEnv, root: string, name: string,
   fallback: string, requiredFile?: string) {
   const candidate = path.resolve(root, env[name]?.trim() || fallback);
@@ -75,29 +70,6 @@ function configuredLegalPdfProfile(env: NodeJS.ProcessEnv = process.env): LegalP
     } };
   }
 
-  const requestedLayout = env.MIKE_PDF_LAYOUT_PROVIDER?.trim();
-  if (requestedLayout && requestedLayout !== "none" && requestedLayout !== "ppdoc")
-    throw new Error("MIKE_PDF_LAYOUT_PROVIDER must be none or ppdoc");
-  const modelPack = path.resolve(root,
-    env.LEGALPDF_PPDOC_MODEL_PACK?.trim() || "runtime/layout/heron-int8");
-  const runtime = path.resolve(root, env.LEGALPDF_PPDOC_RUNTIME?.trim() ||
-    `runtime/${openVinoLibraryName(platform)}`);
-  if (requestedLayout === "ppdoc" || (!requestedLayout &&
-      existsSync(path.join(modelPack, "manifest.json")) && existsSync(runtime))) {
-    profile.layout = { provider: "ppdoc", settings: {
-      model_pack: configuredPath(env, root, "LEGALPDF_PPDOC_MODEL_PACK",
-        "runtime/layout/heron-int8", "manifest.json"),
-      runtime: configuredPath(env, root, "LEGALPDF_PPDOC_RUNTIME",
-        `runtime/${openVinoLibraryName(platform)}`),
-      ...numericSettings(env, [
-        ["threads", "LEGALPDF_PPDOC_THREADS"], ["threshold", "LEGALPDF_PPDOC_THRESHOLD"],
-        ["render_dpi", "LEGALPDF_PPDOC_DPI"],
-      ]),
-      ...(env.LEGALPDF_PPDOC_DEVICE?.trim()
-        ? { device: env.LEGALPDF_PPDOC_DEVICE.trim() } : {}),
-    } };
-  }
-
   // DOC, the structure stage's pure-Rust tier 1, selected when doc.safetensors is installed unless turned off; the engine reads it in the modes its census promoted.
   const structure = env.MIKE_PDF_STRUCTURE_PROVIDER?.trim();
   if (structure && structure !== "none" && structure !== "doc")
@@ -124,8 +96,7 @@ export function profileFor(
     ...(doc !== undefined && { MIKE_PDF_STRUCTURE_PROVIDER: doc ? "doc" : "none" }),
   };
   const profile = configuredLegalPdfProfile(env);
-  if (layout === false || layout === null) delete profile.layout;
-  if (layout === true && !profile.layout)
-    throw new Error("Local PDF layout assets are unavailable");
+  if (layout === true)
+    throw new Error("PDF layout analysis (ppdoc) has been removed");
   return profile;
 }

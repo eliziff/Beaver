@@ -1,20 +1,24 @@
 import { ApplicationError, type ApplicationScope } from "./applicationError";
 import {
+  AUTHORITY_PDF,
+  authoritiesReview,
+  authoritySeedFromReceipts,
   createAuthoritiesDraft,
   reduceAuthoritiesDraft,
+  updateAuthoritiesDraft,
   type AuthoritiesFreshReview,
   type AuthoritiesCover,
   type AuthoritiesDocumentSnapshot,
+  type AuthoritiesDraft,
   type AuthoritiesImport,
   type AuthorityCitationLedger,
   type AuthoritiesSourceMode,
   type AuthoritiesBuildSettings,
-} from "./authoritiesDomain";
-import { authoritySeedFromReceipts } from "./authoritiesLedger";
+} from "./authoritiesDraft";
+import { carriedLinks } from "./authoritiesSources";
 import { sourceDocumentFields } from "mike/shared/court-record-source-fields.mjs";
 import type { LegalEvidenceReceipt } from "./chat/legalEvidence";
 import { preparePdf } from "./sourceDocument";
-import { AUTHORITY_PDF } from "./authorityPdfText";
 import type { DocumentStore } from "./documentStore";
 import { sha256 } from "./hash";
 import { pdfFailureKind, structureNative } from "./structureNative";
@@ -24,7 +28,6 @@ import type { WorkProductInput } from "./workProduct";
 import { a2ajStorePath } from "./legalDataPath";
 import { a2ajLegalSourceProvider } from "./legalSources/a2aj";
 import { mapBounded } from "./mapBounded";
-import { registerWorkExtents } from "mike/shared/work-extents.mjs";
 
 type DocumentInput = Extract<WorkProductInput, { kind: "document" }>;
 type SupraLinking = NonNullable<AuthoritiesBuildSettings["supraLinking"]>;
@@ -37,7 +40,7 @@ export type GroundedReceiptSeed = {
 export type AuthoritiesImportSource = { kind: "manual" } | DocumentInput |
   { kind: "receipts"; seeds: readonly GroundedReceiptSeed[] };
 
-async function readImportUnits(fileType: "docx" | "pdf", read: () => Promise<AuthorityTextUnit[]>) {
+async function readImportUnits<T>(fileType: "docx" | "pdf", read: () => Promise<T>) {
   try { return await read(); }
   catch (error) {
     const message = error instanceof Error ? error.message : "";
@@ -79,31 +82,29 @@ async function statutePages(statutes: StatuteCandidate[], native: ReturnType<typ
     : urls(candidate, hits.get(searchKey(candidate)) ?? []));
 }
 
-/** A brief's draft review, as the engine reads it (briefReading, briefReview): its citations (a PDF's body units a
- *  citation runs across joined), less its own court file number (its cover's), each statute's CanLII page checked
- *  against A2AJ, every reference resolved at the citation engine's splitting tier (`supraLinking`, the draft setting). */
+/** A brief's draft review, as the engine reads it (briefReading / briefReadingPdf, briefReview), less its own court
+ *  file number (its cover's), each statute's CanLII page checked against A2AJ, every reference resolved at `supraLinking`. */
 async function scanReview(
   imported: AuthoritiesImport,
   bindings: Record<string, WorkProductInput>,
-  units: AuthorityTextUnit[],
-  supraLinking: SupraLinking = "safe",
+  openingText: string,
+  readBrief: (fileNumber: string | null) => ReturnType<ReturnType<typeof structureNative>["briefReading"]>,
 ): Promise<AuthoritiesFreshReview> {
   const native = structureNative();
-  const cover = importedCover(units);
-  const { reading, statutes } = native.briefReading(units, supraLinking,
-    imported.kind === "document" && imported.fileType === "pdf", cover.courtFileNumber || null, a2ajStorePath());
+  const cover = importedCover(openingText);
+  const { reading, statutes } = readBrief(cover.courtFileNumber || null);
   const pages = await statutePages(statutes, native);
-  // How far the cited works run (Beaver's works pack), so a pinpoint past a work's end refuses a reference's link.
-  registerWorkExtents(native);
   // The engine's review is the draft's own units, occurrences and authorities; the draft's decoder checks it on refresh.
   return { import: imported, bindings, cover, ...native.briefReview(reading, pages) as Omit<AuthoritiesFreshReview, "import" | "bindings" | "cover"> };
 }
 
-function importedCover(units: AuthorityTextUnit[]): AuthoritiesCover {
+function unitsOpening(units: AuthorityTextUnit[]) {
   const body = units.filter(({ kind }) => kind === "body");
   const firstPage = body.filter(({ pageNumbers }) => pageNumbers.includes(1));
-  const opening = (firstPage.length ? firstPage : body.slice(0, 80))
-    .map(({ text }) => text).join("\n");
+  return (firstPage.length ? firstPage : body.slice(0, 80)).map(({ text }) => text).join("\n");
+}
+
+function importedCover(opening: string): AuthoritiesCover {
   const fields = sourceDocumentFields(opening ? [opening] : [])?.cover;
   // The parties its BETWEEN block names, and whose brief it is: a brief "of the Applicant" is answered by a book of
   // authorities of the same party, a role named as a role and any other party as the brief names it.
@@ -121,7 +122,7 @@ function importedCover(units: AuthorityTextUnit[]): AuthoritiesCover {
 /** How a brief is imported, as every host imports one: the host supplies its bytes, where it keeps them (`binding`,
  *  and `reference`, the stored document a host's projection reads), and the snapshot it is bound to. */
 type AuthoritiesDocumentImport = {
-  filename: string; fileType: "docx" | "pdf"; bytes: Buffer; binding: WorkProductInput;
+  filename: string; fileType: "docx" | "pdf"; bytes: Uint8Array; sourceSha256?: string; binding: WorkProductInput;
   reference: { documentId: string; versionId: string };
   snapshot: AuthoritiesDocumentSnapshot | null;
   sourceMode?: AuthoritiesSourceMode; supraLinking?: SupraLinking;
@@ -133,40 +134,43 @@ type AuthoritiesDocumentImport = {
  *  scanned pages (a picture of a page, its text layer invisible or absent) are recognized, where the runtime has a
  *  recognizer, and a scan's layer that reads better than its recognition stands. */
 async function importAuthoritiesDocument(input: AuthoritiesDocumentImport) {
-  const native = structureNative(), sourceSha256 = sha256(input.bytes);
+  const native = structureNative(), sourceSha256 = input.sourceSha256 ?? sha256(input.bytes);
   const imported: AuthoritiesImport = { kind: "document", bindingRole: "source",
     filename: input.filename, fileType: input.fileType, snapshot: input.snapshot };
   const bindings = { source: input.binding };
-  let initial = createAuthoritiesDraft(imported, bindings);
-  if (input.sourceMode || input.supraLinking) initial = reduceAuthoritiesDraft(initial, { type: "set-settings",
-    settings: { ...input.sourceMode && { sourceMode: input.sourceMode },
-      ...input.supraLinking && { supraLinking: input.supraLinking } } });
+  const initial = createAuthoritiesDraft(imported, bindings);
+  if (input.sourceMode) initial.settings.sourceMode = input.sourceMode;
+  if (input.supraLinking) initial.settings.supraLinking = input.supraLinking;
   if (input.ledger && input.snapshot) {
     try {
       return reduceAuthoritiesDraft(initial, { type: "ingest-ledger", ledger: { ...input.ledger, document: input.snapshot } });
     } catch { /* Untrusted or stale provenance falls back to the Rust scan. */ }
   }
   const reference = { ...input.reference, sourceSha256, fileType: input.fileType, readBytes: () => input.bytes };
+  const supraLinking = input.supraLinking ?? "safe";
   const readPdf = async () => {
-    const read = async (options: Parameters<typeof preparePdf>[0]) => (await preparePdf(options)).document;
-    const own = await read({ ...reference, bytes: input.bytes, ...AUTHORITY_PDF });
+    const own = await preparePdf({ ...reference, bytes: input.bytes, ...AUTHORITY_PDF });
     // A scanned page whose own text layer reads well needs no recognition: only the pages the engine
     // still names as needing it are recognized, and with none the brief is read as it is.
-    const summary = native.pdfDocumentSummary(own);
-    const scanned = (summary.scannedPages ?? []).filter((index) => summary.pagesNeedingOcr.includes(index));
-    if (!scanned.length) return own;
+    const scanned = (own.scannedPages ?? []).filter((index) => own.pagesNeedingOcr.includes(index));
+    if (!scanned.length) return own.document;
     try {
-      return await read({ ...reference, bytes: input.bytes, ...AUTHORITY_PDF, ocrProvider: "indra",
-        pages: scanned.map((index) => index + 1) });
-    } catch { return own; }
+      return (await preparePdf({ ...reference, bytes: input.bytes, ...AUTHORITY_PDF, ocrProvider: "indra",
+        pages: scanned.map((index) => index + 1) })).document;
+    } catch { return own.document; }
   };
-  const units = await readImportUnits(input.fileType, async () => {
-    if (input.fileType === "docx") return native.docxAuthorityTextUnits(input.bytes);
-    return native.pdfAuthorityTextUnits(await readPdf());
+  const review = await readImportUnits(input.fileType, async () => {
+    if (input.fileType === "docx") {
+      const units = await native.docxAuthorityTextUnits(input.bytes);
+      return scanReview(imported, bindings, unitsOpening(units),
+        (fileNumber) => native.briefReading(units, supraLinking, false, fileNumber, a2ajStorePath()));
+    }
+    const document = await readPdf();
+    const opening = native.pdfPageTexts(document)[0] ?? "";
+    return scanReview(imported, bindings, opening,
+      (fileNumber) => native.briefReadingPdf(document, supraLinking, fileNumber, a2ajStorePath()));
   });
-  return reduceAuthoritiesDraft(initial, {
-    type: "refresh", review: await scanReview(imported, bindings, units, input.supraLinking),
-  });
+  return reduceAuthoritiesDraft(initial, { type: "refresh", review });
 }
 
 async function documentDraft(
@@ -194,7 +198,7 @@ async function documentDraft(
   if (fileType !== "docx" && fileType !== "pdf") {
     throw new ApplicationError(409, "Authorities sources must be PDF or Word documents");
   }
-  return importAuthoritiesDocument({ ...options, filename, fileType, bytes: await source.readBytes(), binding,
+  return importAuthoritiesDocument({ ...options, filename, fileType, bytes: await source.readBytes(), sourceSha256: source.sourceSha256, binding,
     reference: { documentId: source.documentId, versionId: source.versionId },
     snapshot: { documentId: source.documentId, versionId: source.versionId, sha256: source.sourceSha256 },
     ledger: source.provenance?.actor === "assistant" ? source.provenance.generation?.authorityLedger : undefined,
@@ -229,13 +233,24 @@ export function createAuthoritiesImporter(documents: DocumentStore) {
 
 /** A brief the standalone runtime is handed: the page keeps the file, known here by its hash. */
 export async function importStandaloneAuthoritiesFile(input: {
-  filename: string; fileType: "docx" | "pdf"; bytes: Buffer; modified: number;
+  filename: string; fileType: "docx" | "pdf"; bytes: Uint8Array; sourceSha256?: string; modified: number;
   sourceMode?: AuthoritiesSourceMode; supraLinking?: SupraLinking;
 }) {
-  const sourceSha256 = sha256(input.bytes);
-  return importAuthoritiesDocument({ filename: input.filename, fileType: input.fileType, bytes: input.bytes,
+  const sourceSha256 = input.sourceSha256 ?? sha256(input.bytes);
+  return importAuthoritiesDocument({ filename: input.filename, fileType: input.fileType, bytes: input.bytes, sourceSha256,
     binding: { kind: "local-file", handleId: "standalone",
       lastSeen: { name: input.filename, size: input.bytes.length, modified: input.modified, sha256: sourceSha256 } },
     reference: { documentId: `standalone-${sourceSha256}`, versionId: sourceSha256 }, snapshot: null,
     sourceMode: input.sourceMode, supraLinking: input.supraLinking });
+}
+
+export async function refreshedAuthoritiesDraft(current: AuthoritiesDraft, fresh: AuthoritiesDraft, signal?: AbortSignal) {
+  return carriedLinks(current, updateAuthoritiesDraft(current, { type: "refresh", review: authoritiesReview(fresh) }), signal);
+}
+
+export function correctedAuthoritiesDraft(decided: AuthoritiesDraft, fresh: AuthoritiesDraft,
+  stage: AuthoritiesDraft["stage"]) {
+  const state = updateAuthoritiesDraft(decided, { type: "refresh", review: authoritiesReview(fresh) });
+  state.stage = stage === "citations" ? "citations" : "sources";
+  return state;
 }

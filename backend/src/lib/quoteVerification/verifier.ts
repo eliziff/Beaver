@@ -3,19 +3,16 @@
  *  the PDFs attached for its authorities; this checks the quotations, writes the "[CHECKED]" workbook and the results
  *  read onto the document's text, and writes those results (corrections, highlights, links) into its Word file. */
 import { reject } from "../applicationError";
-import { attachedAuthoritySources, type AuthoritiesDraft } from "../authoritiesDomain";
+import { attachedAuthoritySources, type AuthoritiesDraft } from "../authoritiesDraft";
 import { openDocument } from "../sourceDocument";
-import { AUTHORITY_PDF, instrumentReading } from "../authorityPdfText";
+import { AUTHORITY_PDF, instrumentReading } from "../authoritiesDraft";
 import { sha256 } from "../hash";
-import { legalSourceOperations } from "../legalSourceApplication";
+import { legalSourceProviders } from "../legalSourceRegistry";
 import { FOREIGN_CASE_PROVIDERS, type LegalSourcePassageRequest, type LegalSourceReference,
   type LegalSourceResolveRequest } from "../legalSources";
 import { checkQuotes, type QuoteLink } from "../quoteCheck";
-import type { QuoteContext } from "../authoritiesQuotations";
-import { structureNative, type NativeDocument } from "../structureNative";
-import { alrCheckedWorkbook, type AlrModel, type AlrWorkbookOptions } from "./checkedWorkbook";
-import { wordResult, type WordCitation, type WordCopy, type WordResult } from "./wordResult";
-import { docxWrites, wordWrites } from "./wordWrites";
+import type { QuoteContext } from "../authoritiesSources";
+import { type NativeDocument } from "../structureNative";
 
 export type QuoteVerification = Awaited<ReturnType<typeof checkQuotes>>;
 export type AttachedSources = Map<string, { document: NativeDocument; source: LegalSourceReference }>;
@@ -28,7 +25,7 @@ export async function attachedSourceDocuments(draft: AuthoritiesDraft, files: Re
   signal?: AbortSignal, strict = false): Promise<AttachedSources> {
   const attached: AttachedSources = new Map();
   for (const file of files) {
-    const bytes = Buffer.from(file.bytes.buffer, file.bytes.byteOffset, file.bytes.byteLength), digest = sha256(bytes);
+    const bytes = file.bytes, digest = sha256(bytes);
     const authority = Object.values(draft.authorities).find((item) => attachedAuthoritySources(item.source)
       .some((source) => source.bindingRole === file.role && source.sourceSha256 === digest));
     if (!authority) {
@@ -69,45 +66,12 @@ export type VerifyOptions = {
 export function verifyQuotations(draft: AuthoritiesDraft, options: VerifyOptions = {}) {
   const excluded = new Set([...draft.settings.foreignCaseLookup === false ? FOREIGN_CASE_PROVIDERS : [],
     ...options.excludedProviders ?? []]);
-  const providers = excluded.size ? legalSourceOperations.providerIds.filter((id) => !excluded.has(id)) : undefined;
+  const providers = excluded.size ? legalSourceProviders.providerIds.filter((id) => !excluded.has(id)) : undefined;
   const discoverPdf = options.discoverPdfs === true ? undefined : false;
-  const sources = { ...legalSourceOperations,
-    resolve: (request: LegalSourceResolveRequest) => legalSourceOperations.resolve({ ...request, providers, discoverPdf }),
-    readPassage: (request: LegalSourcePassageRequest) => legalSourceOperations.readPassage({ ...request, discoverPdf }) };
+  const sources = { ...legalSourceProviders,
+    resolve: (request: LegalSourceResolveRequest) => legalSourceProviders.resolve({ ...request, providers, discoverPdf }),
+    readPassage: (request: LegalSourcePassageRequest) => legalSourceProviders.readPassage({ ...request, discoverPdf }) };
   return checkQuotes(draft, options.links, options.signal, options.progress, sources, options.window, options.attached,
     { firstCitationOnly: options.allCitations === false, quoteContext: options.quoteContext ?? "passage",
       textOnly: options.quotations === "text", compare: options.compare !== false });
-}
-
-/** "[CHECKED] <stem>.xlsx" for a check of the draft, and its results read onto the document's text (each note's parts
- *  and links, each quotation's corrections), for a Word copy or Word's pane. */
-export async function verificationResults(filename: string, draft: AuthoritiesDraft, check: QuoteVerification, input: {
-  options?: AlrWorkbookOptions; model?: AlrModel; attached?: AttachedSources; wordCitation?: WordCitation;
-  signal?: AbortSignal; progress?: (message: string) => void;
-} = {}) {
-  const documents = input.attached && new Map([...input.attached].map(([id, { document }]) => [id, document]));
-  const written = await alrCheckedWorkbook(filename, draft, check, input.options, input.model, input.signal, documents,
-    input.progress);
-  return { ...written, word: wordResult(draft, check, written.rows, input.wordCitation ?? "first") };
-}
-
-/** The draft's Word document with the results written into it as `copy` says: tracked or highlighted quotations, and
- *  links on the citations. Only a draft imported from a Word document has one. */
-export async function writeVerifiedWordCopy(draft: AuthoritiesDraft, bytes: Uint8Array, word: WordResult, copy: WordCopy,
-  author: string) {
-  if (draft.import.kind !== "document" || draft.import.fileType !== "docx")
-    reject(400, "Only a document added as a Word document has a Word copy.");
-  const writes = docxWrites(wordWrites(word, copy));
-  const { bytes: written, written: placed } = await structureNative().docxWriteSpans(bytes, draft.units, writes, author);
-  return { bytes: written, writes: writes.length, written: placed.filter(Boolean).length };
-}
-
-/** A Word document's citations linked to their sources, at their pinpoints, as the verifier links them: its quotations
- *  are located, not compared, and nothing else in it changes. */
-export async function linkWordCitations(draft: AuthoritiesDraft, bytes: Uint8Array, author: string, input: {
-  signal?: AbortSignal; progress?: (message: string) => void } = {}) {
-  const check = await verifyQuotations(draft, { compare: false, quotations: "text", signal: input.signal });
-  const { word } = await verificationResults(draft.import.kind === "document" ? draft.import.filename : "document",
-    draft, check, { signal: input.signal, progress: input.progress });
-  return writeVerifiedWordCopy(draft, bytes, word, { quotations: null, links: true, correction: "marked" }, author);
 }

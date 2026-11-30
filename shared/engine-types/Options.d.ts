@@ -6,6 +6,7 @@ import type { Form } from "./Form";
 import type { Linking } from "./Linking";
 import type { NoteRange } from "./NoteRange";
 import type { SplitTier } from "./SplitTier";
+import type { UnitRange } from "./UnitRange";
 
 /**
  * Options for [`extract`].
@@ -28,6 +29,11 @@ parallel: boolean,
  * as a footnote whose number `supra note N` can refer to.
  */
 notes: Array<NoteRange> | null, 
+/**
+ * Optional structural unit spans (`caption`, `toc`, `authorityList`, `heading`, `body`, `footnote`, `index`)
+ * from an upstream layout/structure parser. When absent, lightweight text heuristics apply.
+ */
+units: Array<UnitRange> | null, 
 /**
  * Ordered jurisdiction preferences for ambiguous abbreviations: `["ca"]` by default, `["us"]` or
  * `["uk", "ca"]` for another order. An explicit court takes precedence. Empty is neutral.

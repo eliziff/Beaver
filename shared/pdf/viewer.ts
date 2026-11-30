@@ -193,6 +193,7 @@ export function createPdfSession(options: {
       if(view && viewer.getPageView(view.pageNumber-1))viewer.currentPageNumber=view.pageNumber;
       syncAll();
       resize();updateAnnotations();
+      void ensureText(view ? view.pageNumber : 1);
       if(view && await preparePage(view.pageNumber) && !signal.aborted) viewer.scrollPageIntoView({
         pageNumber:view.pageNumber,destArray:[null,{name:'XYZ'},view.left??null,view.top??null,null],
         ignoreDestinationZoom:true,allowNegativeOffset:true,

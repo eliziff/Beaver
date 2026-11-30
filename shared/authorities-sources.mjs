@@ -6,6 +6,14 @@ const COURT_SOURCE_POLICY = new Set(profiles.filter((profile) =>
 
 export const attachedAuthoritySources = (source) =>
   source.kind === "attached" ? source.sources : [];
+/** The attached authority and its PDF source bound as `role`, if any. */
+export function attachedSourceByRole(state, role) {
+  for (const authority of Object.values(state.authorities ?? {})) {
+    const source = attachedAuthoritySources(authority.source).find((item) => item.bindingRole === role);
+    if (source) return { authority, source };
+  }
+  return null;
+}
 /** A federal enactment citation, which some courts require in both official languages. */
 const federalEnactmentCitation = (citation) =>
   /\b(?:R\.?S\.?C\.?|S\.?C\.?|C\.?R\.?C\.?|SOR|SI|DORS|TR)\b/iu.test(citation);

@@ -2,7 +2,7 @@ import express from "express";
 import { PDFDocument } from "pdf-lib";
 import request from "supertest";
 import { beforeAll, expect, it } from "vitest";
-import { createAuthoritiesDraft, reduceAuthoritiesDraft } from "../lib/authoritiesDomain";
+import { createAuthoritiesDraft, reduceAuthoritiesDraft } from "../lib/authoritiesDraft";
 import { createAuthoritiesWorkspaceApplication } from "../lib/authoritiesWorkspaceApplication";
 import { createAuthoritiesRouter } from "./authorities";
 import { createAuthoritiesRuntimeRouter } from "./authoritiesRuntime";

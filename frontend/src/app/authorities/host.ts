@@ -4,6 +4,7 @@ import type { AuthoritiesAction, AuthoritiesBuildReceipt, AuthoritiesBuildSettin
   AuthoritiesDiscrepancy, AuthoritiesDiscrepancyRequest, AuthoritiesOutputMode, AuthoritiesProduct,
   AuthoritiesProfileId, AuthoritySourceLanguage } from "./types";
 import type { OutputFolderPort } from "@/app/components/shared/OutputFolderSetting";
+import type { OfflineLegalDataPort } from "@/app/components/shared/OfflineLegalDataSetting";
 import type { FilingContact } from "../../../../shared/user-preferences.mjs";
 import type { PdfProgress } from "@/app/lib/pdfPreparation";
 import type { PdfRecognizedText } from "@/app/lib/api/documents";
@@ -81,7 +82,9 @@ export function gatheredSaves(save: (actions: unknown[]) => Promise<AuthoritiesP
 }
 
 export interface AuthoritiesHost {
-  prepareAnnotations?: typeof import("./annotationPreparation").prepareAnnotations;
+  prepareAnnotations?: (product: AuthoritiesProduct, authorityId: string,
+    bindingRole: string, file: Blob | (() => Promise<Blob>), signal?: AbortSignal)
+    => Promise<import("../../../../shared/pdf-annotations.mjs").AnnotationPreparation>;
   mode?: "beaver" | "standalone";
   recognitionAvailable?: boolean;
   /** Whether a Word brief becomes PDF here; without it a final PDF needs the brief saved as PDF. */
@@ -143,6 +146,7 @@ export interface AuthoritiesHost {
   sourceQuotes?(draft: AuthoritiesProduct, role: string, quotes: string[], signal?: AbortSignal): Promise<Array<number | null>>;
   sourceOcr?: AuthoritiesOcrPort;
   outputFolder?: OutputFolderPort;
+  offlineLegalData?: OfflineLegalDataPort;
   /** Deletes all the page keeps in this browser (clearStandaloneData). */
   clearData?(): Promise<void>;
   /** The filing contact kept for the user: a cover without one starts from it, and a cover's is kept. */

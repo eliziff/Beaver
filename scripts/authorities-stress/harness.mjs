@@ -196,15 +196,62 @@ export class CaseRecord {
 
 const settleScript = () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
 
+function profileWorkers() {
+  const start = performance.now(), events = [], pending = new Map(), ops = [];
+  window.__e2eProfile = { events, ops };
+  const OrigWorker = globalThis.Worker;
+  let seq = 0;
+  globalThis.Worker = class extends OrigWorker {
+    constructor(url, options) {
+      super(url, options);
+      const wid = ++seq, name = options?.name || `worker-${wid}`;
+      events.push({ at: Math.round(performance.now() - start), worker: name, kind: "spawn" });
+      this.addEventListener("message", (event) => {
+        const data = event.data;
+        if (data?.type === "ready") events.push({ at: Math.round(performance.now() - start), worker: name, kind: "ready" });
+        const slot = data?.id != null && (data.type === "result" || data.type === "error") && pending.get(`${wid}:${data.id}`);
+        if (slot) {
+          pending.delete(`${wid}:${data.id}`);
+          ops.push({ op: slot.op, worker: name, at: Math.round(slot.at), ms: Math.round(performance.now() - start - slot.at) });
+        }
+      });
+      this._profId = wid; this._profName = name;
+    }
+    postMessage(msg, ...rest) {
+      if (msg?.type === "init") events.push({ at: Math.round(performance.now() - start), worker: this._profName, kind: "init" });
+      if (msg?.type === "operation" && msg.id != null) pending.set(`${this._profId}:${msg.id}`, { op: msg.operation, at: performance.now() - start });
+      return super.postMessage(msg, ...rest);
+    }
+  };
+}
+
+function summarizeCpuProfile(profile) {
+  const totals = new Map(), deltas = profile.timeDeltas ?? [], samples = profile.samples ?? [];
+  const byId = new Map(profile.nodes.map((node) => [node.id, node]));
+  for (let i = 0; i < samples.length; i += 1) {
+    const node = byId.get(samples[i]), frame = node?.callFrame;
+    if (!frame || frame.functionName === "(idle)" || frame.functionName === "(program)" || frame.functionName === "(root)") continue;
+    const ms = (deltas[i] ?? 0) / 1000;
+    const file = frame.url ? frame.url.split("/").pop() || frame.url.slice(0, 24) : "vm";
+    const key = `${frame.functionName || "(anon)"}@${file}:${(frame.lineNumber ?? 0) + 1}:${(frame.columnNumber ?? 0) + 1}`;
+    totals.set(key, (totals.get(key) ?? 0) + ms);
+  }
+  return [...totals.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8)
+    .map(([loc, ms]) => `${loc} (${Math.round(ms * 10) / 10}ms)`);
+}
+
 /** A fresh browser profile on the built page, from file:// or over http. */
-export async function openApp(record, { browser, html, serve, mode = "file", network = {}, init = [], label = mode }) {
+export async function openApp(record, { browser, html, serve, mode = "file", network = {}, init = [], label = mode, profile = false }) {
   const server = mode === "http" ? await serve(html) : null;
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, acceptDownloads: true });
   const log = await routeNetwork(context, network);
   await context.addInitScript(instrument);
+  if (profile) await context.addInitScript(profileWorkers);
   for (const script of init) await context.addInitScript(script);
 
   const page = await context.newPage();
+  const cdp = profile ? await context.newCDPSession(page) : null;
+  if (cdp) { await cdp.send("Profiler.enable"); await cdp.send("Profiler.setSamplingInterval", { interval: 200 }); }
   page.setDefaultTimeout(60_000);
   // The missing-PDF help opens on its own once sources are gathered; whatever it covers closes it first.
   await page.addLocatorHandler(page.getByRole("dialog", { name: "Some sources need adding" }),
@@ -227,7 +274,7 @@ export async function openApp(record, { browser, html, serve, mode = "file", net
       errors.push(...causes);
     }
   });
-  return new App({ record, page, context, server, mode, log, errors, label, url: server?.url ?? pathToFileURL(html).href });
+  return new App({ record, page, context, cdp, profile, server, mode, log, errors, label, url: server?.url ?? pathToFileURL(html).href });
 }
 
 export class App {
@@ -276,11 +323,13 @@ export class App {
    *  with `regions`, every frame meanwhile is sampled for blanks and flickers. */
   async measure(label, action, { rest = 250, regions = null, wait = null } = {}) {
     if (regions) await this.page.evaluate(sampleFrames, regions);
+    if (this.cdp) await this.cdp.send("Profiler.start");
     const from = await this.now();
     await action();
     if (wait) await wait();
     await this.settle(); await this.page.waitForTimeout(rest); await this.idle();
     const to = await this.now();
+    const hot = this.cdp ? summarizeCpuProfile((await this.cdp.send("Profiler.stop")).profile) : null;
     const frames = regions ? analyseFrames(await this.page.evaluate(() => { window.__framesStop = true; return window.__frames; })) : null;
     const seen = await this.page.evaluate(([from, to]) => window.__e2e.window(from, to), [from, to]);
     const input = seen.events.filter(({ name }) => /^(?:key|pointer|click|mouse)/u.test(name));
@@ -289,13 +338,15 @@ export class App {
       sources.some(({ moved }) => { const [before, after] = moved.split(" -> "); return before !== after; }));
     return { label, ms: to - from, inputToPaint: Math.max(0, ...input.map(({ duration }) => duration)),
       longTasks: seen.longTasks.map(({ duration }) => Math.round(duration)),
-      shifts, shift: shifts.reduce((sum, { value }) => sum + value, 0), frames };
+      shifts, shift: shifts.reduce((sum, { value }) => sum + value, 0), frames, hot };
   }
   /** An interaction: painted within its budget, no long task, no shift, no blank or flickering frame. */
   async interact(label, action, { budget = BUDGETS.inputToPaint, longTask = BUDGETS.longTask, shiftsOk = null, ...options } = {}) {
     const result = await this.measure(label, action, options);
     this.interactions.push(result);
     const where = `${this.label} ${label}`;
+    const slow = result.inputToPaint >= budget || result.longTasks.some((duration) => duration > longTask);
+    if (slow && result.hot?.length) this.record.note(`${where} cpu`, result.hot);
     this.record.check(result.inputToPaint < budget, `${where}: input-to-paint ${Math.round(result.inputToPaint)} ms (budget ${budget})`);
     this.record.check(!result.longTasks.some((duration) => duration > longTask), `${where}: long tasks`, result.longTasks);
     const shifts = result.shifts.filter((shift) => !shiftsOk?.(shift));
@@ -344,6 +395,10 @@ export class App {
     if (this.closed) return;
     this.closed = true;
 
+    if (this.profile) {
+      const w = await this.page.evaluate(() => window.__e2eProfile).catch(() => null);
+      if (w) { this.record.note(`${this.label} workers`, w.events); this.record.note(`${this.label} ops`, w.ops); }
+    }
     const asked = {};
     for (const { url, answer } of this.log) { const key = `${new URL(url).hostname} ${answer}`; asked[key] = (asked[key] ?? 0) + 1; }
     this.record.note(`${this.label} network`, asked);

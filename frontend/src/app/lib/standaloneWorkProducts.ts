@@ -63,6 +63,13 @@ const storedFileId = (sha256: string) => `stored:${sha256}`;
 const sourcePdfId = (url: string) => `source-pdf:${url}`;
 
 const selectedInputs = new WeakMap<File, LocalFileInput>();
+const liveFiles = new Map<string, Blob>();
+const pendingRetentions = new Set<Promise<void>>();
+function persistInBackground(task: () => Promise<void>) {
+  const promise = task().catch(() => undefined).finally(() => { pendingRetentions.delete(promise); });
+  pendingRetentions.add(promise);
+}
+const flushRetentions = () => pendingRetentions.size ? Promise.all([...pendingRetentions]) : Promise.resolve();
 // Chrome withdraws a picked file's read grant once its handle object is collected; a copy
 // restored from IndexedDB does not hold it. Reads go through the live handle.
 const liveHandles = new Map<string, FileSystemFileHandle>();
@@ -96,6 +103,7 @@ export const standaloneWorkProducts: WorkProductStore = {
       createdAt: now,
       updatedAt: now,
     };
+    await flushRetentions();
     const database = await openDatabase(), transaction = database.transaction(
       [DRAFTS, METADATA, FILES], "readwrite",
     );
@@ -108,6 +116,7 @@ export const standaloneWorkProducts: WorkProductStore = {
     return draft as never;
   },
   async update(id, patch) {
+    await flushRetentions();
     const database = await openDatabase();
     const transaction = database.transaction(
       [DRAFTS, METADATA, HANDLES, FILES, OUTPUTS], "readwrite",
@@ -150,6 +159,7 @@ export const standaloneWorkProducts: WorkProductStore = {
     return next as never;
   },
   async duplicate(id, input = {}) {
+    await flushRetentions();
     const database = await openDatabase(), transaction = database.transaction(
       [DRAFTS, METADATA, FILES], "readwrite",
     );
@@ -438,15 +448,16 @@ export async function pickRetainedFiles(multiple: boolean, accept: "source" | "p
   const selected = await Promise.all(handles.map(async (handle) => ({
     handle, file: await handle.getFile(), handleId: crypto.randomUUID(),
   })));
-  const database = await openDatabase(), transaction = database.transaction([METADATA, HANDLES], "readwrite");
-  const store = transaction.objectStore(HANDLES);
-  const drafts = await draftRows(transaction.objectStore(METADATA));
-  await cleanupHandles(store, drafts, new Set(), Math.max(0,
-    MAX_UNCLAIMED_HANDLES - selected.length));
-  const createdAt = Date.now();
-  for (const { handle, handleId } of selected) store.put({ id: handleId, handle, createdAt });
-  await completed(transaction);
   for (const { handle, handleId } of selected) liveHandles.set(handleId, handle);
+  const createdAt = Date.now();
+  persistInBackground(async () => {
+    const database = await openDatabase(), transaction = database.transaction([METADATA, HANDLES], "readwrite");
+    const store = transaction.objectStore(HANDLES);
+    const drafts = await draftRows(transaction.objectStore(METADATA));
+    await cleanupHandles(store, drafts, new Set(), Math.max(0, MAX_UNCLAIMED_HANDLES - selected.length));
+    for (const { handle, handleId } of selected) store.put({ id: handleId, handle, createdAt });
+    await completed(transaction);
+  });
   return selected.map(({ file, handleId }) => {
     const input: LocalFileInput = { kind: "local-file", handleId, lastSeen: fileSnapshot(file) };
     selectedInputs.set(file, input);
@@ -460,8 +471,11 @@ function pickInputFiles(multiple: boolean, accept: "source" | "pdf" | "docx") {
     const input = document.createElement("input");
     input.type = "file"; input.multiple = multiple;
     input.accept = accept === "pdf" ? ".pdf" : accept === "docx" ? ".docx" : ".pdf,.docx";
-    input.addEventListener("change", () => resolve([...(input.files ?? [])]), { once: true });
-    input.addEventListener("cancel", () => resolve([]), { once: true });
+    input.style.display = "none";
+    document.body.appendChild(input);
+    const finish = (files: File[]) => { input.remove(); resolve(files); };
+    input.addEventListener("change", () => finish([...(input.files ?? [])]), { once: true });
+    input.addEventListener("cancel", () => finish([]), { once: true });
     input.click();
   });
 }
@@ -523,12 +537,17 @@ export async function readSourceAnswer(url: string) {
 /** Retains generated/downloaded bytes without pretending they have a user filesystem handle. */
 export async function retainStandaloneFile(file: File) {
   const bytes = await file.arrayBuffer(), sha256 = await digestBytes(new Uint8Array(bytes));
-  const id = storedFileId(sha256), database = await openDatabase();
+  const id = storedFileId(sha256);
+  const blob = new Blob([bytes], { type: file.type });
   retainedNow.add(id);
-  const transaction = database.transaction(FILES, "readwrite");
-  // A picked File may still depend on its disk entry; the retained copy owns its bytes.
-  transaction.objectStore(FILES).put({ id, mimeType: file.type, blob: new Blob([bytes], { type: file.type }) } satisfies StoredFile);
-  await completed(transaction);
+  liveFiles.set(id, blob);
+  persistInBackground(async () => {
+    const database = await openDatabase();
+    const transaction = database.transaction(FILES, "readwrite");
+    // A picked File may still depend on its disk entry; the retained copy owns its bytes.
+    transaction.objectStore(FILES).put({ id, mimeType: file.type, blob } satisfies StoredFile);
+    await completed(transaction);
+  });
   const binding = { kind: "local-file", handleId: id,
     lastSeen: { name: file.name, size: file.size, modified: file.lastModified, sha256 } } as const;
   selectedInputs.set(file, binding);
@@ -557,14 +576,15 @@ export async function resolveStandaloneFile(input: WorkProductInput, verifyConte
 export async function inspectStandaloneFile(input: WorkProductInput) {
   if (input.kind !== "local-file") return { status: "missing" as const,
     reason: "unavailable" as const };
-  if (input.handleId.startsWith("stored:")) return await exists(FILES, input.handleId)
+  if (input.handleId.startsWith("stored:")) return liveFiles.has(input.handleId) || await exists(FILES, input.handleId)
     ? { status: "ready" as const } : { status: "missing" as const, reason: "deleted" as const };
   const result = await resolveLocalFile(input);
   return result.status === "missing" ? result : { status: result.status };
 }
 
 async function resolveStoredFile(input: LocalFileInput): Promise<InputResolution> {
-  const saved = await read<StoredFile>(FILES, input.handleId);
+  const inMemory = liveFiles.get(input.handleId);
+  const saved = inMemory ? { mimeType: inMemory.type, blob: inMemory } : await read<StoredFile>(FILES, input.handleId);
   if (!saved) return { status: "missing", reason: "deleted" };
   const file = new File([saved.blob], input.lastSeen.name,
     { type: saved.mimeType, lastModified: input.lastSeen.modified });
@@ -701,10 +721,10 @@ function openDatabase() {
 /** Deletes everything this page keeps in this browser: drafts, their files and folders, outputs, kept lookups and
  *  settings, and the parse and recognition caches every page shares. The files and folders on the computer stay. */
 export async function clearStandaloneData() {
+  liveFiles.clear(); liveHandles.clear();
   for (const key of Object.keys(localStorage)) if (key.startsWith(`${PAGE_STORE}.`)) localStorage.removeItem(key);
   const names = (await indexedDB.databases()).map(({ name }) => name ?? "")
-    .filter((name) => name.startsWith(`${PAGE_STORE}-`) || name === "authorities-parse-cache" || name === "authorities-browser-ocr" ||
-      name === "authorities-engine-image");
+    .filter((name) => name.startsWith(`${PAGE_STORE}-`) || name === "authorities-browser-ocr" || name === "authorities-a2aj-store");
   await Promise.all(names.map((name) => new Promise<void>((resolve, reject) => {
     const deleting = indexedDB.deleteDatabase(name);
     deleting.onsuccess = () => resolve();

@@ -19,6 +19,7 @@ export type PdfByteSource = (signal: AbortSignal, onError: (error: Error) => voi
 
 /** The options a viewer's document is opened with: the supplied font bytes (CSS font substitutions bypass the embedded
  *  font loader). */
+const getPdfViewer = () => import("pdfjs-dist/legacy/web/pdf_viewer.mjs");
 const viewerOptions = () => ({...PDF_DOCUMENT_OPTIONS, standardFontDataUrl:STANDARD_FONT_DATA_URL, useSystemFonts:false});
 // A PDF opened before a viewer shows it (a brief as it is chosen, while it is read: the open took the review about
 // 0.4 s after the reading was done), by its bytes' hash. The viewer shown the same bytes takes it; one never taken is
@@ -71,7 +72,7 @@ type Layout = PdfSession & { search(quotes: CitationQuote[]): Promise<void> };
 
 export function PdfCanvas({source, bytes, loading = false, error, quotes = [], locateQuotes, quoteFocusKey,
     rounded = true, ariaLabel = "PDF document", onUnavailable, annotationEditor,
-    recognizedText, loadRecognizedText, pageLabels, authoredPageLabels = false, onTextReady, onRendered, drawPage, hidden,
+    recognizedText, loadRecognizedText, pageLabels, authoredPageLabels = false, onTextReady, onRendered, drawPage: drawPageRef, hidden,
     initialView, onViewChange}: PdfCanvasProps) {
     const containerRef = useRef<HTMLDivElement>(null), scrollRef = useRef<HTMLDivElement>(null);
     const layoutRef = useRef<Layout | null>(null);
@@ -137,7 +138,7 @@ export function PdfCanvas({source, bytes, loading = false, error, quotes = [], l
             }
             controller.abort(); quoteGenerationRef.current++; navigationRef.current++;
             if (layoutRef.current?.viewer === viewer) layoutRef.current = null;
-            if (drawPage && drawPage.current === session?.drawPage) drawPage.current = null;
+            if (drawPageRef && drawPageRef.current === session?.drawPage) drawPageRef.current = null;
             // The document closes once the viewer has stopped reading it.
             session?.destroy();
             const closing = task;
@@ -153,9 +154,8 @@ export function PdfCanvas({source, bytes, loading = false, error, quotes = [], l
             setDrawing("preparing"); setZoom(1); setCurrentPage(1);
         });
         void (async () => {
-            const [lib, input] = await Promise.all([getPdfJs(), source ? source(signal, fail) : {data:bytes!}]);
-            if (signal.aborted) return;
-            const {PDFViewer, EventBus} = await import("pdfjs-dist/legacy/web/pdf_viewer.mjs");
+            const [lib, {PDFViewer, EventBus}, input] = await Promise.all([
+                getPdfJs(), getPdfViewer(), source ? source(signal, fail) : {data:bytes!}]);
             if (signal.aborted) return;
             const hash = ahead.size && "data" in input ? await hashOf(input.data) : "", opened = ahead.get(hash);
             if (signal.aborted) return;
@@ -217,12 +217,12 @@ export function PdfCanvas({source, bytes, loading = false, error, quotes = [], l
             layoutRef.current = layout;
             await session.ready;
             if (signal.aborted) return;
-            if (drawPage) drawPage.current = session.drawPage;
+            if (drawPageRef) drawPageRef.current = session.drawPage;
             setNumPages(pdf.numPages); setLayoutRevision(value => value + 1);
             void search(quotesRef.current, !restoredView).catch(fail);
         })().catch(fail);
         return () => dispose(mountedRef.current);
-    }, [bytes, source, error, clearPreview, authoredPageLabels, drawPage]);
+    }, [bytes, source, error, clearPreview, authoredPageLabels, drawPageRef]);
     useEffect(() => clearPreview, [clearPreview]);
 
     const quoteKey = JSON.stringify(quotes);

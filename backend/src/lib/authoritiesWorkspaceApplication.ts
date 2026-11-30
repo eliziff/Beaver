@@ -1,44 +1,64 @@
 import type { Progress } from "./followedRoute";
 import { mapBounded } from "./mapBounded";
-import { authorityCitationForms } from "./authoritiesLedger";
 import { structureNative } from "./structureNative";
+import { downloadProviderOriginalPdf } from "./providerPdfLibraryBridge";
 import type { AuthoritiesBookSlot } from "mike/shared/authorities-sources.mjs";
 import { readFile } from "node:fs/promises";
 import { ApplicationError, type ApplicationScope } from "./applicationError";
-import { applyAuthoritiesInitialSettings, applyAuthoritiesUserAction,
-  folderPdfAuthority, authoritiesReview as review, updateAuthoritiesDraft as update,
-  type AuthoritiesInitialSettings, type AuthoritiesUserAction } from "./authoritiesActions";
-import { authorityPassageTargets, type AuthoritiesBuildResult, type BuildSourceText } from "./authoritiesBuild";
-import { applyGatheredActions, attachAuthorityFile, correctedAuthoritiesDraft, refreshedAuthoritiesDraft,
-  type KeptPdf } from "./authoritiesCore";
-import { bookSourceServices, gatherAuthoritySources, resolveAuthoritiesSources } from "./authoritiesBookSources";
-import { attachBookFile, authorityAnnotations, buildAuthoritiesDraft, type AuthoritiesBuildFile } from "./authoritiesBookCore";
-import { attachedAuthoritySources, decodeAuthoritiesDraft,
-  type AuthoritiesAction, type AuthoritiesDraft,
-  type AuthoritySourceLanguage } from "./authoritiesDomain";
+import {
+  AUTHORITY_PDF,
+  applyAuthoritiesInitialSettings,
+  applyAuthoritiesUserAction,
+  applyGatheredActions,
+  attachAuthorityFile,
+  attachedAuthoritySources,
+  authorityCitationForms,
+  folderPdfAuthority,
+  instrumentReading,
+  authoritiesReview as review,
+  updateAuthoritiesDraft as update,
+  type AuthoritiesAction,
+  type AuthoritiesDraft,
+  type AuthoritiesInitialSettings,
+  type AuthoritiesUserAction,
+  type AuthoritySourceLanguage,
+  type KeptPdf,
+} from "./authoritiesDraft";
+import {
+  attachBookFile,
+  authorityAnnotations,
+  authorityPassageTargets,
+  bookSourceServices,
+  buildAuthoritiesDraft,
+  createAuthoritiesPreparation,
+  gatherAuthoritySources,
+  resolveAuthoritiesSources,
+  type AuthoritiesBuildFile,
+  type AuthoritiesBuildResult,
+  type BuildSourceText,
+} from "./authoritiesBook";
 import type { AuthoritiesDiscrepancyRequest } from "mike/shared/authorities-contract.d.ts";
-import { createAuthoritiesImporter, type AuthoritiesImportSource,
-  type GroundedReceiptSeed } from "./authoritiesImport";
-import { reviewAuthoritiesDiscrepancies } from "./authoritiesDiscrepancy";
-import { createAuthoritiesPreparation } from "./authoritiesPreparation";
-import { prepareAuthoritiesCorrection } from "./authoritiesCorrection";
-import { authorityReferenceText } from "./authoritiesSourceResolution";
+import {
+  correctedAuthoritiesDraft,
+  createAuthoritiesImporter,
+  refreshedAuthoritiesDraft,
+  type AuthoritiesImportSource,
+  type GroundedReceiptSeed,
+} from "./authoritiesImport";
+import {
+  authorityReferenceText,
+  prepareAuthoritiesCorrection,
+  reviewAuthoritiesDiscrepancies,
+} from "./authoritiesSources";
 import { createdDocumentRollback, createdVersionRollback, rollbackDocuments,
   type DocumentFile, type DocumentRollback, type DocumentStore } from "./documentStore";
 import { cancelPdfJobs, enqueueAuthorityOcr } from "./pdfJobs";
 import { preparePdf } from "./sourceDocument";
-import { AUTHORITY_PDF, instrumentReading } from "./authorityPdfText";
-import type { ResolvedWorkProductInput, WorkProduct, WorkProductInput, WorkProductState } from "./workProduct";
+import type { ResolvedWorkProductInput, WorkProduct, WorkProductInput } from "./workProduct";
 import { saveWorkProductBuild, type WorkProductApplication } from "./workProductApplication";
 import type { WorkflowFiles } from "./workflowFiles";
 
 type AuthoritiesProduct = Extract<WorkProduct, { kind: "authorities" }>;
-
-function draftState(state: WorkProductState): AuthoritiesDraft {
-  const draft = decodeAuthoritiesDraft(state);
-  if (!draft) throw new ApplicationError(409, "Authorities draft state is invalid");
-  return draft;
-}
 
 type LibraryBinding = Extract<WorkProductInput, { kind: "document" }>;
 type BoundPdf = { bindingRole: string; filename: string; sourceSha256: string };
@@ -79,16 +99,15 @@ export function createAuthoritiesWorkspaceApplication(
   workProducts: WorkProductApplication,
   files: WorkflowFiles,
 ) {
-  const resolvedInput = (documentId: string, versionId: string, filename: string, sha256: string): ResolvedWorkProductInput =>
-    ({ kind: "document", documentId, versionId, filename, sha256 });
   const save = (scope: ApplicationScope, product: AuthoritiesProduct, state: AuthoritiesDraft) =>
     workProducts.save(scope, product.id, { revision: product.revision, state });
   const importer = createAuthoritiesImporter(documents), sources = { ...bookSourceServices,
+    download: downloadProviderOriginalPdf,
     render: (source: Parameters<ReturnType<typeof structureNative>["renderSourcePdf"]>[0]) => structureNative().renderSourcePdf(source) };
   async function open(scope: ApplicationScope, id: string) {
     const found = await workProducts.get(scope, id);
     if (found.kind !== "authorities") throw new ApplicationError(404, "Authorities draft not found");
-    return { product: found, draft: draftState(found.state) };
+    return { product: found, draft: found.state as AuthoritiesDraft };
   }
 
   async function withRollback<T>(scope: ApplicationScope, rollback: DocumentRollback[], persist: () => Promise<T>,
@@ -116,10 +135,6 @@ export function createAuthoritiesWorkspaceApplication(
 
   const reimport = (scope: ApplicationScope, draft: AuthoritiesDraft, source: AuthoritiesImportSource) =>
     importer.draft(scope, source, { sourceMode: draft.settings.sourceMode, supraLinking: draft.settings.supraLinking });
-  async function saveRefresh(scope: ApplicationScope, product: AuthoritiesProduct,
-    draft: AuthoritiesDraft, source: AuthoritiesImportSource) {
-    return save(scope, product, await refreshedAuthoritiesDraft(draft, await reimport(scope, draft, source)));
-  }
 
   async function currentLibraryVersion(scope: ApplicationScope, binding: LibraryBinding,
     expected: "pdf" | "docx", allowMissing = false) {
@@ -176,11 +191,6 @@ export function createAuthoritiesWorkspaceApplication(
     return draft;
   }
 
-  async function pendingDiscrepancies(draft: AuthoritiesDraft, signal?: AbortSignal) {
-    return (await reviewAuthoritiesDiscrepancies(draft, signal))
-      .filter(({ id }) => !draft.discrepancyDecisions?.[id]);
-  }
-
   /** The sources a build reads, from Library: each the exact version the draft is bound to, a book's PDFs prepared. */
   async function buildFiles(scope: ApplicationScope, draft: AuthoritiesDraft, signal?: AbortSignal) {
     const files: AuthoritiesBuildFile[] = [], unread: Record<string, ResolvedWorkProductInput> = {};
@@ -200,7 +210,8 @@ export function createAuthoritiesWorkspaceApplication(
           source.sourceSha256 !== snapshot.sha256 || typeof resolvedFilename !== "string") {
         throw new ApplicationError(409, "The imported document changed. Refresh before building.");
       }
-      const resolved = resolvedInput(source.documentId, source.versionId, resolvedFilename, source.sourceSha256);
+      const resolved: ResolvedWorkProductInput = { kind: "document", documentId: source.documentId,
+        versionId: source.versionId, filename: resolvedFilename, sha256: source.sourceSha256 };
       if (plan.byteRoles.has(bindingRole)) {
         const file = await documents.read(scope, binding.documentId, source.versionId, false);
         if (!file) throw new ApplicationError(409, "The imported document changed. Refresh before building.");
@@ -218,7 +229,8 @@ export function createAuthoritiesWorkspaceApplication(
       // Every PDF goes in: one Library has not prepared (or prepared only in part) is read by the build itself.
       files.push({ role: source.bindingRole, filename: source.filename, bytes: file.bytes,
         sourceSha256: source.sourceSha256, reference: { documentId: binding.documentId, versionId: file.version.id },
-        pdfProfile: file.pdfProfile, resolved: resolvedInput(binding.documentId, file.version.id, file.filename, file.version.source_sha256) });
+        pdfProfile: file.pdfProfile, resolved: { kind: "document", documentId: binding.documentId,
+          versionId: file.version.id, filename: file.filename, sha256: file.version.source_sha256 } });
     };
     // Every attached source is verified against the version it is bound to, even where the build needs no bytes.
     await mapBounded(plan.authoritySources, ({ source }) => readPdf(source, "Attached PDF",
@@ -258,7 +270,7 @@ export function createAuthoritiesWorkspaceApplication(
       };
     },
     async discrepancies(scope: ApplicationScope, id: string, signal?: AbortSignal) {
-      return pendingDiscrepancies((await open(scope, id)).draft, signal);
+      return reviewAuthoritiesDiscrepancies((await open(scope, id)).draft, signal);
     },
     async resolveDiscrepancy(scope: ApplicationScope, id: string, input: {
       id: string; action: AuthoritiesDiscrepancyRequest;
@@ -278,7 +290,7 @@ export function createAuthoritiesWorkspaceApplication(
       if (prepared.kind === "ignored") return save(scope, product, prepared.draft);
       const { bytes, draft: decided, source } = prepared, { binding, snapshot } = source;
       const version = await documents.addVersion(scope, binding.documentId, {
-        filename: source.filename, fileType: "docx", bytes,
+        filename: source.filename, fileType: "docx", bytes: Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength),
         comment: `Authorities: ${input.action.replace("_", " ")}`,
         expectedCurrentVersionId: snapshot.versionId,
         expectedCurrentWorkingRevision: source.version.working_revision,
@@ -336,17 +348,14 @@ export function createAuthoritiesWorkspaceApplication(
       const { product, draft } = await open(scope, id);
       const followed = onlyAuthorityId ? draft : await followLatestBindings(scope, draft, signal);
       if (followed !== draft) await save(scope, product, followed);
-      // Without `step`, each step is saved here, in order.
-      let saving = Promise.resolve();
-      const persistStep = step ?? (({ actions }) => {
-        if (actions.length) saving = saving.then(async () => { await applyGathered(scope, id, actions); });
+      const persistStep = step ?? (async ({ actions }: { actions: AuthoritiesAction[]; found?: boolean }) => {
+        if (actions.length) await applyGathered(scope, id, actions);
       });
       await gatherAuthoritySources(followed, { progress, signal,
-        report: (actions) => persistStep({ actions }), found: () => persistStep({ actions: [], found: true }),
+        report: (actions) => persistStep({ actions }), found: () => { void persistStep({ actions: [], found: true }); },
         resolve: (draft, report) => resolveAuthoritiesSources(draft, sources, signal, onlyAuthorityId, progress,
           false, "resolve", report),
-        keep: ({ filename, bytes }) => keepInLibrary(scope, { filename, fileType: "pdf", bytes }, product.projectId) });
-      await saving;
+        keep: ({ filename, bytes }) => keepInLibrary(scope, { filename, fileType: "pdf", bytes: Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength) }, product.projectId) });
       return (await open(scope, id)).product;
     },
     applyGathered,
@@ -357,14 +366,14 @@ export function createAuthoritiesWorkspaceApplication(
       if (!binding && !receiptSeeds?.length) return product;
       const source: AuthoritiesImportSource = binding ??
         { kind: "receipts", seeds: receiptSeeds! };
-      return saveRefresh(scope, product, draft, source);
+      return save(scope, product, await refreshedAuthoritiesDraft(draft, await reimport(scope, draft, source)));
     },
     async refreshInput(scope: ApplicationScope, id: string, input: { role: string }) {
       const { product, draft } = await open(scope, id);
       const binding = libraryBinding(draft, input.role);
       if (draft.import.kind === "document" && draft.import.bindingRole === input.role) {
         await currentLibraryVersion(scope, binding, draft.import.fileType);
-        return saveRefresh(scope, product, draft, { ...binding, version: "latest" });
+        return save(scope, product, await refreshedAuthoritiesDraft(draft, await reimport(scope, draft, { ...binding, version: "latest" })));
       }
       const version = (await currentLibraryVersion(scope, binding, "pdf"))!;
       return save(scope, product, adoptCurrentPdf(draft, input.role, binding, version));
@@ -469,23 +478,16 @@ export function createAuthoritiesWorkspaceApplication(
       Promise<{ product: AuthoritiesProduct; receipt: AuthoritiesBuildResult["receipt"] }> {
       const { product, draft: storedDraft } = await open(scope, id), { revision } = product;
       const draft = await followLatestBindings(scope, storedDraft, signal);
-      let built: AuthoritiesBuildResult;
-      try {
-        const { files, unread } = await buildFiles(scope, draft, signal);
-        ({ built } = await buildAuthoritiesDraft(draft, { title: product.title, workProduct: { id, revision },
-          files, unread, sources, signal: signal ?? new AbortController().signal, progress }));
-      } catch (error) {
-        if (error instanceof ApplicationError) throw error;
-        throw new ApplicationError(409,
-          error instanceof Error ? error.message : "Authorities could not be built");
-      }
+      const { files: buildInputs, unread } = await buildFiles(scope, draft, signal);
+      const { built } = await buildAuthoritiesDraft(draft, { title: product.title, workProduct: { id, revision },
+        files: buildInputs, unread, sources, signal: signal ?? new AbortController().signal, progress });
       const artifacts = Object.values(built.artifacts).filter(
         (item): item is NonNullable<typeof item> => Boolean(item)).map((artifact) => ({
           role: artifact.role,
           file: { filename: artifact.filename,
             fileType: artifact.mimeType === "application/pdf" ? "pdf"
               : artifact.mimeType === "text/plain" ? "txt" : "docx",
-            bytes: artifact.bytes, expectedSha256: artifact.sha256 },
+            bytes: Buffer.from(artifact.bytes.buffer, artifact.bytes.byteOffset, artifact.bytes.byteLength), expectedSha256: artifact.sha256 },
           receipt: artifact.receipt,
         }));
       const saved = await saveWorkProductBuild({ documents, files, workProducts }, scope,

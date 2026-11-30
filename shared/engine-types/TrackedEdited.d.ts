@@ -3,7 +3,4 @@ import type { AppliedChange } from "./AppliedChange";
 import type { EditError } from "./EditError";
 import type { EditMode } from "./EditMode";
 
-/**
- * A Word document an assistant's edits were written into, and what each wrote or why it was left out.
- */
 export type TrackedEdited = { bytes: Buffer, changes: Array<AppliedChange>, errors: Array<EditError>, emissionMode: EditMode, };

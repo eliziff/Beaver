@@ -1,5 +1,5 @@
-import { CircleAlert, FileStack, FileText, ListChecks, ListOrdered, Scale, ScrollText, SlidersHorizontal, Upload } from "lucide-react";
-import { useEffect, useState, type ComponentType, type ReactNode } from "react";
+import { BookOpen, Check, CircleAlert, Download, FileStack, FileText, ListChecks, ListOrdered, Loader2, Scale, ScrollText, SlidersHorizontal, TableProperties, Upload } from "lucide-react";
+import { useEffect, useId, useRef, useState, type ComponentType, type ReactNode } from "react";
 import { Modal } from "@/app/components/modals/Modal";
 import { MoreActionsMenu } from "@/app/components/shared/MoreActionsMenu";
 import { Button } from "@/app/components/ui/button";
@@ -9,24 +9,141 @@ import { rowControl, type BookFiles } from "./AuthoritySources";
 import { AuthoritiesOutputOptions, briefPdfAdvice, FinalPdfOptions } from "./AuthoritiesOutputOptions";
 import { BookFrontModal, Choice, completeFederalCover, courtActions, CourtPicker, coverForm, type OwnPdfs } from "./BookFront";
 import { prefetchFront } from "./FrontPreview";
-import { changedSettings, relinkable } from "./workspaceHelpers";
+import { changedSettings, pickSinglePdf, previewEdit } from "./workspaceHelpers";
 import { FileInputButton } from "./FileInputButton";
 import type { AuthoritiesBookSlot, AuthoritiesHost, AuthoritiesSourceIssue } from "./host";
 import { FileCard, OptionCard } from "./OptionCards";
-import { buildAction, BuildHeading, IconTile, OutputDock, type OutputRow } from "./OutputCards";
 import { authoritiesProfile } from "./profiles";
 import type { AuthoritiesAction, AuthoritiesBuildReceipt, AuthoritiesBuildSettings, AuthoritiesProduct,
   AuthoritiesProfileId } from "./types";
 
+type Output = AuthoritiesProduct["outputs"][string];
+export type OutputRow = { key: string; title: string; sentence: ReactNode; roles: string[];
+  made?: boolean; onMade?: (made: boolean) => void; madeLocked?: boolean; onChange?: () => void };
+const FILE_LABEL: Record<string, string> = { pdf: "PDF", docx: "Word", xlsx: "Excel", json: "JSON" };
+const ICON: Record<string, ComponentType<{ className?: string }>> = { book: BookOpen, word: TableProperties, final: FileStack };
+const ARRIVE: Keyframe[] = [{ opacity: 0, transform: "scale(.6)" }, { opacity: 1, transform: "scale(1)" }];
+const GLOW: Keyframe[] = [{ boxShadow: "0 0 0 0 rgb(185 28 28 / 0)" },
+  { boxShadow: "0 0 0 3px rgb(185 28 28 / .22), 0 0 22px 2px rgb(185 28 28 / .28)", offset: 0.3 },
+  { boxShadow: "0 0 0 0 rgb(185 28 28 / 0)" }];
+const tint = (color: string, share: number) => `color-mix(in srgb, ${color} ${share}%, transparent)`;
+function glow(row: HTMLElement): Keyframe[] {
+  const color = getComputedStyle(row).getPropertyValue("--output-glow").trim();
+  return !color ? GLOW : [{ boxShadow: `0 0 0 0 ${tint(color, 0)}` },
+    { boxShadow: `0 0 0 3px ${tint(color, 22)}, 0 0 22px 2px ${tint(color, 28)}`, offset: 0.3 },
+    { boxShadow: `0 0 0 0 ${tint(color, 0)}` }];
+}
+const listed = (names: string[]) => names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
+const buildAction = "h-8 shrink-0 gap-1.5 border-gray-300 px-2.5 text-[0.8125rem] font-medium text-accent-800 hover:bg-accent-50 hover:text-accent-900 [&_svg]:size-3.5";
+
+function IconTile({ icon: Icon, muted = false }: { icon: ComponentType<{ className?: string }>; muted?: boolean }) {
+  return <span aria-hidden="true" className={cn("grid size-10 shrink-0 place-items-center rounded-lg border border-gray-200 bg-gray-50",
+    muted ? "text-gray-400" : "text-gray-800")}><Icon className="size-5" /></span>;
+}
+function BuildHeading({ id, title, detail }: { id?: string; title: string; detail?: string }) {
+  return <header className="mb-3">
+    <h3 id={id} className="text-base font-semibold leading-6 text-gray-950">{title}</h3>
+    {detail && <p className="text-[0.8125rem] leading-5 text-gray-600">{detail}</p>}
+  </header>;
+}
+function MadeSwitch({ checked, disabled, labelledBy, onChange }: {
+  checked: boolean; disabled: boolean; labelledBy: string; onChange: (checked: boolean) => void;
+}) {
+  return <span className="relative inline-flex shrink-0">
+    <input type="checkbox" role="switch" checked={checked} disabled={disabled} aria-labelledby={labelledBy}
+      onChange={(event) => onChange(event.target.checked)}
+      className="peer absolute inset-0 z-10 m-0 cursor-pointer opacity-0 disabled:cursor-default" />
+    <span aria-hidden="true" className={cn("flex h-6 w-11 items-center rounded-full border p-0.5 transition-colors motion-reduce:transition-none peer-focus-visible:ring-2 peer-focus-visible:ring-accent-600 peer-focus-visible:ring-offset-2 peer-disabled:opacity-50",
+      checked ? "border-accent-700 bg-accent-700" : "border-gray-400 bg-gray-100")}>
+      <span className={cn("size-[1.125rem] rounded-full bg-white shadow-sm transition-transform motion-reduce:transition-none",
+        checked ? "translate-x-5" : "border border-gray-300")} />
+    </span>
+  </span>;
+}
+
+export function OutputDock({ draft, rows, busy, building, progress, note, linkWarnings, onBuild, onCancel, onDownload,
+  heading = { title: "Outputs" }, action = { label: "Build", icon: BookOpen } }: {
+  draft: AuthoritiesProduct; rows: OutputRow[]; busy: boolean; building: boolean;
+  progress: string; note: string; linkWarnings?: AuthoritiesBuildReceipt["linkWarnings"];
+  onBuild: () => void; onCancel: () => void;
+  onDownload: (documentId: string, versionId: string, filename: string) => void;
+  heading?: { title: string; detail?: string }; action?: { label: string; icon: ComponentType };
+}) {
+  const { outputs } = draft, id = useId(), ActionIcon = action.icon;
+  const list = useRef<HTMLUListElement>(null);
+  const versions = Object.keys(outputs).map((role) => `${role}:${outputs[role].versionId}`).join(",");
+  const seen = useRef({ id: draft.id, versions });
+  useEffect(() => {
+    if (building) return;
+    const before = seen.current;
+    seen.current = { id: draft.id, versions };
+    if (before.id !== draft.id || before.versions === versions ||
+      window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
+    const kept = new Set(before.versions.split(","));
+    list.current?.querySelectorAll<HTMLElement>("[data-output]").forEach((row) => {
+      if ((row.dataset.roles ?? "").split(" ").some((role) => outputs[role] && !kept.has(`${role}:${outputs[role].versionId}`))) {
+        row.querySelectorAll<HTMLElement>("[data-arrive]").forEach((item) => item.animate?.(ARRIVE, { duration: 180, easing: "ease-out" }));
+        row.animate?.(glow(row), { duration: 1800, easing: "ease-out" });
+      }
+    });
+  }, [versions, building, draft.id]); // eslint-disable-line react-hooks/exhaustive-deps
+  const built = rows.filter(({ roles, made }) => made !== false && roles.some((role) => outputs[role]));
+  const everything = rows.flatMap(({ roles, made }) => made === false ? [] : roles.flatMap((role) => outputs[role] ? [outputs[role]] : []));
+  const status = building ? progress || "Building…" : note
+    || (built.length ? `${listed(built.map(({ title }) => title))} ${built.length === 1 ? "is" : "are"} ready.` : "");
+  return <section aria-labelledby={`${id}-outputs`} className="min-w-0">
+    <BuildHeading id={`${id}-outputs`} title={heading.title} detail={heading.detail} />
+    <ul ref={list} className="grid gap-3">
+      {rows.map((row) => {
+        const files = row.made === false ? [] : row.roles.flatMap((role) => outputs[role] ? [[role, outputs[role]] as [string, Output]] : []);
+        const titleId = `${id}-${row.key}`, off = row.made === false;
+        return <li key={row.key} data-output={row.key} data-roles={row.roles.join(" ")}
+          className={cn("rounded-lg border bg-white px-3 pb-3 pt-3", off ? "border-gray-300" : "border-gray-400")}>
+          <div className="flex items-start gap-3">
+            <IconTile icon={ICON[row.key] ?? FileText} muted={off} />
+            <div className="min-w-0 flex-1">
+              <div className="flex min-h-6 items-center justify-between gap-2">
+                <h4 id={titleId} className="flex min-w-0 items-center gap-1.5 text-sm font-semibold text-gray-950">
+                  <span className="truncate">{row.title}</span>
+                  <Check data-arrive aria-label={files.length ? "Built" : undefined} aria-hidden={!files.length || undefined}
+                    className={cn("size-4 shrink-0 text-gray-950", !files.length && "invisible")} /></h4>
+                {row.made === undefined ? <span className="text-xs text-gray-500">Always</span>
+                  : <MadeSwitch checked={row.made} labelledBy={titleId} disabled={busy || !!row.madeLocked || !row.onMade}
+                    onChange={(made) => row.onMade?.(made)} />}
+              </div>
+              {row.sentence && <p className="mt-0.5 text-xs leading-4 text-gray-600">{row.sentence}</p>}
+            </div>
+          </div>
+          <div className="mt-3 border-t border-gray-200 pt-3"><div className="flex min-h-8 flex-wrap items-center gap-1.5">
+            {files.length ? files.map(([role, output], index) => <button key={role} type="button" data-arrive title={output.filename}
+              aria-label={`Download ${output.filename}`} onClick={() => onDownload(output.documentId, output.versionId, output.filename)}
+              className="inline-flex h-8 max-w-full items-center gap-1.5 rounded-md border border-gray-950 bg-gray-950 px-2.5 text-xs font-medium text-white outline-none hover:bg-gray-800 focus-visible:ring-2 focus-visible:ring-accent-600 focus-visible:ring-offset-1">
+              <Download className="size-3.5 shrink-0" />
+              <span className="truncate">{role === "link-report" ? linkWarnings?.length
+                ? `${linkWarnings.length} citation${linkWarnings.length === 1 ? "" : "s"} not linked` : "Unlinked citations"
+                : files.filter(([key]) => key !== "link-report").length > 1 && /^book-\d+$/u.test(role) ? `Volume ${index + 1}`
+                : FILE_LABEL[output.filename.split(".").at(-1)?.toLowerCase() ?? ""] ?? "Download"}</span></button>)
+              : <span className="text-xs text-gray-500">{off ? "Not made" : "Not built yet"}</span>}
+            {row.onChange && <Button type="button" variant="outline" className={cn(buildAction, "ml-auto")}
+              aria-label={`Options for ${row.title}`} disabled={busy} onClick={row.onChange}><SlidersHorizontal />Options</Button>}
+          </div></div>
+        </li>;
+      })}
+    </ul>
+    <div className="mt-3 flex min-h-10 items-center justify-end">
+      <p role="status" aria-live="polite" title={status} className="line-clamp-2 text-right text-sm leading-5 text-gray-700">{status}</p></div>
+    <div className="mt-2 flex items-center justify-end gap-3">
+      <Button type="button" variant="outline" className="h-10 shrink-0 border-gray-400" disabled={busy || !everything.length}
+        onClick={() => everything.forEach((output) => onDownload(output.documentId, output.versionId, output.filename))}>
+        <Download /> Download all</Button>
+      <Button type="button" className="h-10 min-w-32 shrink-0" disabled={busy && !building} onClick={building ? onCancel : onBuild}>
+        {building ? <><Loader2 className="motion-safe:animate-spin" /> Cancel</> : <><ActionIcon /> {action.label}</>}</Button>
+    </div>
+  </section>;
+}
+
 export type ActionHandler = (action: AuthoritiesAction,
   done?: (next: AuthoritiesProduct) => void | Promise<void>, failed?: () => void) => void;
-
-const TABLE_DELIVERIES: Record<NonNullable<AuthoritiesBuildSettings["tableDelivery"]>, string> = {
-  "native-marks": "each citation marked for Word’s Table of Authorities",
-  "linked-append": "a linked Table of Authorities on a new last page",
-  "ruled-append": "a Table of Authorities set out as a ruled table on a new last page",
-  "native-append": "each citation marked and Word’s Table of Authorities on a new last page",
-};
 
 function buildOutputRows(draft: AuthoritiesProduct, briefNote: string, onAction: ActionHandler,
   onConfigure: (target: "word" | "final") => void): OutputRow[] {
@@ -36,8 +153,6 @@ function buildOutputRows(draft: AuthoritiesProduct, briefNote: string, onAction:
   const book = state.outputMode !== "table", table = state.outputMode !== "book";
   const lockedMode = profile.locked?.outputMode ? `${profile.label} takes a Table of Authorities, not a book.` : undefined;
   const tabbed = (settings.citationSuffix ?? "none") !== "none";
-  const delivery = TABLE_DELIVERIES[settings.tableDelivery ?? "native-append"];
-  const wordParts = [...state.insertIntoDocument || !tabbed ? [delivery] : [], ...tabbed ? ["its tab after each citation"] : []];
   const makeWord = (made: boolean) => {
     onAction({ type: "set-document-output", enabled: made });
     if (!made && tabbed) onAction({ type: "set-settings", settings: { citationSuffix: "none" } });
@@ -47,11 +162,10 @@ function buildOutputRows(draft: AuthoritiesProduct, briefNote: string, onAction:
     { key: "book", title: "Book of Authorities", roles: Object.keys(draft.outputs).filter((role) => /^book(?:-\d+)?$/u.test(role)),
       made: manual ? undefined : book, madeLocked: !!profile.locked?.outputMode,
       onMade: (made: boolean) => onAction({ type: "set-output-mode", outputMode: made ? table ? "both" : "book" : "table" }),
-      sentence: lockedMode ?? "Creates a PDF that contains the cover, the index and each authority behind its tab." },
+      sentence: lockedMode ?? "" },
     ...manual ? [] : [wordDocument ? { key: "word", title: "Word copy", roles: ["annotated-document", "table"],
       made: state.insertIntoDocument || tabbed || table, onMade: makeWord, onChange: () => onConfigure("word"),
-      sentence: [`Creates a copy of your brief with ${wordParts.join(", and ")}.`,
-        table ? "Creates a Table of Authorities as a separate Word document." : ""].join(" ").trim() }
+      sentence: "Mark the .docx file with Word's built-in legal citations feature, optionally appending a table at the end of the document." }
       : { key: "word", title: "Table of Authorities", roles: ["table", "annotated-document"],
         made: table, madeLocked: !!profile.locked?.outputMode, onChange: () => onConfigure("word"),
         onMade: (made: boolean) => onAction({ type: "set-output-mode", outputMode: made ? "both" : "book" }),
@@ -67,11 +181,11 @@ function ownPdfsPort(host: AuthoritiesHost, draft: AuthoritiesProduct, files: Bo
   onRelink: (role: string) => void, sourceLabel?: string): OwnPdfs {
   return {
     attach: !!host.attachBookPdf || !!files.onLibrary,
-    choose: host.pickFiles ? async () => (await host.pickFiles!({ multiple: false, accept: "pdf" }).catch(() => []))[0] : undefined,
+    choose: pickSinglePdf(host),
     library: files.onLibrary ? { label: sourceLabel ?? "Library", open: (slot) => files.onLibrary!(slot) } : undefined,
     kept: (slot) => {
       const own = draft.state.bookParts[slot], issue = own ? sourceIssues[own.bindingRole] : undefined;
-      return own ? { filename: own.filename, role: own.bindingRole, issue: issue ? relinkable(issue) ? "denied" : "unavailable" : undefined } : undefined;
+      return own ? { filename: own.filename, role: own.bindingRole, issue: issue?.status === "missing" ? issue.reason === "permission" ? "denied" : "unavailable" : undefined } : undefined;
     },
     read: host.readSource ? (role) => host.readSource!(draft, role) : undefined,
     relink: onRelink,
@@ -118,11 +232,12 @@ export function BuildPanel({ host, draft, busy, building, progress, jurisdiction
   const lockedMode = profile.locked?.outputMode ? `${profile.label} takes a Table of Authorities, not a book.` : undefined;
   const pdfs = ownPdfsPort(host, draft, files, sourceIssues, onRelink, sourceLabel);
   const rows = buildOutputRows(draft, briefSlot && !brief ? " Note: Requires you to upload your brief as a PDF." : "", onAction, setOutput);
+  const applyAll = (actions: AuthoritiesAction[]) => actions.forEach((action) => onAction(action));
   // The book on the left, the outputs and Build on the right, one above the other where narrow.
   return <section className="@container/build mt-3 rounded-xl border border-gray-300 bg-white p-4 shadow-sm">
     <div className="grid items-start gap-6 @min-[46rem]/build:grid-cols-[minmax(0,1fr)_minmax(0,24rem)]">
       <BookRows draft={draft} busy={busy} book={bookContents} lockedMode={lockedMode} pdfs={pdfs} onFront={setFront}
-        jurisdictionOrder={jurisdictionOrder} onCourt={(profileId) => courtActions(state, profileId).forEach((action) => onAction(action))}
+        jurisdictionOrder={jurisdictionOrder} onCourt={(profileId) => applyAll(courtActions(state, profileId))}
         coverDetail={coverDetail}
         indexDetail={`Generated · ${(settings.indexShows ?? "tabs") === "tabs-and-pages" ? "tabs and pages" : "tabs"}`}
         tabs={tabs} missing={missing} finding={finding} onReview={onReview} />
@@ -131,9 +246,9 @@ export function BuildPanel({ host, draft, busy, building, progress, jurisdiction
     </div>
     {front && <BookFrontModal host={host} draft={draft} busy={busy} step={front} jurisdictionOrder={jurisdictionOrder} pdfs={pdfs}
       onOwn={(slot, chosen) => files.onSelected?.(slot, chosen)}
-      onClose={() => setFront(undefined)} onActions={(actions) => actions.forEach((action) => onAction(action))} />}
+      onClose={() => setFront(undefined)} onActions={applyAll} />}
     {output && <OutputModal title={output === "word" ? rows[1].title : "Final PDF"} draft={draft} busy={busy}
-      onClose={() => setOutput(undefined)} onActions={(actions) => actions.forEach((action) => onAction(action))}>
+      onClose={() => setOutput(undefined)} onActions={applyAll}>
       {(view, act) => <OutputModalBody output={output} wordDocument={wordDocument} book={book} view={view} busy={busy}
         firstTab={tabLabel(1, settings.tabStyle, settings)} lockedDelivery={profile.locked?.settings?.tableDelivery}
         briefSlot={briefSlot} brief={brief} draft={draft} files={files} act={act} onAction={onAction} />}
@@ -179,12 +294,7 @@ function OutputModal({ title, draft, busy, onClose, onActions, children }: {
   return <Modal open onClose={onClose} breadcrumbs={[title]} size="xl" fit
     secondaryAction={{ label: "Cancel", onClick: onClose }}
     primaryAction={{ label: "Save", disabled: busy || !actions.length, onClick: () => { onActions(actions); onClose(); } }}>
-    <div className="grid gap-5 pb-4">{children(view, (action) => setView(({ state, ...rest }) => ({
-      ...rest,
-      state: action.type === "set-settings" ? { ...state, settings: { ...state.settings, ...action.settings } }
-        : action.type === "set-document-output" ? { ...state, insertIntoDocument: action.enabled }
-        : action.type === "set-output-mode" ? { ...state, outputMode: action.outputMode } : state,
-    })))}</div>
+    <div className="grid gap-5 pb-4">{children(view, (action) => setView((current) => previewEdit(current, action) ?? current))}</div>
   </Modal>;
 }
 
@@ -286,7 +396,7 @@ function BookRows({ draft, busy, book, lockedMode, pdfs, onFront, jurisdictionOr
   ];
   // One card, a row each: its icon, a small label over its value, and its action.
   return <section aria-label="Book" className="min-w-0">
-    <BuildHeading title="Book" detail="What the book is made of." />
+    <BuildHeading title="Book" />
     <dl className="divide-y divide-gray-200 rounded-lg border border-gray-400 bg-white px-3">
       {rows.map((row) => <div key={row.label} className="flex min-h-16 items-center gap-3 py-3">
         <IconTile icon={row.icon} />

@@ -1,13 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
 import { PDFDocument, StandardFonts } from "pdf-lib";
-import { applyAuthoritiesUserAction, folderPdfAuthority } from "./authoritiesActions";
-import { authorityPassageTargets } from "./authoritiesBuild";
-import { decodeAuthoritiesUserAction } from "./authoritiesActionContract";
+import { applyAuthoritiesUserAction, folderPdfAuthority } from "./authoritiesDraft";
+import { authorityPassageTargets } from "./authoritiesBook";
+import { decodeAuthoritiesUserAction } from "./authoritiesDraft";
 import { createAuthoritiesDraft, reduceAuthoritiesDraft,
-  type AuthoritiesDraft } from "./authoritiesDomain";
-import { authorityCitationForms } from "./authoritiesLedger";
-import { authoritySourceServices } from "./authoritiesSourceResolution";
-import { resolveAuthoritiesSources, type BookSourceServices as SourceServices } from "./authoritiesBookSources";
+  type AuthoritiesDraft } from "./authoritiesDraft";
+import { authorityCitationForms } from "./authoritiesDraft";
+import { authoritySourceServices } from "./authoritiesSources";
+import { resolveAuthoritiesSources, type BookSourceServices as SourceServices } from "./authoritiesBook";
 import { A2AJUnavailable } from "./legalSources/a2aj";
 
 /** A body sentence carrying two citations and one pinpoint, as the scan leaves it. */

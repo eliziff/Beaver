@@ -32,6 +32,7 @@ import { pdfProgress, waitForPdfPreparation } from "@/app/lib/pdfPreparation";
 import type { WorkProductStore } from "@/app/lib/workProducts";
 import { watchedFolder } from "@/app/lib/standaloneWorkProducts";
 import { getUserProfile, updateUserProfile } from "@/app/lib/api/account";
+import { attachedSourceByRole } from "../../../../shared/authorities-sources.mjs";
 import { draftChanges, gatheredSaves, renameDraft, type AuthoritiesHost, type AuthoritiesSourceIssue } from "./host";
 
 const changes = draftChanges();
@@ -68,10 +69,9 @@ async function prepareSourcePdfs(draft: Parameters<AuthoritiesHost["build"]>[0],
 /** The document and attached source an authority role is bound to. */
 function boundSource(draft: Parameters<NonNullable<AuthoritiesHost["readSource"]>>[0], role: string) {
   const binding = draft.state.bindings[role];
-  const source = Object.values(draft.state.authorities).flatMap(authority => authority.source.kind === "attached"
-    ? authority.source.sources : []).find(item => item.bindingRole === role);
-  if (binding?.kind !== "document" || !source) throw new Error("This source is unavailable.");
-  return { binding, source };
+  const found = attachedSourceByRole(draft.state, role);
+  if (binding?.kind !== "document" || !found) throw new Error("This source is unavailable.");
+  return { binding, source: found.source };
 }
 function attachedDocument(draft: Parameters<NonNullable<AuthoritiesHost["readSource"]>>[0], role: string) {
   const { binding, source } = boundSource(draft, role);
@@ -88,13 +88,8 @@ async function sourceVersion(draft: Parameters<NonNullable<AuthoritiesHost["read
 }
 
 export const beaverAuthoritiesHost: AuthoritiesHost = {
-  async prepareAnnotations(draft, authorityId, role, _file, signal) {
-    const authority = draft.state.authorities[authorityId];
-    const source = authority?.source.kind === "attached" ? authority.source.sources.find(source => source.bindingRole === role) : null;
-    if (!source) throw new Error("This source is unavailable.");
-    return prepareAuthoritiesAnnotations(draft.id, authorityId, role, source.sourceSha256, signal,
-      draft.state.settings.passageMarking);
-  },
+  prepareAnnotations: (draft, authorityId, role, _file, signal) => prepareAuthoritiesAnnotations(
+    draft.id, authorityId, role, boundSource(draft, role).source.sourceSha256, signal, draft.state.settings.passageMarking),
   mode: "beaver",
   wordToPdf: authoritiesWordToPdf,
   filingContact: { get: async () => (await getUserProfile()).filingContact,

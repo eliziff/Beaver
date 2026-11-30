@@ -1,7 +1,6 @@
-import path from "node:path";
 import { answered, lookupsLeaveComputer, searchJurisdiction } from ".";
 import type { LegalSourceProvider, LegalSourceReference } from ".";
-import { legalProviderDatabase, storeExists } from "../legalDataPath";
+import { configuredStorePath, storeExists } from "../legalDataPath";
 import { structureNative } from "../structureNative";
 import type { CourtListenerCase } from "mike/shared/engine-types/CourtListenerCase";
 import type { RemoteOutcome } from "mike/shared/engine-types/RemoteOutcome";
@@ -10,9 +9,11 @@ import { nativeDocumentPassages } from "./nativeDocumentPassages";
 /** Where the engine reads CourtListener (legal-structure-features courtlistener.rs): its bulk store on this computer,
  *  the API key from the environment, and whether lookups may leave the computer. */
 function access() {
-  const configured = process.env.MIKE_COURTLISTENER_BULK_DB?.trim();
-  return { store: configured ? path.resolve(configured) : legalProviderDatabase("courtlistener", "courtlistener.sqlite"),
-    token: process.env.COURTLISTENER_API_TOKEN?.trim() || null, remote: lookupsLeaveComputer("courtlistener") };
+  return {
+    store: configuredStorePath("MIKE_COURTLISTENER_BULK_DB", "courtlistener", "courtlistener.sqlite"),
+    token: typeof process !== "undefined" ? process.env.COURTLISTENER_API_TOKEN?.trim() || null : null,
+    remote: lookupsLeaveComputer("courtlistener"),
+  };
 }
 
 async function read<T>(lookup: Promise<RemoteOutcome<T>>, signal?: AbortSignal) {

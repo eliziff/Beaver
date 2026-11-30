@@ -3,7 +3,7 @@ import { Document, Packer, Paragraph, FootnoteReferenceRun, TextRun } from "docx
 import { importStandaloneAuthoritiesFile } from "./authoritiesImport";
 import { checkQuotes, decodeQuoteLinks, splitQuoteChecks } from "./quoteCheck";
 import { structureNative } from "./structureNative";
-import type { legalSourceOperations } from "./legalSourceApplication";
+import type { legalSourceProviders } from "./legalSourceRegistry";
 import { unitCitationParts } from "./quoteCitationSplit";
 
 it("checks a quotation against each source its note cites, or the first only, or the one linked", async () => {
@@ -21,7 +21,7 @@ it("checks a quotation against each source its note cites, or the first only, or
       locator: { requested: null, label: "7" }, role: "selected" as const, text: wording,
       documentArtifact: await structureNative().deriveDocumentStructure({ kind: "provider_text", input: {
         provider: "a2aj", citation: "2020 SCC 1", source_kind: "cases", dataset: "SCC", text: `[7] ${wording}` } }) }] }; },
-  } as typeof legalSourceOperations;
+  } as typeof legalSourceProviders;
   const each = (await checkQuotes(draft, [], undefined, undefined, sources)).quotes[0].checks;
   expect(each.map(({ candidateId, status }) => [candidateId, status]))
     .toEqual(split.candidates.map(({ id }) => [id, "verified"]));

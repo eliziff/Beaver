@@ -1,11 +1,13 @@
 //! The engine's documents and the operations on them that do more than call a reader: what dispatch.rs, the one
 //! surface the Node addon and the browser's WebAssembly module share, calls beside the readers themselves.
 
-use legal_structure::{analyze_instrument, provider_text_document_structure, utf16_prefix_ceil, AuthoritativeTableCell, DocumentQuery, DocumentStructure, FollowDirection, NodeKind, ProviderTextInput};
+use legal_structure::{analyze_instrument, provider_text_document_structure, utf16_prefix_ceil, AuthoritativeTableCell, DocumentQuery, DocumentStructure, ProviderTextInput};
+#[cfg(feature = "beaver")]
+use legal_structure::{FollowDirection, NodeKind};
 #[cfg(feature = "journals")]
 use legal_structure::{journal_document_structure, journal_text_document_structure, JournalPageLabel};
-#[cfg(feature = "docx")]
-use legal_pdf_language::docx_structure_lint;
+#[cfg(all(feature = "docx", feature = "beaver"))]
+use legal_pdf_language::docx_structure_lint as lint_docx;
 
 use legal_structure_markup::{analyze_native_markup, NativeMarkupInput};
 use legal_structure_features::{grounded_prose_errors, VisibleEvidenceText};
@@ -201,15 +203,15 @@ pub fn derive_document_structure(request: StructureRequest) -> CoreResult<Native
     Ok(NativeDocument::of(structure))
 }
 
-#[cfg(feature = "docx")]
-pub fn docx_structure_lint_json(document: &NativeDocument) -> CoreResult<legal_pdf_language::DocxLintReport> {
+#[cfg(all(feature = "docx", feature = "beaver"))]
+pub fn docx_structure_lint(document: &NativeDocument) -> CoreResult<legal_pdf_language::DocxLintReport> {
     #[cfg(feature = "legalpdf")]
     {
         if matches!(document.product, NativeProduct::Pdf(_)) {
             return Err("DOCX lint requires a structured document".to_owned());
         }
     }
-    docx_structure_lint(document.structure()).map_err(|error| error.to_string())
+    lint_docx(document.structure()).map_err(|error| error.to_string())
 }
 
 pub fn document_text(document: &NativeDocument, limit: Option<u32>) -> &str {
@@ -219,6 +221,7 @@ pub fn document_text(document: &NativeDocument, limit: Option<u32>) -> &str {
 
 /// The nodes the query serves, in its order, each as a reader takes it (`DocumentStructure::reading`); with `kind`, those
 /// it serves as that kind (a paragraph's prose among them); with `end`, those starting before it.
+#[cfg(feature = "beaver")]
 pub fn document_anchors(document: &NativeDocument, kind: Option<NodeKind>, end: Option<u32>) -> Vec<legal_structure::NodeReading<'_>> {
     let structure = document.structure();
     document.query.blocks(structure, kind).map(|node| structure.reading(node))
@@ -299,9 +302,16 @@ pub struct LocatedQuotation {
     pub link: Option<String>,
 }
 
-pub use legal_structure_features::{citation_key_version, AliasGroup};
+#[cfg(feature = "beaver")]
+pub use citation_key_feature::*;
+#[cfg(feature = "beaver")]
+mod citation_key_feature {
+    pub use legal_structure_features::citation_key_version;
+}
+pub use legal_structure_features::AliasGroup;
 
 /// A block looked up by its locator ("para 12"), or as a graph's seed names it.
+#[cfg(feature = "beaver")]
 #[derive(Deserialize)]
 #[cfg_attr(feature = "binding-types", derive(ts_rs::TS))]
 #[serde(untagged)]
@@ -310,6 +320,7 @@ pub enum BlockLocator {
     Seed(legal_structure::GraphScopeSeed),
 }
 
+#[cfg(feature = "beaver")]
 pub fn lookup_structure_block(document: &NativeDocument, locator: BlockLocator, context_blocks: u32) -> legal_structure::DocumentLookup<'_> {
     let selector = match locator {
         BlockLocator::Locator(locator) => legal_structure::GraphScopeSeed::Locator(locator),
@@ -318,6 +329,7 @@ pub fn lookup_structure_block(document: &NativeDocument, locator: BlockLocator, 
     document.query.structure_selection(document.structure(), &selector, context_blocks as usize)
 }
 
+#[cfg(feature = "beaver")]
 pub fn graph_scope<'a>(document: &'a NativeDocument, seed: &legal_structure::GraphScopeSeed, follow: FollowDirection, depth: u32,
     include_descendants: bool, include_units: bool) -> Option<legal_structure::GraphScope<'a>> {
     let structure = document.structure();

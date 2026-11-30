@@ -5,7 +5,7 @@ import { toValue, useMachine } from "@/app/lib/useMachine";
 import type { AuthoritiesBookSlot, AuthoritiesHost, AuthoritiesSourceIssue } from "./host";
 import type { AuthoritiesProduct, AuthoritySourceLanguage } from "./types";
 import {
-  bookPreferences, errorText, folderFileId, isLibraryDocument, isPdfChoice, pdfChoiceName,
+  bookPreferences, errorText, folderFileId, isAbortError, isLibraryDocument, isPdfChoice, pdfChoiceName,
   requiresBilingualSources, requiresPdf, sourcesInputs, type FolderPickerWindow, type PdfChoice,
   type StartPreferences, type Step, type WatchedFolder,
 } from "./workspaceHelpers";
@@ -109,7 +109,7 @@ export function useSourceGathering({
         unavailable = errorText(caught); return current;
       };
       const now = draftRef.current!, last = latestGathering.current;
-      if (last.id !== id || last.phase !== "found" && last.phase !== "done" || last.inputs !== sourcesInputs(now))
+      if (last.id !== id || last.phase !== "done" || last.inputs !== sourcesInputs(now))
         await host.prepareSources(id, { signal: request.signal, progress: noteSources, saved: adopt })
           .catch(unanswered(now));
       request.signal.throwIfAborted();
@@ -128,6 +128,10 @@ export function useSourceGathering({
 
   const writeBookFile = (id: string, slot: AuthoritiesBookSlot, selected: PdfChoice) => isLibraryDocument(selected)
     ? host.attachLibraryPdf!(id, selected, { kind: "book", slot }) : host.attachBookPdf!(id, slot, selected);
+  const writeAuthorityFile = (id: string, authorityId: string, selected: PdfChoice,
+    language?: AuthoritySourceLanguage) => isLibraryDocument(selected)
+    ? host.attachLibraryPdf!(id, selected, { kind: "authority", authorityId, language: language ?? "en" })
+    : host.attach(id, authorityId, selected, language);
 
   function appendManual(files: PdfChoice[]) {
     const pdfs = files.filter(isPdfChoice);
@@ -151,9 +155,7 @@ export function useSourceGathering({
         adopt(current);
         const authorityId = current.state.authorityOrder.find((id) => !before.has(id));
         if (!authorityId) throw new Error("The PDF could not be added.");
-        current = await (isLibraryDocument(selected)
-          ? host.attachLibraryPdf!(current.id, selected, { kind: "authority", authorityId, language: "en" })
-          : host.attach(current.id, authorityId, selected));
+        current = await writeAuthorityFile(current.id, authorityId, selected);
         adoptSourceWrite(current);
       }
       return current;
@@ -166,22 +168,18 @@ export function useSourceGathering({
     if (!language && requiresBilingualSources(current.state, authority)) {
       setLanguageDialog(authorityId, selected); return;
     }
-    void run(() => isLibraryDocument(selected)
-      ? host.attachLibraryPdf!(current.id, selected, { kind: "authority", authorityId, language: language ?? "en" })
-      : host.attach(current.id, authorityId, selected, language), adoptSourceWrite,
-    `${pdfChoiceName(selected)} attached`);
+    void run(() => writeAuthorityFile(current.id, authorityId, selected, language), adoptSourceWrite,
+      `${pdfChoiceName(selected)} attached`);
   }
 
   function attachBookFiles(slot: AuthoritiesBookSlot, [selected]: PdfChoice[]) {
     // Saved to the draft as it is once the changes asked for before it (an output choice) are saved.
     const id = draftRef.current?.id;
     if (!id || !selected || (!host.attachBookPdf && !host.attachLibraryPdf)) return;
-    void run(async () => {
+    void run(() => {
       setMessage("Adding file");
-      const current = await writeBookFile(id, slot, selected);
-      adoptSourceWrite(current);
-      return current;
-    }, adopt, `${pdfChoiceName(selected)} added`);
+      return writeBookFile(id, slot, selected);
+    }, adoptSourceWrite, `${pdfChoiceName(selected)} added`);
   }
 
   function relinkAdopted(next: AuthoritiesProduct, role: string) {
@@ -294,7 +292,7 @@ export function useSourceGathering({
     let handle: WatchedFolder;
     try { handle = await picker({ id: "authorities-downloads", mode: "read", startIn: "downloads" }); }
     catch (caught) {
-      if ((caught as { name?: string })?.name !== "AbortError") setFailure({ text: errorText(caught) });
+      if (!isAbortError(caught)) setFailure({ text: errorText(caught) });
       return;
     }
     void host.watchedFolder?.set(handle);
@@ -305,14 +303,14 @@ export function useSourceGathering({
   // How to add the PDFs that could not be fetched, shown once every source is found or not with some missing, on
   // Sources (the page numbers read after it change no source).
   const explainedRef = useRef(new Set<string>());
-  const [explaining, setExplaining] = useState(false);
-  const closeExplainer = useCallback(() => setExplaining(false), []);
-  useEffect(() => { setExplaining(false); }, [draftId]);
+  const [explainingFor, setExplainingFor] = useState("");
+  const explaining = !!draftId && explainingFor === draftId;
+  const closeExplainer = useCallback(() => setExplainingFor(""), []);
   useEffect(() => {
     if (draftId && stage === "sources" && !appFinding && gathering.id === draftId && !finding &&
         missingPdfsCount > 0 && !explainedRef.current.has(draftId)) {
       explainedRef.current.add(draftId);
-      setExplaining(true);
+      setExplainingFor(draftId);
     }
   }, [draftId, stage, appFinding, gathering.id, finding, missingPdfsCount]);
 

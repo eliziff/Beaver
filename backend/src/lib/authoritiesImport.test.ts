@@ -2,8 +2,8 @@ import { describe, expect, it } from "vitest";
 import { importStandaloneAuthoritiesFile } from "./authoritiesImport";
 import { sha256 } from "./hash";
 import { Document, Packer, Paragraph, TextRun, FootnoteReferenceRun, Table, TableRow, TableCell } from "docx";
-import { reduceAuthoritiesDraft } from "./authoritiesDomain";
-import { authorityPassageTargets } from "./authoritiesBuild";
+import { reduceAuthoritiesDraft } from "./authoritiesDraft";
+import { authorityPassageTargets } from "./authoritiesBook";
 import { PDFDocument, StandardFonts } from "pdf-lib";
 import JSZip from "jszip";
 

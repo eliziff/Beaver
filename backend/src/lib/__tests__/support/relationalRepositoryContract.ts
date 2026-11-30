@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { expect, it } from "vitest";
-import { createAuthoritiesDraft } from "../../authoritiesDomain";
+import { createAuthoritiesDraft } from "../../authoritiesDraft";
 import type { CreateDocumentMetadata, DocumentRepository } from "../../documentRepository";
 import { canonicalJsonSha256 } from "../../hash";
 import { documentBlobKey } from "../../storage";

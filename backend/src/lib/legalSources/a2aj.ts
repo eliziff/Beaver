@@ -1,4 +1,4 @@
-import crypto from "node:crypto";
+import { sha256Base64Url } from "../hash";
 import type { VerifiedPdfEvidence } from "../legalSourcePresentation";
 import { a2ajStorePath, inSqliteRun, onSqliteRunEnd, storeExists, storeStat, useA2AJStore } from "../legalDataPath";
 import { normalizeWhitespace } from "../text";
@@ -209,9 +209,9 @@ async function viewer(args: {
         .map(({ kind, level, role, start, end }) => ({ kind, level, role, start, end })) : [],
       truncated: viewer.truncated,
     };
-    const digest = crypto.createHash("sha256").update(JSON.stringify([
+    const digest = sha256Base64Url(JSON.stringify([
       viewer.documentRevision, payload.reference, payload.metadata, max,
-    ])).digest("base64url");
+    ]));
     return { payload, etag: `"${digest}"`, native: compiled };
   }
   return null;

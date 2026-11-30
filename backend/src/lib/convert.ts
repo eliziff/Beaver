@@ -118,7 +118,8 @@ async function normalizeDocxZipPaths(buffer: Buffer): Promise<Buffer> {
   return zip.generateAsync({ type: "nodebuffer" });
 }
 
-export async function docxToPdf(buffer: Buffer): Promise<Buffer> {
+export async function docxToPdf(input: Uint8Array): Promise<Buffer> {
+  const buffer = Buffer.isBuffer(input) ? input : Buffer.from(input.buffer, input.byteOffset, input.byteLength);
   if (!buffer.length || buffer.length > MAX_OFFICE_BYTES)
     throw new Error("Office document is empty or exceeds the conversion limit");
   const binary = resolveSofficeBinary();

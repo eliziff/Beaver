@@ -1,7 +1,7 @@
 import { profileFor } from "./pdfProfile";
 import { ApplicationError } from "./applicationError";
 import { sha256 } from "./hash";
-import { storeDirectory } from "./contentStore";
+import { pdfCacheDirectory } from "./legalDataPath";
 import { structureNative, type NativeDocument } from "./structureNative";
 import type { Page } from "mike/shared/engine-types/Page";
 import { docxToPdf } from "./convert";
@@ -15,7 +15,7 @@ import type { DocumentSource, LegalPdfOcrProvider, LegalPdfProfile,
  *  its reader and keeps the documents it read. A Word or PowerPoint binary is converted to PDF first, by LibreOffice,
  *  which no engine reads in its place. */
 
-const CACHE_DIRECTORY = storeDirectory("legalpdf-cache", sha256("legalpdf-cache-v1"));
+const CACHE_DIRECTORY = pdfCacheDirectory();
 const MAX_OUTPUT_BYTES = 64 * 1024 * 1024;
 
 export type PdfPreparationProgress = {
@@ -142,7 +142,7 @@ export async function sourceText(source: Source & { fileType: string }, options:
 type PdfPrepareInput = {
   documentId: string;
   versionId: string;
-  bytes: Buffer;
+  bytes: Uint8Array;
   sourceSha256?: string;
   pages?: number[];
   ocrProvider?: LegalPdfOcrProvider | null;
@@ -174,7 +174,7 @@ export async function preparePdf(input: PdfPrepareInput) {
 /** The recognized text of a PDF's pages (at most 16), each page from the reading that recognized it: the reading its
  *  profile names, or the one that recognized it alone. */
 export async function pdfTextLayer(
-  readBytes: () => Buffer | Promise<Buffer>,
+  readBytes: () => Uint8Array | Promise<Uint8Array>,
   reference: { documentId: string; versionId: string; sourceSha256: string },
   options: { pages?: number[]; pdfProfile?: PdfProfileSelection; signal?: AbortSignal } = {},
 ) {

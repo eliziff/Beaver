@@ -29,7 +29,7 @@ class ScopeTests(unittest.TestCase):
             self.assertTrue(ci.scope([path])["native"])
 
     def test_shared_backend_native_and_unknown_inputs_keep_consumers(self):
-        for path in ("shared/wire.mjs", "backend/src/lib/authoritiesDomain.ts", "legal-structure",
+        for path in ("shared/wire.mjs", "backend/src/lib/authoritiesDraft.ts", "legal-structure",
                      "native/legal-structure-node/Cargo.lock", "new-build-input.json"):
             with self.subTest(path=path):
                 selected = ci.scope([path])
@@ -70,7 +70,7 @@ class ScopeTests(unittest.TestCase):
     def test_browser_mode_keeps_cloud_boundaries_and_skips_cloud_for_ui(self):
         for path in ('frontend/src/app/components/ui/button.tsx',
                      'frontend/src/app/authorities/AuthoritySources.tsx',
-                     'backend/src/lib/authoritiesBuild.ts', 'backend/src/lib/pagination.ts',
+                     'backend/src/lib/authoritiesBook.ts', 'backend/src/lib/pagination.ts',
                      'backend/src/lib/chat/chatToolRunner.ts',
                      'frontend/src/app/lib/api/chat.ts',
                      'shared/contracts/assistantWire.mts',

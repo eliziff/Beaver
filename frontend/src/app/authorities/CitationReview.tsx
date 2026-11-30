@@ -94,16 +94,19 @@ function italicSpan(row: AuthorityOccurrence, kind?: string): readonly [number, 
 
 /** The citations in reading order, and the text marked "Not a citation", which stays listed so a
  * wrong call can be taken back. It renders again only when the draft or its review changes. */
-const Outline = memo(function Outline({ product, occurrences, findings, busy, onRestore }: {
-  product: AuthoritiesProduct; occurrences: AuthorityOccurrence[]; findings: Set<string>; busy: boolean; onRestore(id: string): void;
+const Outline = memo(function Outline({ units, byId, authorities, dismissedOccurrences, occurrences, findings, labels, busy, onRestore }: {
+  units: AuthoritiesProduct['state']['units'];
+  byId: AuthoritiesProduct['state']['occurrences'];
+  authorities: AuthoritiesProduct['state']['authorities'];
+  dismissedOccurrences: AuthoritiesProduct['state']['dismissedOccurrences'];
+  occurrences: AuthorityOccurrence[]; findings: Set<string>; labels: ReadonlyMap<string, string>; busy: boolean; onRestore(id: string): void;
 }) {
-  const { units, occurrences: byId } = product.state;
   const kinds = new Map(units.map(unit => [unit.id, unit.kind]));
   const body = occurrences.filter(row => kinds.get(row.unitId) === 'body');
   const notes = units.filter(unit => unit.kind === 'footnote' && unit.occurrenceIds.some(id => byId[id]));
-  const dismissed = Object.values(product.state.dismissedOccurrences ?? {}), labels = noteLabels(units);
+  const dismissed = Object.values(dismissedOccurrences ?? {});
   const row = (item: AuthorityOccurrence) => <Row key={item.id} row={item}
-    finding={findings.has(item.id)} italic={italicSpan(item, product.state.authorities[item.authorityId ?? '']?.kind)} />;
+    finding={findings.has(item.id)} italic={italicSpan(item, authorities[item.authorityId ?? '']?.kind)} />;
   // Each paragraph's citations, in reading order, as one group.
   const paragraphs: AuthorityOccurrence[][] = [];
   for (const item of body) {
@@ -395,39 +398,43 @@ function ReviewFallback({ unit, error, sourceReady, located, ready, fallbackRef 
   </div>;
 }
 
-function ReviewDocumentPane({ documentRef, fallbackRef, source, pdf, error, located, ready, busy, unit, drawPage,
-  restoreScroll, decorate, onError, onReady, onHover, onGrab, onClearHot, onFocusReview, onRememberSelection,
-  onReadOnly, onChoose }: {
-  documentRef: React.RefObject<HTMLDivElement | null>; fallbackRef: React.RefObject<HTMLDivElement | null>;
-  source?: { buffer: ArrayBuffer; pdf: Uint8Array }; pdf: boolean; error: string; located: boolean;
-  ready: number; busy: boolean; unit?: AuthoritiesProduct['state']['units'][number];
-  drawPage: React.MutableRefObject<((page: number) => Promise<boolean>) | null>;
+type DocumentPaneActions = {
   restoreScroll: () => void; decorate: (root: HTMLElement, page?: number) => void;
   onError: (message: string) => void; onReady: () => void;
   onHover: (event: ReactPointerEvent) => void; onGrab: (event: ReactPointerEvent) => boolean;
   onClearHot: () => void; onFocusReview: () => void; onRememberSelection: () => void;
   onReadOnly: (event: React.SyntheticEvent) => void; onChoose: (id: string) => void;
+};
+
+const ReviewDocumentPane = memo(function ReviewDocumentPane({ documentRef, fallbackRef, source, pdf, error, located, ready, busy, unit, drawPage, actions }: {
+  documentRef: React.RefObject<HTMLDivElement | null>; fallbackRef: React.RefObject<HTMLDivElement | null>;
+  source?: { buffer: ArrayBuffer; pdf: Uint8Array }; pdf: boolean; error: string; located: boolean;
+  ready: number; busy: boolean; unit?: AuthoritiesProduct['state']['units'][number];
+  drawPage: React.MutableRefObject<((page: number) => Promise<boolean>) | null>;
+  actions: DocumentPaneActions;
 }) {
   const documentView = !source ? (!error && <p className="citation-source-status" role="status">Opening document…</p>)
     : pdf ? <PdfCanvas bytes={source.pdf} rounded={false} ariaLabel="Source document" drawPage={drawPage}
         initialView={unit?.pageNumbers[0] ? { pageNumber: unit.pageNumbers[0] } : undefined}
-        onUnavailable={() => onError('The document preview could not be opened.')}
-        onTextReady={(page, element) => decorate(element.querySelector<HTMLElement>('.pdf-text-layer') ?? element, page)} />
-    : <DocxCanvas bytes={source.buffer} maxZoom={1.25} onReady={() => { restoreScroll(); onReady(); }}
-        onUnavailable={() => onError('The document preview could not be opened.')} />;
+        onUnavailable={() => actions.onError('The document preview could not be opened.')}
+        onTextReady={(page, element) => actions.decorate(element.querySelector<HTMLElement>('.pdf-text-layer') ?? element, page)} />
+    : <DocxCanvas bytes={source.buffer} maxZoom={1.25} onReady={() => { actions.restoreScroll(); actions.onReady(); }}
+        onUnavailable={() => actions.onError('The document preview could not be opened.')} />;
   return <div ref={documentRef} className="citation-document"
-    onPointerMove={onHover} onPointerDown={event => { if (!onGrab(event)) onFocusReview(); }}
-    onPointerLeave={onClearHot} onMouseUp={onRememberSelection} onKeyUp={onRememberSelection}
-    onBeforeInput={onReadOnly} onPaste={onReadOnly} onDrop={onReadOnly}
+    onPointerMove={actions.onHover} onPointerDown={event => { if (!actions.onGrab(event)) actions.onFocusReview(); }}
+    onPointerLeave={actions.onClearHot} onMouseUp={actions.onRememberSelection} onKeyUp={actions.onRememberSelection}
+    onBeforeInput={actions.onReadOnly} onPaste={actions.onReadOnly} onDrop={actions.onReadOnly}
     onClick={event => {
       if (!window.getSelection()?.isCollapsed || busy) return;
       const mark = (event.target as Element).closest<HTMLElement>('[data-citation-id]');
-      if (mark?.dataset.citationId) { event.preventDefault(); onChoose(mark.dataset.citationId); }
+      if (mark?.dataset.citationId) { event.preventDefault(); actions.onChoose(mark.dataset.citationId); }
     }}>
     {documentView}
     <ReviewFallback unit={unit} error={error} sourceReady={!!source} located={located} ready={ready} fallbackRef={fallbackRef} />
   </div>;
-}
+}, (a, b) => a.source === b.source && a.pdf === b.pdf && a.error === b.error && a.located === b.located &&
+  a.ready === b.ready && a.busy === b.busy && a.actions === b.actions &&
+  ((!a.error && (a.located || !a.ready)) || a.unit === b.unit));
 
 /** While unseen it is not drawn again: what changed meanwhile is marked when it is shown. */
 export const CitationReview = memo(Review, (before, after) => !!before.hidden && !!after.hidden);
@@ -475,27 +482,34 @@ function remarkDocumentLocations(units: AuthoritiesProduct['state']['units'],
   return { locations: nextLocations, changed: true };
 }
 
-function reviewSelectionState(product: AuthoritiesProduct, sourceVersion: number,
+function useReviewSelectionState(product: AuthoritiesProduct, sourceVersion: number,
   occurrences: AuthorityOccurrence[], authorities: AuthorityIdentity[], discrepancies: Finding[],
   selected?: AuthorityOccurrence) {
   const { units } = product.state, imported = product.state.import;
   const pdf = imported.kind === 'document' && imported.fileType === 'pdf';
   const sourceKey = JSON.stringify([product.id, product.state.bindings.source, sourceVersion]);
-  const unitById = new Map(units.map(unit => [unit.id, unit]));
-  const authorityById = new Map(authorities.map(authority => [authority.id, authority]));
-  const unit = selected && unitById.get(selected.unitId);
-  const navigation = [...occurrences.filter(row => unitById.get(row.unitId)?.kind === 'body'), ...units.flatMap(item =>
-    item.kind === 'footnote' ? item.occurrenceIds.map(id => product.state.occurrences[id]).filter(Boolean) : [])];
-  const occurrenceIndex = new Map(navigation.map((row, i) => [row.id, i]));
-  const index = occurrenceIndex.get(selected?.id ?? '') ?? 0;
+  const derived = useMemo(() => {
+    const unitById = new Map(units.map(unit => [unit.id, unit]));
+    const authorityById = new Map(authorities.map(authority => [authority.id, authority]));
+    const navigation = [...occurrences.filter(row => unitById.get(row.unitId)?.kind === 'body'), ...units.flatMap(item =>
+      item.kind === 'footnote' ? item.occurrenceIds.map(id => product.state.occurrences[id]).filter(Boolean) : [])];
+    const occurrenceIndex = new Map(navigation.map((row, i) => [row.id, i]));
+    return {
+      unitById, authorityById, navigation, occurrenceIndex,
+      textKey: units.map(unit => `${unit.id}:${unit.text.length}`).join(),
+      labels: noteLabels(units),
+    };
+  }, [units, product.state.occurrences, occurrences, authorities]);
+  const unit = selected && derived.unitById.get(selected.unitId);
+  const index = derived.occurrenceIndex.get(selected?.id ?? '') ?? 0;
   const pins = selected ? placedPins(selected) : [];
   const pinKey = selected && JSON.stringify(pins.map(({ start, end }) => [start, end]));
   const reference = selected?.kind === 'reference';
   const referenceKind = selected?.reference?.kind ?? selected?.referenceKind ?? (reference ? 'short' : undefined);
-  const linked = authorityById.get(selected?.reference?.targetAuthorityId ?? selected?.authorityId ?? '');
+  const linked = derived.authorityById.get(selected?.reference?.targetAuthorityId ?? selected?.authorityId ?? '');
   const finding = selected && discrepancies.find(item => item.occurrenceId === selected.id);
   return {
-    units, imported, pdf, sourceKey, unitById, authorityById, unit, navigation, index,
+    units, imported, pdf, sourceKey, ...derived, unit, index,
     pins, pinKey, reference, referenceKind, linked, finding,
   };
 }
@@ -547,25 +561,22 @@ function Review({ product, host, sourceVersion, occurrences, selected, authoriti
   // Draws a PDF page and its text before the view goes to it (set by the PDF view once it opens).
   const drawPage = useRef<((page: number) => Promise<boolean>) | null>(null);
   const {
-    units, imported, pdf, sourceKey, unitById, authorityById, unit, navigation, index,
-    pins, pinKey, reference, referenceKind, linked, finding,
-  } = reviewSelectionState(product, sourceVersion, occurrences, authorities, discrepancies, selected);
-  // The document is marked from scratch only when its text changes; edits mark their own units.
-  const textKey = useMemo(() => units.map(unit => `${unit.id}:${unit.text.length}`).join(), [units]);
-  const labels = useMemo(() => noteLabels(units), [units]);
+    units, imported, pdf, sourceKey, unitById, authorityById, navigation, textKey, labels,
+    unit, index, pins, pinKey, reference, referenceKind, linked, finding,
+  } = useReviewSelectionState(product, sourceVersion, occurrences, authorities, discrepancies, selected);
   // Choosing the selected citation again from the list brings it back into view.
   const choose = (id: string, scroll: boolean) => {
     if (id !== selected?.id) { scrollPending.current = scroll; onSelect(id); }
     else if (scroll) { scrollPending.current = true; activate(); }
   };
+  const cachedUnitText = (location: Parameters<typeof unitText>[0]) =>
+    texts.current.get(location) ?? texts.current.set(location, unitText(location)).get(location)!;
   // The active unit as rendered: its place in the document, or the extracted text shown instead.
   const unitInfo = (target = unit, last = false) => {
     const fallback = fallbackRef.current;
     const location = fallback && target ? wholeUnit(target, fallback)
       : target && locations.current[last ? 'findLast' : 'find'](item => item.unit.id === target.id && item.root.isConnected);
-    if (!location) return null;
-    const text = texts.current.get(location) ?? texts.current.set(location, unitText(location)).get(location)!;
-    return { location, text };
+    return location ? { location, text: cachedUnitText(location) } : null;
   };
   // The document's selection, read again by every command: a key pressed straight after selecting
   // arrives before the `selectionchange` that refreshes `selection`.
@@ -573,8 +584,7 @@ function Review({ product, host, sourceVersion, occurrences, selected, authoriti
   const readSelection = () => {
     const range = liveRange(), fallback = !!(range && !range.collapsed && fallbackRef.current?.contains(range.startContainer));
     const location = !range || range.collapsed ? null : fallback ? unitInfo()?.location : selectedUnit(locations.current, range);
-    const text = location ? texts.current.get(location) ?? texts.current.set(location, unitText(location)).get(location)! : undefined;
-    const span = location && citationSelection(location, text, range);
+    const span = location && citationSelection(location, cachedUnitText(location), range);
     return location && span && span.end > span.start ? { unitId: location.unit.id, ...span } : null;
   };
   const rememberSelection = () => setSelection(readSelection());
@@ -688,7 +698,7 @@ function Review({ product, host, sourceVersion, occurrences, selected, authoriti
       }
     } else documentRef.current?.querySelectorAll<HTMLElement>('.pdf-text-layer').forEach(root =>
       decorate(root, Number(root.closest<HTMLElement>('[data-page-number]')?.dataset.pageNumber)));
-  }, [ready, source, textKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [imported.kind === 'document' && imported.fileType === 'docx' ? ready : 0, source, textKey]); // eslint-disable-line react-hooks/exhaustive-deps
   // An edit marks again only the citations it changed; its bands are drawn with the frame.
   useLayoutEffect(() => {
     const result = remarkDocumentLocations(units, product.state.occurrences, locations.current, marked.current);
@@ -706,8 +716,6 @@ function Review({ product, host, sourceVersion, occurrences, selected, authoriti
   useLayoutEffect(() => {
     // The selection is kept by its own events: reading it here would lay out the page again.
     flushNudge(); activate(); repaint('active');
-    [...listRef.current?.querySelectorAll<HTMLElement>('[role=option]') ?? []].find(row => row.dataset.id === selected?.id)
-      ?.scrollIntoView?.({ block: 'nearest' });
   }, [selected?.id]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     const root = fallbackRef.current;
@@ -733,7 +741,7 @@ function Review({ product, host, sourceVersion, occurrences, selected, authoriti
     return () => document.removeEventListener('selectionchange', rememberSelection);
   }, [unit]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
-    const own = selection?.unitId === selected?.unitId && selection;
+    const own = selection && selected && selection.unitId === selected.unitId ? selection : null;
     onFocusChange?.(selected && !hidden ? { itemId: selected.id, ...(own && { selection: { start: own.start, end: own.end } }) } : undefined);
   }, [selected?.id, selection, onFocusChange, hidden]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => () => { if (painting.current) cancelAnimationFrame(painting.current.frame); flushNudge(); onFocusChange?.(); }, [onFocusChange]);
@@ -768,14 +776,17 @@ function Review({ product, host, sourceVersion, occurrences, selected, authoriti
     if (control && [document.body, control].includes(document.activeElement as HTMLElement) &&
       (!control.isConnected || control.matches(':disabled')))
       reviewRef.current?.focus({ preventScroll: true });
-  });
+  }, [busy, selected?.id, hidden]);
+  const optionEl = (id?: string) => id ? listRef.current?.querySelector<HTMLElement>(`[role=option][data-id="${CSS.escape(id)}"]`) : null;
   useLayoutEffect(() => {
     const list = listRef.current;
     if (hidden || !list) return;
     const prev = list.querySelector<HTMLElement>('[role=option][aria-selected="true"]');
     if (prev && prev.dataset.id !== activeOptionId) { prev.setAttribute('aria-selected', 'false'); prev.tabIndex = -1; }
-    const next = activeOptionId ? list.querySelector<HTMLElement>(`[role=option][data-id="${CSS.escape(activeOptionId)}"]`) : null;
-    if (next && next.getAttribute('aria-selected') !== 'true') { next.setAttribute('aria-selected', 'true'); next.tabIndex = 0; }
+    const next = optionEl(activeOptionId);
+    if (next && next.getAttribute('aria-selected') !== 'true') {
+      next.setAttribute('aria-selected', 'true'); next.tabIndex = 0; next.scrollIntoView?.({ block: 'nearest' });
+    }
   }, [activeOptionId, occurrences, hidden]);
   const findings = useMemo(() => new Set(discrepancies.map(item => item.occurrenceId)), [discrepancies]);
   // An edit shows at once: the drag or nudge it previewed gives way to the citation as edited.
@@ -783,13 +794,11 @@ function Review({ product, host, sourceVersion, occurrences, selected, authoriti
     preview.current = {};
     onAction(action, next => { window.getSelection()?.removeAllRanges(); setSelection(null); then?.(next); });
   };
-  const option = (at: number) => [...listRef.current?.querySelectorAll<HTMLElement>('[role=option]') ?? []]
-    .find(row => row.dataset.id === navigation[at].id);
   const step = (delta: number, focus = false) => {
     const next = Math.min(navigation.length - 1, Math.max(0, delta === Infinity ? navigation.length - 1 : index + delta));
     if (next === index) return;
     choose(navigation[next].id, true);
-    if (focus) option(next)?.focus();
+    if (focus) optionEl(navigation[next].id)?.focus();
   };
   // The reviewer keeps their place: the next citation becomes active where the view already is.
   const remove = () => {
@@ -872,7 +881,7 @@ function Review({ product, host, sourceVersion, occurrences, selected, authoriti
       if (side === 'start') from = edge; else to = edge;
       preview.current = { range: text.range(from, to) }; paint('active');
     };
-    const move = (moved: PointerEvent) => { point = { x: moved.clientX, y: moved.clientY }; raf ||= requestAnimationFrame(follow); };
+    const move = (moved: PointerEvent) => { point = { x: moved.clientX, y: moved.clientY }; if (!raf) raf = requestAnimationFrame(follow); };
     const finish = (commit: boolean) => {
       cancelAnimationFrame(raf); delete root.dataset.dragging;
       root.removeEventListener('pointermove', move); root.removeEventListener('pointerup', up);
@@ -904,6 +913,18 @@ function Review({ product, host, sourceVersion, occurrences, selected, authoriti
     reference: authorityId ? { kind: referenceKind, targetAuthorityId: authorityId } : null });
   const focusReview = () => { if (!reviewRef.current?.contains(document.activeElement)) reviewRef.current?.focus({ preventScroll: true }); };
   const clearHot = () => { hot.current = undefined; documentRef.current?.querySelectorAll('[data-hot]').forEach(band => band.removeAttribute('data-hot')); };
+  const docLive = useRef<DocumentPaneActions>(undefined!);
+  docLive.current = { restoreScroll, decorate, onError: setError, onReady: () => setReady(value => value + 1),
+    onHover: hover, onGrab: grab, onClearHot: clearHot, onFocusReview: focusReview,
+    onRememberSelection: rememberSelection, onReadOnly: readOnly, onChoose: (id) => choose(id, false) };
+  const docActions = useMemo<DocumentPaneActions>(() => ({
+    restoreScroll: () => docLive.current.restoreScroll(), decorate: (root, page) => docLive.current.decorate(root, page),
+    onError: (message) => docLive.current.onError(message), onReady: () => docLive.current.onReady(),
+    onHover: (event) => docLive.current.onHover(event), onGrab: (event) => docLive.current.onGrab(event),
+    onClearHot: () => docLive.current.onClearHot(), onFocusReview: () => docLive.current.onFocusReview(),
+    onRememberSelection: () => docLive.current.onRememberSelection(), onReadOnly: (event) => docLive.current.onReadOnly(event),
+    onChoose: (id) => docLive.current.onChoose(id),
+  }), []);
   return <div ref={reviewRef} className="authorities-review citation-review" tabIndex={-1} onKeyDown={keys}
     onFocus={event => { focused.current = event.target as HTMLElement; }}
     onMouseDown={event => {
@@ -917,13 +938,11 @@ function Review({ product, host, sourceVersion, occurrences, selected, authoriti
     }}>
       {(review || discrepancies.length > 0) && <ReviewFindingsBanner check={check} discrepancies={discrepancies} onReview={onReview} />}
       {!navigation.length && <p className="citation-none">No citations were found. Select one in the brief and choose Add citation.</p>}
-      <Outline product={product} occurrences={occurrences} findings={findings} busy={busy} onRestore={restore} />
+      <Outline units={product.state.units} byId={product.state.occurrences} authorities={product.state.authorities}
+        dismissedOccurrences={product.state.dismissedOccurrences} occurrences={occurrences} findings={findings} labels={labels} busy={busy} onRestore={restore} />
     </div>
     <ReviewDocumentPane documentRef={documentRef} fallbackRef={fallbackRef} source={source} pdf={pdf} error={error}
-      located={located} ready={ready} busy={busy} unit={unit} drawPage={drawPage} restoreScroll={restoreScroll}
-      decorate={decorate} onError={setError} onReady={() => setReady(value => value + 1)} onHover={hover}
-      onGrab={grab} onClearHot={clearHot} onFocusReview={focusReview} onRememberSelection={rememberSelection}
-      onReadOnly={readOnly} onChoose={(id) => choose(id, false)} />
+      located={located} ready={ready} busy={busy} unit={unit} drawPage={drawPage} actions={docActions} />
     <ReviewBottomPanel index={index} total={navigation.length} busy={busy} selected={selected} intent={intent}
       unitText={unit?.text ?? ''} reference={reference} options={options} linked={linked} productState={product.state}
       review={review} finding={finding} canAddPinpoint={!!pinTarget()} pinHint={pinHint()}

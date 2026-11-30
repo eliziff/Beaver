@@ -4,7 +4,19 @@ type Unit = AuthoritiesProduct['state']['units'][number];
 export type CitationSelection = { start: number; end: number };
 export type LocatedUnit = { unit: Unit; root: HTMLElement; start: number; end: number };
 const ignored = 'style,script,del,a.docx-note-label,a.docx-note-ref,[data-citation-ui]';
-const normalized = (value: string) => value.normalize('NFKC').replace(/[\s\u00ad]/gu, '');
+const ASCII_GRAPHICS = /^[\x21-\x7e]*$/;
+const asciiOnly = (value: string) => {
+  for (let i = 0; i < value.length; i++) if (value.charCodeAt(i) > 127) return false;
+  return true;
+};
+const normalized = (value: string) => ASCII_GRAPHICS.test(value) ? value
+  : (asciiOnly(value) ? value : value.normalize('NFKC')).replace(/[\s\u00ad]/gu, '');
+const unitNorms = new WeakMap<Unit, string>();
+const normalizedUnit = (unit: Unit) => {
+  let cached = unitNorms.get(unit);
+  if (cached === undefined) { cached = normalized(unit.text); unitNorms.set(unit, cached); }
+  return cached;
+};
 
 function textNodes(root: Node, body = false): Text[] {
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
@@ -20,6 +32,13 @@ function textNodes(root: Node, body = false): Text[] {
 function textIndex(text: string) {
   let value = '';
   const starts: number[] = [], ends: number[] = [];
+  if (!/[^\x20-\x7e]/u.test(text)) {
+    for (let index = 0; index < text.length; index++) {
+      if (text.charCodeAt(index) === 32) continue;
+      starts.push(index); ends.push(index + 1); value += text[index];
+    }
+    return { value, starts, ends };
+  }
   for (let index = 0; index < text.length;) {
     const char = String.fromCodePoint(text.codePointAt(index)!);
     const part = normalized(char);
@@ -56,7 +75,7 @@ export function locateCitationUnits(root: HTMLElement, units: Unit[], page?: num
       cached = { text: normalized(textNodes(scope, !page && unit.kind === 'body').map(n => n.data).join('')), cursor: 0 };
       caches.set(scope, cached);
     }
-    const value = normalized(unit.text);
+    const value = normalizedUnit(unit);
     if (!value) return [];
     const start = cached.text.indexOf(value, cached.cursor);
     if (start < 0) return [];
@@ -67,7 +86,7 @@ export function locateCitationUnits(root: HTMLElement, units: Unit[], page?: num
 
 /** The marks of one citation (ids are matched exactly, never through a selector). */
 export const marksOf = (root: ParentNode, id: string) =>
-  [...root.querySelectorAll<HTMLElement>('[data-citation-id]')].filter(mark => mark.dataset.citationId === id);
+  [...root.querySelectorAll<HTMLElement>(`[data-citation-id="${CSS.escape(id)}"]`)];
 
 /** Unmarks a root, one unit of it, or only some of that unit's citations. */
 export function clearCitationMarks(root: HTMLElement, unitId?: string, ids?: Set<string>) {
@@ -255,10 +274,12 @@ function ink(target: Range | HTMLElement[]) {
     for (let node: Node | null = root; node; node = walker.nextNode()) if (node instanceof Text)
       pieces.push([node, node === startContainer ? startOffset : 0, node === endContainer ? endOffset : node.length]);
   } else for (const mark of target) for (const node of mark.childNodes) if (node instanceof Text) pieces.push([node, 0, node.length]);
-  return pieces.flatMap(([node, from, to]) => [...node.data.slice(from, to).matchAll(/\S+/gu)].flatMap(word => {
-    probe.setStart(node, from + word.index); probe.setEnd(node, from + word.index + word[0].length);
+  return pieces.flatMap(([node, from, to]) => {
+    const slice = node.data.slice(from, to), start = slice.length - slice.trimStart().length, end = slice.trimEnd().length;
+    if (start >= end) return [];
+    probe.setStart(node, from + start); probe.setEnd(node, from + end);
     return [...probe.getClientRects()];
-  }));
+  });
 }
 const within = (box: Box, x: number, y: number) => y >= box.top && y <= box.bottom && x >= box.left && x <= box.right;
 /** Client coordinates to the scroller's content coordinates. */

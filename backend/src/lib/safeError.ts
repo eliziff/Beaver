@@ -50,8 +50,10 @@ export function safeErrorMessage(
   return redactSensitiveText(message.slice(0, 8_192));
 }
 
+const NODE_ENV = typeof process !== "undefined" ? process.env.NODE_ENV : "production";
+
 export const safePublicErrorMessage = (error: unknown, fallback: string) =>
-  process.env.NODE_ENV === "production" ? fallback : safeErrorMessage(error, fallback);
+  NODE_ENV === "production" ? fallback : safeErrorMessage(error, fallback);
 
 export function safeErrorLog(error: unknown): {
   name: string | null;
@@ -63,7 +65,7 @@ export function safeErrorLog(error: unknown): {
     return {
       name: error.name || null,
       message,
-      stack: process.env.NODE_ENV !== "production" && error.stack
+      stack: NODE_ENV !== "production" && error.stack
         ? redactSensitiveText(error.stack.slice(0, 8_192)) : undefined,
     };
   }

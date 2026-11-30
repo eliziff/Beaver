@@ -6,9 +6,8 @@ import {
   type A2AJViewerPayload,
 } from "./legalSources/a2aj";
 import { journalLegalSourceProvider } from "./legalSources/journal";
-import { createLegalSourceRegistry } from "./legalSources";
-import { hansardLegalSourceProvider } from "./a2ajHansard";
-import { foreignCaseProviders, type RemoteLegalSourceDocument } from "./legalSources/foreign";
+import { legalSourceProviders } from "./legalSourceRegistry";
+import { type RemoteLegalSourceDocument } from "./legalSources/foreign";
 import type { CourtListenerCase } from "mike/shared/engine-types/CourtListenerCase";
 import type { LegalSourceReference } from "./legalSources";
 import {
@@ -86,16 +85,10 @@ async function courtlistenerPdfRendition(found: CourtListenerCase, reference: Le
   }
 }
 
-const providers = createLegalSourceRegistry<unknown>([
-  a2ajLegalSourceProvider, courtlistenerLegalSourceProvider, ...Object.values(foreignCaseProviders),
-  journalLegalSourceProvider, hansardLegalSourceProvider,
-]);
-
-
 export const legalSourceOperations = {
-  ...providers,
+  ...legalSourceProviders,
   async readWithRenditions(request: LegalSourcePassageRequest, userId?: string) {
-    const read = await providers.readPassage(request);
+    const read = await legalSourceProviders.readPassage(request);
     if (read.status !== "found") return read;
     if (!userId) return { ...read, pdfRenditions: [] };
     const remoteSources = new Map<string, { document: RemoteLegalSourceDocument; source: LegalSourceReference }>();

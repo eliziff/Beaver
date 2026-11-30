@@ -144,15 +144,19 @@ export function attachPdfTextSelection(scroller: HTMLElement, enabled: () => boo
         end.style.width = end.style.height = ""; }
         layer.classList.remove("selecting");
     };
-    let previous: Range | null = null;
-    const endSelecting = () => { layers().forEach(reset); previous = null; };
+    let previous: Range | null = null, selecting = false;
+    const endSelecting = () => { if (!selecting) return; selecting = false; layers().forEach(reset); previous = null; };
     const onSelectionChange = () => {
         const selection = document.getSelection();
         if (!selection?.rangeCount || selection.isCollapsed || !scroller.contains(selection.anchorNode)) { endSelecting(); return; }
         const range = selection.getRangeAt(0);
         if (previous?.startContainer.isConnected && range.compareBoundaryPoints(Range.START_TO_START, previous) === 0 &&
         range.compareBoundaryPoints(Range.END_TO_END, previous) === 0) return;
-        layers().forEach((layer) => range.intersectsNode(layer) ? layer.classList.add("selecting") : reset(layer));
+        selecting = false;
+        layers().forEach((layer) => {
+          if (range.intersectsNode(layer)) { layer.classList.add("selecting"); selecting = true; }
+          else reset(layer);
+        });
         const modifyStart = !!previous && (range.compareBoundaryPoints(Range.END_TO_END, previous) === 0 ||
         range.compareBoundaryPoints(Range.START_TO_END, previous) === 0);
         let anchor: Node | null = modifyStart ? range.startContainer : range.endContainer;

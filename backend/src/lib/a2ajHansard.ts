@@ -1,8 +1,7 @@
-import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { sqliteText as string } from "./sqliteSearch";
 import { searchFts5 } from "./searchQuery";
-import { legalProviderDatabase, withSearchReadonlySqlite,
+import { configuredStorePath, withSearchReadonlySqlite,
   withReadonlySqlite } from "./legalDataPath";
 import { isUnitedStatesSearch } from "./legalSources";
 import type { LegalSourceProvider, LegalSourceReference } from "./legalSources";
@@ -35,11 +34,7 @@ export type HansardSearchHit = Omit<HansardIntervention, "text"> & {
   snippet: string | null;
 };
 
-function hansardDatabasePath() {
-  const configured = process.env.MIKE_A2AJ_HANSARD_DB?.trim();
-  return configured ? path.resolve(configured)
-    : legalProviderDatabase("a2aj", "hansard.sqlite");
-}
+const hansardDatabasePath = () => configuredStorePath("MIKE_A2AJ_HANSARD_DB", "a2aj", "hansard.sqlite");
 
 function withDatabase<T>(operation: (database: DatabaseSync) => T): T | null {
   return withReadonlySqlite(hansardDatabasePath(), operation);
