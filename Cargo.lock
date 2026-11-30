@@ -3,33 +3,6 @@
 version = 4
 
 [[package]]
-name = "a2aj-gold"
-version = "0.1.0"
-dependencies = [
- "ego-tree",
- "flate2",
- "hayro",
- "image",
- "legal-citations",
- "legal-citations-data",
- "legal-pdf-gold",
- "legal-pdf-parser",
- "legal-structure",
- "legal-structure-features",
- "legal-structure-stores",
- "lopdf",
- "regex",
- "roxmltree",
- "rusqlite",
- "scraper",
- "serde",
- "serde_json",
- "sha2",
- "syn 3.0.3",
- "unicode-normalization",
-]
-
-[[package]]
 name = "adler2"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -53,14 +26,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c982642fa9e8606056828ee9a8505737230110bb1099153c79efe865c59d12ba"
 dependencies = [
  "memchr",
-]
-
-[[package]]
-name = "alberta-title-summary"
-version = "0.1.0"
-dependencies = [
- "serde_json",
- "sha2",
 ]
 
 [[package]]
