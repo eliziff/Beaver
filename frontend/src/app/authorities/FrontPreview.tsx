@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { getPdfJs, openPdfDocument, PDF_DOCUMENT_OPTIONS } from "@/app/lib/pdfJs";
 import { cn, errorMessage } from "@/app/lib/utils";
-import { canonicalJson } from "../../../../shared/canonical-json.mjs";
+import { same } from "../../../../shared/authorities-draft.mjs";
 import type { AuthoritiesHost } from "./host";
 import type { AuthoritiesAction, AuthoritiesCover, AuthoritiesDraft, AuthoritiesProduct, AuthoritiesProfileId } from "./types";
 import previewState from "./previewBook.json";
@@ -29,7 +29,7 @@ export function previewActions(state: AuthoritiesProduct["state"], profileId: Au
   const saved = savedCover(cover);
   return [...profileId === state.settings.profileId ? [] : [{ type: "set-profile", profileId } as const],
     { type: "set-settings", settings: chosen },
-    ...canonicalJson(saved) === canonicalJson(state.cover) ? [] : [{ type: "set-cover", cover: saved } as const]];
+    ...same(saved, state.cover) ? [] : [{ type: "set-cover", cover: saved } as const]];
 }
 
 /** The front drawings the runtime made, by what they were drawn from, so a step opened again has its

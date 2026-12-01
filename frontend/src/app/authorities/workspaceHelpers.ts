@@ -1,5 +1,5 @@
 import { canonicalJson } from "../../../../shared/canonical-json.mjs";
-import { applyPureAuthoritiesAction } from "../../../../shared/authorities-draft.mjs";
+import { applyPureAuthoritiesAction, same } from "../../../../shared/authorities-draft.mjs";
 import { authorityCitation as citationOf, authorityCitations as citationsOf, authorityProcedure } from "../../../../shared/authorities-order.mjs";
 import { attachedAuthoritySources, authoritiesInputPlan, authorityPdfRequired, authoritySourceRequirement,
   bilingualEnactmentRequired } from "../../../../shared/authorities-sources.mjs";
@@ -106,7 +106,7 @@ export function changedSettings(
   return Object.fromEntries(
     Object.entries(patch).filter(([key, value]) =>
       value !== undefined && !(key in locked) &&
-      canonicalJson(state.settings[key as keyof AuthoritiesBuildSettings]) !== canonicalJson(value)),
+      !same(state.settings[key as keyof AuthoritiesBuildSettings], value)),
   );
 }
 

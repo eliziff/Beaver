@@ -12,7 +12,7 @@ import { FileInputButton } from "./FileInputButton";
 import { AUTHORITIES_PROFILES, authoritiesProfile } from "./profiles";
 import type { AuthoritiesFile, AuthoritiesHost } from "./host";
 import { applyCourtProfile } from "../../../../shared/authorities-cover.mjs";
-import { canonicalJson } from "../../../../shared/canonical-json.mjs";
+import { same } from "../../../../shared/authorities-draft.mjs";
 import { excerptContext, federalPaperBook, STATUTE_EXCERPT_PAGES } from "../../../../shared/authorities-sources.mjs";
 import type { AuthoritiesAction, AuthoritiesBuildSettings, AuthoritiesCover, AuthoritiesProduct,
   AuthoritiesProfileId } from "./types";
@@ -45,7 +45,7 @@ const COURT_WORDS: Partial<Record<keyof Settings, [string, (value: never) => str
 };
 function courtChange(before: AuthoritiesProduct["state"], after: AuthoritiesProduct["state"]) {
   const changes = (Object.keys(COURT_WORDS) as Array<keyof Settings>).flatMap((key) => {
-    if (canonicalJson(before.settings[key]) === canonicalJson(after.settings[key])) return [];
+    if (same(before.settings[key], after.settings[key])) return [];
     const [name, read] = COURT_WORDS[key]!;
     return [`${name}: ${read(after.settings[key] as never)}`];
   });
@@ -434,7 +434,7 @@ export function frontActions(state: AuthoritiesProduct["state"], cover: Authorit
   const changed = changedSettings(state, settings);
   const saved = savedCover(cover);
   return [...Object.keys(changed).length ? [{ type: "set-settings", settings: changed } as const] : [],
-    ...canonicalJson(saved) !== canonicalJson(state.cover)
+    ...!same(saved, state.cover)
       ? [{ type: "set-cover", cover: saved } as const] : []];
 }
 

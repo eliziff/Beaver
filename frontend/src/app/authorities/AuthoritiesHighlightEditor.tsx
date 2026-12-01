@@ -389,7 +389,7 @@ function AuthoritiesHighlightEditor({ product, choices: initialChoices, host, oc
   const [drawn, setDrawn] = useState<ReadonlySet<string>>(new Set());
   const [last, setLast] = useState(role);
   const shown = drawn.has(role) || error || !pdfs[last] ? role : last, shownRecognition = ocr.tracked[shown];
-  useEffect(() => { if (shown === role && last !== role) setLast(role); }, [shown, role, last]);
+  if (shown === role && last !== role) setLast(role);
   const nearKey = `${role}\0${neighbour(1).bindingRole}\0${neighbour(-1).bindingRole}`;
   const keptRaw = `${shown}\0${nearKey}`;
   const kept = useMemo(() => [...new Set(keptRaw.split('\0'))], [keptRaw]);
@@ -545,11 +545,9 @@ function AuthoritiesHighlightEditor({ product, choices: initialChoices, host, oc
     const frame = requestAnimationFrame(() => { timer = window.setTimeout(() => autosave(), 80); });
     return () => { cancelAnimationFrame(frame); clearTimeout(timer); };
   }, [dirty, documents, saving, loading, error]);
-  const docsRef = useRef(documents);
-  useEffect(() => { docsRef.current = documents; });
   const onDrawn = useCallback((key: string) => setDrawn(values => values.has(key) ? values : new Set(values).add(key)), []);
   const handleCreate = useCallback((key: string, fragments: Fragments, text: string) => {
-    const currentDoc = docsRef.current[key];
+    const currentDoc = documents[key];
     const merged = mergeHighlight(currentDoc ? currentDoc.history[currentDoc.position] : [], fragments, text);
     if (merged.next && currentDoc) {
       setDocuments(values => {
@@ -560,7 +558,7 @@ function AuthoritiesHighlightEditor({ product, choices: initialChoices, host, oc
       });
     }
     setSelectedId(merged.select);
-  }, []);
+  }, [documents]);
   const handleTool = useCallback((value: AnnotationTool) => {
     if (value === 'highlight' && !disabled) {
       const taken = takePdfSelection(pdfsRef.current?.querySelector(':scope > .z-10') ?? pdfsRef.current);

@@ -10,13 +10,11 @@ const read = (rel) => readFileSync(path.join(root, rel), "utf8");
 // and any cleanup ratchets the budget down.
 const serializationBudget = new Map([
   ["AuthoritiesWorkspace.tsx", 1], // localStorage.setItem(PREFERENCES, ...) only
-  ["BookFront.tsx", 4],
-  ["CitationReview.tsx", 2],
-  ["FrontPreview.tsx", 3],
+  ["FrontPreview.tsx", 1],
   ["runtimeClient.ts", 2], // HTTP FormData / JSON request body boundary
   ["sourceOcr.tsx", 1],
   ["standaloneHost.ts", 1],
-  ["workspaceHelpers.ts", 5],
+  ["workspaceHelpers.ts", 3],
 ]);
 
 const uiDir = path.join(root, "frontend/src/app/authorities");
@@ -80,20 +78,44 @@ assert.doesNotMatch(
   "AuthoritiesHelper/modern/html/page-bridge.mjs must start mainRuntime directly after parse instead of via requestIdleCallback",
 );
 
-// 5. Ratchet useEffect proliferation in AuthoritiesWorkspace.tsx.
+// 5. Ratchet useEffect proliferation and forbid unguarded per-render effects.
 const workspace = read("frontend/src/app/authorities/AuthoritiesWorkspace.tsx");
 const workspaceEffects = workspace.match(/\buseEffect\s*\(/gu) ?? [];
 assert.ok(
-  workspaceEffects.length <= 18,
-  `AuthoritiesWorkspace.tsx has ${workspaceEffects.length} useEffect() calls (cap is 18); derive state or handle in events instead of adding effects.`,
+  workspaceEffects.length <= 17,
+  `AuthoritiesWorkspace.tsx has ${workspaceEffects.length} useEffect() calls (cap is 17); derive state or handle in events instead of adding effects.`,
 );
 
-// 6. Keep structural equality in shared/authorities-draft.mjs off JSON.stringify.
+const highlightEditor = read("frontend/src/app/authorities/AuthoritiesHighlightEditor.tsx");
+const highlightEffects = highlightEditor.match(/\buseEffect\s*\(/gu) ?? [];
+assert.ok(
+  highlightEffects.length <= 8,
+  `AuthoritiesHighlightEditor.tsx has ${highlightEffects.length} useEffect() calls (cap is 8); avoid render-mirroring effects.`,
+);
+assert.doesNotMatch(
+  highlightEditor,
+  /\buseEffect\s*\([^)]*\)\s*;/u,
+  "AuthoritiesHighlightEditor.tsx must not contain unguarded per-render useEffect() without a dependency array",
+);
+
+// 6. Keep structural equality and SHA-256 deduplicated in shared/.
 const sharedDraft = read("shared/authorities-draft.mjs");
 assert.doesNotMatch(
   sharedDraft,
   /\bsame\s*=\s*[^\n]*JSON\.stringify/u,
   "shared/authorities-draft.mjs must not define same() via JSON.stringify",
+);
+assert.doesNotMatch(
+  sharedDraft,
+  /0x428a2f98/u,
+  "shared/authorities-draft.mjs must reuse shared/sha256.mjs instead of duplicating SHA-256 constants",
+);
+
+const sharedCover = read("shared/authorities-cover.mjs");
+assert.doesNotMatch(
+  sharedCover,
+  /JSON\.stringify\s*\(/u,
+  "shared/authorities-cover.mjs must use same() instead of JSON.stringify()",
 );
 
 console.log("check-authorities-patterns: OK");
