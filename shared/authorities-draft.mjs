@@ -109,11 +109,15 @@ function groupUnits(draft) {
   });
 }
 
-/** The CanLII page of an authority's decision in language (English by default): the first its citations name, as the
+/** Turns a CanLII case document HTML link into its PDF link; leaves everything else unchanged. */
+export const canliiCasePdfUrl = (url) => url == null ? null
+  : url.replace(/^(https:\/\/www\.canlii\.org\/(?:en|fr)\/(?:[A-Za-z0-9-]+\/){1,2}doc\/\d{4}\/([a-z0-9-]+)\/\2)\.html$/u, "$1.pdf");
+
+/** The CanLII PDF of an authority's decision in language (English by default): the first its citations name, as the
  *  import read them, else its source's. */
-export const canliiCasePage = (authority, language = "en") =>
+export const canliiCasePage = (authority, language = "en") => canliiCasePdfUrl(
   authority.canlii?.find((page) => !page.legislation && page[language === "fr" ? "fr" : "en"])?.[language === "fr" ? "fr" : "en"]
-    ?? authority.sourceIdentity?.canliiUrl ?? null;
+    ?? authority.sourceIdentity?.canliiUrl ?? null);
 
 /** Keeps a citation marked "Not a citation", and the authority it cited, for restoring. */
 export const dismiss = (draft, item) => {

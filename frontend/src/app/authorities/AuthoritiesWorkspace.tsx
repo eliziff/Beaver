@@ -139,13 +139,15 @@ const WorkspaceContext = createContext<WorkspaceModel | null>(null);
 const useWorkspace = () => useContext(WorkspaceContext)!;
 
 function StepActionBar({ statusLine, stepNext }: { statusLine: ReactNode; stepNext?: () => void }) {
-  const { host, importedRole, importedIssue, briefMoved, busy, gather, work, stepOperation, stepError } = useWorkspace();
+  const { host, stage, importedRole, importedIssue, briefMoved, busy, gather, work, stepOperation, stepError } = useWorkspace();
+  const liveLabel = (work.kind === "searching" && work.note) || stepOperation
+    || (stage === "sources" && gather.finding ? gather.gathering.note || "Finding source PDFs" : "");
   return <>{statusLine}
     {importedRole && host.relinkSource && (relinkable(importedIssue) || briefMoved) && <Button type="button"
       variant="outline" className="h-9 border-gray-400" disabled={busy}
       onClick={() => gather.relinkSource(importedRole)}><FilePlus2 />
       {briefMoved ? "Reconnect" : "Allow file access"}</Button>}
-    <StepProgress label={(work.kind === "searching" && work.note) || stepOperation} error={stepError} className="min-w-0" />
+    <StepProgress label={liveLabel} error={stepError} className="min-w-0" />
     <Button className={cn("h-9", !stepNext && "invisible")} aria-hidden={!stepNext || undefined}
       tabIndex={stepNext ? undefined : -1} disabled={busy || !stepNext}
       onClick={stepNext}>Next<ChevronRight /></Button></>;
@@ -890,7 +892,7 @@ function useWorkspaceDraftOps({ host, projectId, draftRef, openingRequestRef, sa
   async function run<T>(operationFn: () => Promise<T>, done: (value: T) => void,
     success = "", started = working("Updating authorities")) {
     if (latestWork.current.kind !== "idle") return;
-    setWork(started); setFailure(undefined);
+    setWork(started); setFailure(undefined); setMessage("");
     await operationFn().then((value) => { setMessage(success); done(value); }, (caught) => {
       if (isAbortError(caught))
         setMessage(started.kind === "searching" ? "Search cancelled" : "Build cancelled");
@@ -900,8 +902,8 @@ function useWorkspaceDraftOps({ host, projectId, draftRef, openingRequestRef, sa
   }
   function doing<T>(label: string, task: () => Promise<T>) {
     setHeld((current) => ({ ...current, doing: label }));
-    const clear = () => setHeld((current) => ({ ...current, doing: "" }));
-    return task().then((value) => { clear(); return value; }, (caught) => { clear(); return Promise.reject(caught); });
+    const clear = () => setHeld((current) => (current.doing === label ? { ...current, doing: "" } : current));
+    return Promise.resolve().then(task).then((value) => { clear(); return value; }, (caught) => { clear(); return Promise.reject(caught); });
   }
   return { adopt, adoptSourceWrite, load, newDraft, run, doing };
 }

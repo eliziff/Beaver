@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { attachAuthoritySource, authoritiesInputPlan,
   type AttachedAuthoritySource, type AuthoritySourceDecision } from "mike/shared/authorities-sources.mjs";
+import { canliiCasePage, canliiCasePdfUrl, createAuthoritiesDraft } from "mike/shared/authorities-draft.mjs";
+import { canliiHandoffs, lookUpAuthorities } from "./authoritiesSources";
 
 const source = (role: string, language: AttachedAuthoritySource["language"] = "en") => ({
   bindingRole: role, filename: `${role}.pdf`, sourceSha256: "a".repeat(64), sourceUrl: null,
@@ -69,5 +71,89 @@ describe("shared Authorities input planning", () => {
     const plan = authoritiesInputPlan(state);
     expect([...plan.byteRoles]).toEqual(["en", "fr", "cover"]);
     expect(plan.authoritySources).toHaveLength(3);
+  });
+});
+
+describe("Authorities CanLII PDF links", () => {
+  it("always emits .pdf for EN/FR CanLII case pages and never .html while leaving legislation and other hosts untouched", () => {
+    const enCase = "https://www.canlii.org/en/ca/scc/doc/2014/2014scc71/2014scc71.html";
+    const frCase = "https://www.canlii.org/fr/ca/csc/doc/2014/2014csc71/2014csc71.html";
+    const canliiLaw = "https://www.canlii.org/en/ca/laws/stat/rsc-1985-c-c-46/latest/rsc-1985-c-c-46.html";
+    const bailii = "https://www.bailii.org/uk/cases/UKSC/2014/1.html";
+
+    expect(canliiCasePdfUrl(enCase)).toBe("https://www.canlii.org/en/ca/scc/doc/2014/2014scc71/2014scc71.pdf");
+    expect(canliiCasePdfUrl(frCase)).toBe("https://www.canlii.org/fr/ca/csc/doc/2014/2014csc71/2014csc71.pdf");
+    expect(canliiCasePdfUrl(canliiLaw)).toBe(canliiLaw);
+    expect(canliiCasePdfUrl(bailii)).toBe(bailii);
+
+    const auth = {
+      canlii: [{ en: enCase, fr: frCase, legislation: false }],
+      sourceIdentity: null,
+    };
+    expect(canliiCasePage(auth, "en")).toBe("https://www.canlii.org/en/ca/scc/doc/2014/2014scc71/2014scc71.pdf");
+    expect(canliiCasePage(auth, "fr")).toBe("https://www.canlii.org/fr/ca/csc/doc/2014/2014csc71/2014csc71.pdf");
+    expect(canliiCasePage({ canlii: [], sourceIdentity: { canliiUrl: enCase } })).toBe(
+      "https://www.canlii.org/en/ca/scc/doc/2014/2014scc71/2014scc71.pdf",
+    );
+  });
+
+  it("produces .pdf pending-canlii handoffs even when source.canliiUrl is .html", () => {
+    const initial = createAuthoritiesDraft({ kind: "manual" });
+    const id = "3:neutral:2014:scc:71";
+    initial.authorityOrder.push(id);
+    initial.authorities[id] = {
+      id,
+      key: id,
+      kind: "case",
+      citation: "Bhasin v Hrynew, 2014 SCC 71",
+      name: "Bhasin v Hrynew",
+      displayName: null,
+      excluded: false,
+      evidenceIds: [],
+      locators: [],
+      canlii: [{ en: "https://www.canlii.org/en/ca/scc/doc/2014/2014scc71/2014scc71.html", legislation: false }],
+      sourceIdentity: {
+        provider: "a2aj",
+        stableSourceId: "a2aj:2014scc71",
+        sourceSha256: "b".repeat(64),
+        version: null,
+        externalUrl: null,
+        canliiUrl: "https://www.canlii.org/en/ca/scc/doc/2014/2014scc71/2014scc71.html",
+      },
+      source: { kind: "unresolved" },
+      userAdded: false,
+    };
+    const lookups: Awaited<ReturnType<typeof lookUpAuthorities>> = {
+      editor: {
+        draft: initial,
+        apply(action) {
+          if (action.type === "begin-canlii-handoff") {
+            initial.authorities[action.authorityId].source = {
+              kind: "pending-canlii",
+              authorityKey: initial.authorities[action.authorityId].key,
+              pageUrl: action.pageUrl,
+            };
+          }
+        },
+        result: () => initial,
+        taken: () => [],
+      },
+      draft: initial,
+      retrying: undefined,
+      resolvedSources: new Map([[
+        "a2aj:2014scc71",
+        {
+          provider: "a2aj",
+          canliiUrl: "https://www.canlii.org/en/ca/scc/doc/2014/2014scc71/2014scc71.html",
+          language: "en" as const,
+        } as unknown as NonNullable<Awaited<ReturnType<typeof lookUpAuthorities>>["resolvedSources"] extends Map<string, infer V> ? V : never>,
+      ]]),
+    };
+    canliiHandoffs(lookups, new Set());
+    expect(initial.authorities[id].source).toEqual({
+      kind: "pending-canlii",
+      authorityKey: id,
+      pageUrl: "https://www.canlii.org/en/ca/scc/doc/2014/2014scc71/2014scc71.pdf",
+    });
   });
 });
