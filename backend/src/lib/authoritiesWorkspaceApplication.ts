@@ -344,15 +344,15 @@ export function createAuthoritiesWorkspaceApplication(
      *  nothing is saved here; its PDFs are kept in Library as they arrive. */
     async prepareSources(scope: ApplicationScope, id: string,
       signal?: AbortSignal, onlyAuthorityId?: string, progress?: Progress,
-      step?: (value: { actions: AuthoritiesAction[]; found?: boolean }) => void) {
+      step?: (value: { actions: AuthoritiesAction[] }) => void) {
       const { product, draft } = await open(scope, id);
       const followed = onlyAuthorityId ? draft : await followLatestBindings(scope, draft, signal);
       if (followed !== draft) await save(scope, product, followed);
-      const persistStep = step ?? (async ({ actions }: { actions: AuthoritiesAction[]; found?: boolean }) => {
+      const persistStep = step ?? (async ({ actions }: { actions: AuthoritiesAction[] }) => {
         if (actions.length) await applyGathered(scope, id, actions);
       });
       await gatherAuthoritySources(followed, { progress, signal,
-        report: (actions) => persistStep({ actions }), found: () => { void persistStep({ actions: [], found: true }); },
+        report: (actions) => persistStep({ actions }),
         resolve: (draft, report) => resolveAuthoritiesSources(draft, sources, signal, onlyAuthorityId, progress,
           false, "resolve", report),
         keep: ({ filename, bytes }) => keepInLibrary(scope, { filename, fileType: "pdf", bytes: Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength) }, product.projectId) });

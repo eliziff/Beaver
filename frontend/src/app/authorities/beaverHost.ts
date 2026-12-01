@@ -114,7 +114,7 @@ export const beaverAuthoritiesHost: AuthoritiesHost = {
   async prepareSources(id, options = {}) {
     const saves = gatheredSaves((actions) => changes(id, () => applyGatheredAuthorities(id, actions)), options);
     await gatherAuthoritiesSources(id, options.signal, options.authorityId, options.progress,
-      (step) => saves.step(step.actions, step.found));
+      (step) => saves.step(step.actions));
     await saves.done();
     return changes(id, () => getWorkProduct(id));
   },

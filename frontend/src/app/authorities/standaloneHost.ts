@@ -29,6 +29,12 @@ declare global {
   var AUTHORITIES_PDF_TEXT: { read: (hash: string, pages?: number[]) => Promise<PdfRecognizedText> } | undefined;
 }
 
+function keepBounded<K, V>(map: Map<K, V>, key: K, value: V, max = 4) {
+  map.delete(key);
+  map.set(key, value);
+  if (map.size > max) map.delete(map.keys().next().value!);
+}
+
 const recognizedPages = new Map<string, Map<number, PdfRecognizedText["pages"][number]>>();
 // The runtime recognizes one pass at a time; a pass waits here, not in an upload slot.
 const oneRecognitionPass = oneAtATime();
@@ -66,8 +72,8 @@ async function prepareSourceText(product: AuthoritiesProduct, role: string, file
       const resultPages = (response.data as PdfRecognizedText).pages;
       for (const page of resultPages) seen.add(page.number);
       if (!globalThis.AUTHORITIES_PDF_TEXT?.read) {
-        let kept = recognizedPages.get(hash);
-        if (!kept) recognizedPages.set(hash, kept = new Map());
+        const kept = recognizedPages.get(hash) ?? new Map<number, PdfRecognizedText["pages"][number]>();
+        keepBounded(recognizedPages, hash, kept);
         for (const page of resultPages) kept.set(page.number, page);
       }
       completed(count());
@@ -120,7 +126,7 @@ const savedProducts = new Map<string, AuthoritiesProduct>();
 function remember(product: AuthoritiesProduct): AuthoritiesProduct {
   const state = supportedDraft(product.state);
   const next = state === product.state ? product : { ...product, state };
-  savedProducts.set(next.id, next);
+  keepBounded(savedProducts, next.id, next);
   return next;
 }
 async function stored(id: string): Promise<AuthoritiesProduct> {
@@ -222,7 +228,7 @@ async function gather(id: string, options: GatheringOptions, keptOnly = false) {
         const pdf = step.attachment;
         if (pdf && (await retainStandaloneFile(toFile(pdf.bytes, pdf.filename))).lastSeen.sha256 !== pdf.sourceSha256)
           throw new Error(`The downloaded bytes do not match ${pdf.filename}.`);
-        saves.step(step.actions, step.found);
+        saves.step(step.actions);
       });
     },
   });
@@ -342,7 +348,7 @@ function excerptPages(product: AuthoritiesProduct) {
     }
     return pages;
   })();
-  excerptCounts.set(product.id, { key, counted });
+  keepBounded(excerptCounts, product.id, { key, counted });
   // A count that failed is asked for again with the next preview.
   counted.catch(() => { if (excerptCounts.get(product.id)?.counted === counted) excerptCounts.delete(product.id); });
   return counted;

@@ -30,7 +30,6 @@ export function createAuthoritiesBookOperations(options: OperationsOptions = {})
       const onlyAuthorityId = input?.authorityId === undefined ? undefined : text(input.authorityId, 200);
       await gatherAuthoritySources(draft(input?.draft), { progress, signal,
         report: (actions, attachment) => sourceProgress({ actions, attachment }),
-        found: () => sourceProgress({ actions: [], found: true }),
         resolve: (state, report) => resolveAuthoritiesSources(state, { ...services, render: (source) => structureNative().renderSourcePdf(source) },
           signal, onlyAuthorityId, progress, input?.keptOnly === true, citedCases, report),
         keep: async ({ filename, bytes, sourceSha256 }) => keptByPage(filename, bytes, sourceSha256, `stored:${sourceSha256}`) });

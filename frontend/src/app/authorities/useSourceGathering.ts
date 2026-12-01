@@ -12,7 +12,7 @@ import {
 
 /** A draft's sources, gathered as its citations are read: its rows look for PDFs until every source is found, and its
  *  quotation check and Sources' help wait for the gathering to end. `inputs`: what was gathered for (sourcesInputs). */
-export type Gathering = { id: string; inputs: string; phase: "running" | "found" | "done" | "failed"; note?: string };
+export type Gathering = { id: string; inputs: string; phase: "running" | "done" | "failed"; note?: string };
 const NOT_GATHERING: Gathering = { id: "", inputs: "", phase: "done" };
 
 export type GatherWork = { kind: "idle" } | { kind: "working"; label: string; movingTo?: Step } |
@@ -38,9 +38,8 @@ export function useSourceGathering({
   setSourceIssueState: Dispatch<SetStateAction<{ draftId: string; sourceKey: string; issues: Record<string, AuthoritiesSourceIssue> }>>;
 }) {
   const draftId = draft?.id;
-  // Gatherings run one at a time; what waits on one (a build, Sources) waits only until its sources are found, not
-  // for the page numbers read after.
-  const gatherQueue = useRef(Promise.resolve()), sourcesFound = useRef(Promise.resolve());
+  // Gatherings run one at a time while sources are resolved in the background.
+  const gatherQueue = useRef(Promise.resolve());
   const [gathering, setGathering, latestGathering] = useMachine(toValue<Gathering>, NOT_GATHERING);
   const finding = gathering.id === draftId && gathering.phase === "running";
   const gathered = gathering.id === draftId && (gathering.phase === "done" || gathering.phase === "failed");
@@ -48,16 +47,15 @@ export function useSourceGathering({
   const noteSources = useCallback((note: string) => {
     sourcesNote.current = note;
     const active = latestGathering.current;
-    if (active.phase === "running" || active.phase === "found") setGathering({ ...active, note });
+    if (active.phase === "running") setGathering({ ...active, note });
     const now = latestWork.current;
     if (now.kind === "searching") setWork({ ...now, note });
   }, [latestGathering, latestWork, setGathering, setWork]);
 
-  /** The PDFs a draft cites are gathered as soon as its citations are known, not on request; `found` once every
-   *  source is found or not. */
-  const gatherSources = useEffectEvent(async (found: () => void) => {
+  /** The PDFs a draft cites are gathered as soon as its citations are known, not on request. */
+  const gatherSources = useEffectEvent(async () => {
     const current = draftRef.current;
-    if (!current || current.state.import.kind !== "document") return found();
+    if (!current || current.state.import.kind !== "document") return;
     let mine: Gathering = { id: current.id, inputs: sourcesInputs(current), phase: "running" };
     const move = (phase: Gathering["phase"], inputs = mine.inputs) => {
       if (latestGathering.current === mine)
@@ -65,18 +63,13 @@ export function useSourceGathering({
     };
     setGathering(mine);
     try {
-      const next = await host.prepareSources(current.id, {
-        progress: noteSources, saved: adopt,
-        found: () => { sourcesNote.current = ""; move("found"); found(); },
-      });
+      const next = await host.prepareSources(current.id, { progress: noteSources, saved: adopt });
       adopt(next);
-      sourcesNote.current = "";
       move("done", sourcesInputs(next));
     } catch (caught) {
-      sourcesNote.current = "";
       move("failed");
       setFailure({ text: `The sources could not be looked up. ${errorText(caught)}` });
-    } finally { sourcesNote.current = ""; found(); }
+    } finally { sourcesNote.current = ""; }
   });
 
   const gatheredId = useRef("");
@@ -86,16 +79,14 @@ export function useSourceGathering({
     if (app || !settled || !current || current.id !== draftId || current.state.stage !== "citations" ||
         current.state.import.kind !== "document" || draftId === gatheredId.current) return;
     gatheredId.current = draftId ?? "";
-    let found = () => {};
-    sourcesFound.current = new Promise((resolve) => { found = resolve; });
-    gatherQueue.current = gatherQueue.current.then(() => gatherSources(found));
+    gatherQueue.current = gatherQueue.current.then(() => gatherSources());
   }, [app, settled, draftId, draft?.state.stage, draftRef]);
 
   function findSources() {
     if (!draftRef.current) return;
     // Sources still being gathered in the background: Sources opens now, and they arrive in it.
     const background = latestGathering.current;
-    if ((background.phase === "running" || background.phase === "found") && background.id === draftRef.current.id) {
+    if (background.phase === "running" && background.id === draftRef.current.id) {
       const id = draftRef.current.id;
       void run(() => host.act(id, { type: "set-stage", stage: "sources" }),
         adopt, "", { kind: "working", label: "Opening Sources", movingTo: "sources" });
@@ -104,7 +95,7 @@ export function useSourceGathering({
     const request = new AbortController();
     let unavailable = "";
     void run(async () => {
-      await sourcesFound.current;
+      await gatherQueue.current;
       const id = draftRef.current?.id;
       if (!id) throw new Error("Open a draft first.");
       // A legal-source service that is down or limiting requests leaves the sources to add by
@@ -329,7 +320,7 @@ export function useSourceGathering({
   };
 
   return {
-    gathering, finding, gathered, sourcesFound, findSources, retryPublisherSource,
+    gathering, finding, gathered, gatherQueue, findSources, retryPublisherSource,
     appendManual, attach, attachBookFiles, writeBookFile, relinkAdopted, relinkSource,
     watchedFolder, explaining, closeExplainer, changeSources, watchFolder,
     folderAccess: folderAccess && {

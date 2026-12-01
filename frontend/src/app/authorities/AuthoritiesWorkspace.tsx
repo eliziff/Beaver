@@ -568,7 +568,7 @@ function useImportAndBuild({ host, app, projectId, preferences, setPreferences, 
     if (!given && !draftRef.current) return;
     const request = new AbortController();
     void run(async () => {
-      await gather.sourcesFound.current;
+      await gather.gatherQueue.current;
       const current = given ?? draftRef.current;
       if (!current) return null;
       const inspection = await host.inspectDraft(current);
