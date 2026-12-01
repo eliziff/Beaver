@@ -307,17 +307,13 @@ function useWorkspaceLifecycle({ host, draft, draftRef, preview, busy, projectId
   }, [projectId, host, setDrafts, setDraftsLoading, setFailure]);
 
   useEffect(() => {
-    if (!initialNewDraft) return;
-    newDraft(); setRestoredScope(projectId ?? "local"); onInitialConsumed?.();
-  }, [initialNewDraft, newDraft, projectId, setRestoredScope, onInitialConsumed]);
-
-  useEffect(() => {
     const scope = projectId ?? "local";
+    if (initialNewDraft) { newDraft(); setRestoredScope(scope); onInitialConsumed?.(); return; }
     if (restoredScope === scope || draftRef.current) return;
     const id = requested ? "" : localStorage.getItem(lastDraftKey(projectId, host.mode));
     if (!id) { setRestoredScope(scope); return; }
     void load(id, false, true).finally(() => setRestoredScope(scope));
-  }, [projectId, requested, restoredScope, load, host.mode, draftRef, setRestoredScope]);
+  }, [initialNewDraft, newDraft, onInitialConsumed, projectId, requested, restoredScope, load, host.mode, draftRef, setRestoredScope]);
 
   const syncRequested = useEffectEvent((id: string) => {
     if (id === (draftRef.current?.id ?? "")) return;
@@ -675,16 +671,6 @@ function workspaceStepMeta(app: AuthoritiesApp | undefined, draft: AuthoritiesPr
   const stepNext = app?.embedded ? app.embedded.onNext : reviewing ? () => reached === "citations" || !!preview ? gather.findSources() : viewStep("sources")
     : stage === "sources" ? () => advance(app ? "build" : "highlights") : stage === "highlights" ? () => advance("build") : undefined;
   return { steps, stepNext, citationsVisible: reviewing && !findingId && tab !== "drafts", stepping: !!draft && tab !== "drafts" };
-}
-
-function useWorkspaceSideEffects(draft: AuthoritiesProduct | undefined, busy: boolean,
-  fixed: AuthoritiesApp["sourceSettings"], selectedId: string | undefined,
-  onFocusChange: WorkspaceProps["onFocusChange"], act: ActionHandler) {
-  useEffect(() => { if (!selectedId) onFocusChange?.(); }, [selectedId, onFocusChange]);
-  useEffect(() => {
-    if (draft && fixed && !busy && Object.entries(fixed).some(([key, value]) =>
-      draft.state.settings[key as keyof typeof fixed] !== value)) act({ type: "set-settings", settings: fixed });
-  }, [draft?.id, draft?.state.settings.sourceMode, draft?.state.settings.scannedPdfPolicy, busy, fixed]); // eslint-disable-line react-hooks/exhaustive-deps
 }
 
 function useWorkspaceActions({ host, draftRef, modeDrafts, dialog, inspectionRequest,
@@ -1074,7 +1060,12 @@ function useAuthoritiesModel({ host, headerActions, onDraftChange, initialDraftI
   );
   const [reviewed, setReviewed] = useState("");
   if (reviewing && draft && reviewed !== draft.id) setReviewed(draft.id);
-  useWorkspaceSideEffects(draft, busy, app?.sourceSettings, selected?.id, onFocusChange, act);
+  const fixedSettings = app?.sourceSettings;
+  useEffect(() => { if (!selected?.id) onFocusChange?.(); }, [selected?.id, onFocusChange]);
+  useEffect(() => {
+    if (draft && fixedSettings && !busy && Object.entries(fixedSettings).some(([key, value]) =>
+      draft.state.settings[key as keyof typeof fixedSettings] !== value)) act({ type: "set-settings", settings: fixedSettings });
+  }, [draft?.id, draft?.state.settings.sourceMode, draft?.state.settings.scannedPdfPolicy, busy, fixedSettings]); // eslint-disable-line react-hooks/exhaustive-deps
   const citationsCheck = reviewStatusOf(!!(currentReview || reviewError), reviewKey, !!app, gather.gathered, gather.gathering.phase);
 
   return {

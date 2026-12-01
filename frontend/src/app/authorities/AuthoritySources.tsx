@@ -242,7 +242,8 @@ function rowMark(authority: AuthorityIdentity, sources: AttachedAuthoritySource[
   sourceIssues: Record<string, AuthoritiesSourceIssue>, publisherUrl: string | undefined, publisher: string | undefined,
   missing: boolean, loaded: boolean, finding: boolean, fromText: boolean, needsPdf: boolean): RowMark {
   const lookup = !sources.length ? authority.sourceLookupFailure : undefined;
-  const looking = finding && missing && !issue && !lookup && !publisherUrl && authority.source.kind !== "pending-canlii";
+  const looking = finding && missing && (authority.kind === "case" || authority.kind === "legislation") &&
+    !issue && !lookup && !publisherUrl && authority.source.kind !== "pending-canlii";
   if (looking) return { Icon: Loader2, tone: "animate-spin text-gray-500 motion-reduce:animate-none", label: "Looking for a PDF" };
   if (missing) return {
     Icon: issue ? LockKeyhole : lookup || publisherUrl || authority.source.kind === "pending-canlii" ? CircleAlert : FileX2,

@@ -88,23 +88,20 @@ const pageMarkedWarning = (labels: string[]) => labels.length
  */
 async function prepareAgain(product: AuthoritiesProduct, sources: Choice[], host: AuthoritiesHost,
   report: (done: number) => void) {
-  const entries: Array<Entry | undefined> = [], failed: string[] = [];
-  let next = 0, done = 0;
-  await Promise.all(Array.from({ length: Math.min(3, sources.length) }, async () => {
-    for (let index = next++; index < sources.length; index = next++) {
-      const source = sources[index];
-      try {
-        if (!host.readSource || !host.prepareAnnotations) throw new Error('Automatic marking is unavailable.');
-        const file = await host.readSource(product, source.bindingRole);
-        const { annotations } = await host.prepareAnnotations(product, source.authorityId, source.bindingRole, file);
-        const kept = savedSet(product, source)!.marks.filter(mark => mark.origin === 'manual');
-        entries[index] = { authorityId: source.authorityId, bindingRole: source.bindingRole,
-          annotations: { ...annotations, marks: [...annotations.marks, ...kept] } };
-      } catch { failed.push(source.title); }
-      report(++done);
-    }
-  }));
-  return { entries: entries.filter((entry): entry is Entry => !!entry), failed };
+  const entries: Entry[] = [], failed: string[] = [];
+  for (let index = 0; index < sources.length; index++) {
+    const source = sources[index];
+    try {
+      if (!host.readSource || !host.prepareAnnotations) throw new Error('Automatic marking is unavailable.');
+      const file = await host.readSource(product, source.bindingRole);
+      const { annotations } = await host.prepareAnnotations(product, source.authorityId, source.bindingRole, file);
+      const kept = savedSet(product, source)!.marks.filter(mark => mark.origin === 'manual');
+      entries.push({ authorityId: source.authorityId, bindingRole: source.bindingRole,
+        annotations: { ...annotations, marks: [...annotations.marks, ...kept] } });
+    } catch { failed.push(source.title); }
+    report(index + 1);
+  }
+  return { entries, failed };
 }
 
 /** A new marking's saved highlights being prepared again: its save awaited, then each source's marks. */
@@ -423,21 +420,43 @@ function AuthoritiesHighlightEditor({ product, choices: initialChoices, host, oc
   useEffect(() => {
     setSelectedId(null); setFocus(undefined); setError(''); setTextError('');
   }, [role, source]);
+  type OpeningEntry = { abort: AbortController; prepared: boolean; blob: Promise<Blob> };
   const readDocument = useEffectEvent((key: string) => documents[key]);
   const currentRole = useEffectEvent(() => role);
+  const placeDocument = useEffectEvent((key: string, prepared: Prepared, review: OpenPdf['review']) => setDocuments(values =>
+    values[key] && values[key].review !== 'preparing' ? values : { ...values,
+      [key]: { set: prepared.set, history: [prepared.set.marks], position: 0, warning: prepared.warning, saved: prepared.set.marks, review } }));
+  const prepareMarks = useEffectEvent(async (choice: Choice, blobPromise: Promise<Blob>, signal: AbortSignal) => {
+    const key = choice.bindingRole, hash = choice.sourceSha256;
+    const saved = base.state.authorities[choice.authorityId].annotations?.[key];
+    if (saved || base.state.settings.passageMarking === 'none') return;
+    const loaded = readDocument(key);
+    if (loaded && loaded.review !== 'preparing') return;
+    let prepared: Prepared;
+    if (!host.prepareAnnotations) {
+      prepared = { set: emptyAnnotationSet(hash), warning: 'Automatic marking is unavailable.' };
+    } else {
+      try {
+        const blob = await blobPromise;
+        signal.throwIfAborted();
+        const { annotations, pageMarked } = await host.prepareAnnotations(base, choice.authorityId, key, blob, signal);
+        if (annotations.sourceSha256 !== hash) throw new Error('The marking source does not match this PDF.');
+        prepared = { set: annotations, warning: pageMarkedWarning(pageMarked) };
+      } catch (cause) {
+        signal.throwIfAborted();
+        prepared = { set: emptyAnnotationSet(hash), warning: errorMessage(cause) };
+      }
+    }
+    signal.throwIfAborted();
+    placeDocument(key, prepared, 'ready');
+  });
   /** Reads, checks and opens one source's PDF and its marks. */
-  const open = useEffectEvent(async (choice: Choice, signal: AbortSignal) => {
-    const key = choice.bindingRole, saved = base.state.authorities[choice.authorityId].annotations?.[key];
+  const open = useEffectEvent(async (choice: Choice, entry: OpeningEntry) => {
+    const key = choice.bindingRole, signal = entry.abort.signal;
+    const saved = base.state.authorities[choice.authorityId].annotations?.[key];
     const automatic = !saved && base.state.settings.passageMarking !== 'none';
-    const marks = automatic && host.prepareAnnotations && host.readSource
-      ? host.prepareAnnotations(base, choice.authorityId, key, () => host.readSource!(base, key, signal), signal)
-        .then(({ annotations, pageMarked }) => {
-          if (annotations.sourceSha256 !== choice.sourceSha256) throw new Error('The marking source does not match this PDF.');
-          return { set: annotations, warning: pageMarkedWarning(pageMarked) };
-        }) : undefined;
-    marks?.catch(() => { /* Reported once its PDF is open. */ });
-    if (!host.readSource) throw new Error('This source cannot be opened.');
-    const blob = await host.readSource(base, key, signal);
+    const marks = entry.prepared && automatic ? prepareMarks(choice, entry.blob, signal) : undefined;
+    const blob = await entry.blob;
     // The host reads the PDF the draft names (its version or its file, checked against the draft's hash).
     const bytes = new Uint8Array(await blob.arrayBuffer()), hash = choice.sourceSha256; signal.throwIfAborted();
     setPdfs(values => ({ ...values, [key]: { bytes } }));
@@ -446,46 +465,48 @@ function AuthoritiesHighlightEditor({ product, choices: initialChoices, host, oc
     if (saved && saved.sourceSha256 !== hash)
       throw new Error('Saved highlights belong to a different PDF. Relink the original PDF before editing them.');
     const set = saved ?? emptyAnnotationSet(hash);
-    const place = ({ set, warning }: Prepared, review: OpenPdf['review']) => setDocuments(values =>
-      values[key] && values[key].review !== 'preparing' ? values : {...values,
-        [key]:{set,history:[set.marks],position:0,warning,saved:set.marks,review}});
-    if (!automatic) return place({ set, warning: '' }, 'ready');
-    place({ set, warning: '' }, 'preparing');
-    let prepared: Prepared;
-    if (!marks) {
-      prepared = { set: emptyAnnotationSet(hash), warning: 'Automatic marking is unavailable.' };
-    } else {
-      try { prepared = await marks; }
-      catch (cause) { signal.throwIfAborted(); prepared = { set: emptyAnnotationSet(hash), warning: errorMessage(cause) }; }
-    }
-    signal.throwIfAborted();
-    place(prepared, 'ready');
+    if (!automatic) return placeDocument(key, { set, warning: '' }, 'ready');
+    placeDocument(key, { set, warning: '' }, 'preparing');
+    if (marks) await marks;
   });
   // The source on screen opens first and its neighbours once it is drawn; a source moved away from
-  // is closed after the switch, not in it.
-  const opening = useRef(new Map<string, AbortController>());
+  // is closed after the switch, not in it. Background neighbours warm only the PDF bytes so they
+  // never queue heavy annotation parsing on the single-threaded runtime worker.
+  const opening = useRef(new Map<string, OpeningEntry>());
   const wantedKey = drawn.has(role) ? nearKey : role, keptKey = keptRaw;
   useEffect(() => {
-    const startChoice = (choice: Choice) => {
-      const key = choice.bindingRole;
-      if (opening.current.has(key)) return;
-      const abort = new AbortController(); opening.current.set(key, abort);
-      void open(choice, abort.signal).catch(cause => {
+    const startChoice = (choice: Choice, prepare: boolean) => {
+      const key = choice.bindingRole, existing = opening.current.get(key);
+      if (existing) {
+        if (prepare && !existing.prepared) {
+          existing.prepared = true;
+          void prepareMarks(choice, existing.blob, existing.abort.signal).catch(() => {});
+        }
+        return;
+      }
+      if (!host.readSource) {
+        if (key === currentRole()) setError('This source cannot be opened.');
+        return;
+      }
+      const abort = new AbortController();
+      const entry: OpeningEntry = { abort, prepared: prepare, blob: host.readSource(base, key, abort.signal) };
+      opening.current.set(key, entry);
+      void open(choice, entry).catch(cause => {
         if (abort.signal.aborted) return;
         opening.current.delete(key);
         if (key === currentRole()) setError(errorMessage(cause));
       });
     };
-    const pending = choices.filter(choice => wanted.includes(choice.bindingRole) && !opening.current.has(choice.bindingRole));
-    for (const choice of pending) if (choice.bindingRole === role) startChoice(choice);
-    const background = pending.filter(choice => choice.bindingRole !== role);
+    const pending = choices.filter(choice => wanted.includes(choice.bindingRole));
+    for (const choice of pending) if (choice.bindingRole === role) startChoice(choice, true);
+    const background = pending.filter(choice => choice.bindingRole !== role && !opening.current.has(choice.bindingRole));
     const warmHandle = background.length ? (typeof requestIdleCallback === 'function'
-      ? { idle: true, id: requestIdleCallback(() => { for (const choice of background) startChoice(choice); }, { timeout: 600 }) }
-      : { idle: false, id: window.setTimeout(() => { for (const choice of background) startChoice(choice); }, 150) }) : undefined;
+      ? { idle: true, id: requestIdleCallback(() => { for (const choice of background) startChoice(choice, false); }, { timeout: 600 }) }
+      : { idle: false, id: window.setTimeout(() => { for (const choice of background) startChoice(choice, false); }, 150) }) : undefined;
     const timer = setTimeout(() => {
       const closed = [...opening.current.keys()].filter(key => !kept.includes(key));
       if (!closed.length) return;
-      for (const key of closed) { opening.current.get(key)!.abort(); opening.current.delete(key); }
+      for (const key of closed) { opening.current.get(key)!.abort.abort(); opening.current.delete(key); }
       const drop = <T,>(values: Record<string, T>) => Object.fromEntries(Object.entries(values).filter(([key]) => !closed.includes(key)));
       setPdfs(drop); setDrawn(values => new Set([...values].filter(key => !closed.includes(key))));
     });
@@ -494,7 +515,7 @@ function AuthoritiesHighlightEditor({ product, choices: initialChoices, host, oc
       clearTimeout(timer);
     };
   }, [wantedKey, keptKey]); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => () => { for (const abort of opening.current.values()) abort.abort(); }, []);
+  useEffect(() => () => { for (const entry of opening.current.values()) entry.abort.abort(); }, []);
   const readRecognizedText = useMemo(() => {
     const read = host.readSourceText;
     if (!read) return undefined;

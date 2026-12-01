@@ -57,25 +57,37 @@ async function readImportUnits<T>(fileType: "docx" | "pdf", read: () => Promise<
  *  for each statute the engine's reading names a candidate, of the statutes A2AJ holds that its part names (the engine's
  *  statuteUrls). */
 async function statutePages(statutes: StatuteCandidate[], native: ReturnType<typeof structureNative>) {
+  if (!statutes.length) return [];
   type Hit = { collection?: string | null; title?: string | null; citation?: string | null };
+  const signal = AbortSignal.timeout(4_000);
+  const timedOut = new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
   const urls = (candidate: StatuteCandidate, hits: readonly Hit[]) => native.statuteUrls(candidate,
     hits.map(({ collection, title, citation }) => ({ collection: collection ?? null, title: title ?? null, citation: citation ?? null })));
   // The statute A2AJ holds under the citation itself is checked first, a lookup by citation as finding its source later
   // makes (and keeps); its name is searched for only where that holds no statute that passes.
   const held = await mapBounded(statutes, async (candidate) => {
-    const found = await a2ajLegalSourceProvider.document({ citation: candidate.citation, docType: "laws",
-      language: candidate.language as "en" | "fr", dataset: candidate.dataset }).catch(() => null);
+    if (signal.aborted) return [];
+    const found = await Promise.race([
+      a2ajLegalSourceProvider.document({ citation: candidate.citation, docType: "laws",
+        language: candidate.language as "en" | "fr", dataset: candidate.dataset, signal }).catch(() => null),
+      timedOut.then(() => null),
+    ]);
     return found ? urls(candidate, [{ collection: found.dataset, title: found.name, citation: found.citation }]) : [];
   });
   // One search for each dataset, language and name (the engine's comparison of names keys it: compared alike, searched once).
   const searchKey = ({ dataset, language, name }: (typeof statutes)[number]) =>
     `${dataset}:${language}:${native.statuteNameKey(name)}`;
-  const queries = [...new Map(statutes.filter((_, at) => !held[at].length).map((candidate) =>
+  const queries = signal.aborted ? [] : [...new Map(statutes.filter((_, at) => !held[at].length).map((candidate) =>
     [searchKey(candidate), candidate])).values()];
   const hits = new Map(await mapBounded(queries, async (candidate) => {
+    if (signal.aborted) return [searchKey(candidate), []] as const;
     try {
-      return [searchKey(candidate), await a2ajLegalSourceProvider.search!({ text: candidate.name, kinds: ["legislation"],
-        searchType: "name", collection: candidate.dataset, language: candidate.language as "en" | "fr", limit: 50 })] as const;
+      const found = await Promise.race([
+        a2ajLegalSourceProvider.search!({ text: candidate.name, kinds: ["legislation"],
+          searchType: "name", collection: candidate.dataset, language: candidate.language as "en" | "fr", limit: 50 }),
+        timedOut.then(() => [] as never[]),
+      ]);
+      return [searchKey(candidate), found] as const;
     } catch { return [searchKey(candidate), []] as const; }
   }));
   return statutes.map((candidate, at) => held[at].length ? held[at]

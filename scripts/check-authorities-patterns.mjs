@@ -81,8 +81,8 @@ assert.doesNotMatch(
 const workspace = read("frontend/src/app/authorities/AuthoritiesWorkspace.tsx");
 const workspaceEffects = workspace.match(/\buseEffect\s*\(/gu) ?? [];
 assert.ok(
-  workspaceEffects.length <= 17,
-  `AuthoritiesWorkspace.tsx has ${workspaceEffects.length} useEffect() calls (cap is 17); derive state or handle in events instead of adding effects.`,
+  workspaceEffects.length <= 16,
+  `AuthoritiesWorkspace.tsx has ${workspaceEffects.length} useEffect() calls (cap is 16); derive state or handle in events instead of adding effects.`,
 );
 
 const highlightEditor = read("frontend/src/app/authorities/AuthoritiesHighlightEditor.tsx");
