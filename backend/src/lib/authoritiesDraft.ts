@@ -404,7 +404,7 @@ export function decodeAuthoritiesDraft(stored: unknown): AuthoritiesDraft | null
   } catch { return null; }
 }
 
-const hasDuplicates = (items: string[]) => new Set(items).size !== items.length;
+const hasDuplicates = <T,>(items: readonly T[]) => new Set(items).size !== items.length;
 /** What the draft's schema cannot say: its settings against its court, and how its parts refer to one another. */
 export function validateAuthoritiesDraft(draft: AuthoritiesDraft): string[] {
   return checkDraftValidation(draft, true);
@@ -432,7 +432,10 @@ function checkDraftValidation(draft: AuthoritiesDraft, checkSettingsShape: boole
     const part = draft.bookParts[slot];
     if (part) claim(part.bindingRole, `Binding is missing for ${label}.`);
   }
-  check(same([...draft.authorityOrder].sort(), Object.keys(draft.authorities).sort()), "Authority order must contain every authority exactly once.");
+  const authorityCount = Object.keys(draft.authorities).length;
+  check(draft.authorityOrder.length === authorityCount && !hasDuplicates(draft.authorityOrder) &&
+    draft.authorityOrder.every((id) => Object.hasOwn(draft.authorities, id)),
+    "Authority order must contain every authority exactly once.");
   const keys = new Set<string>();
   for (const [id, authority] of Object.entries(draft.authorities)) {
     check(id === authority.id && !!authority.key && !keys.has(authority.key) && !!authority.citation.trim(),
@@ -462,17 +465,17 @@ function checkDraftValidation(draft: AuthoritiesDraft, checkSettingsShape: boole
   for (const unit of draft.units) {
     check(!!unit.id && !seenUnits.has(unit.id), `Duplicate review unit: ${unit.id}`);
     seenUnits.add(unit.id);
-    check(!unit.pageNumbers.some((page) => page < 1) && !hasDuplicates(unit.pageNumbers.map(String)), `Invalid review-unit pages: ${unit.id}`);
+    check(!unit.pageNumbers.some((page) => page < 1) && !hasDuplicates(unit.pageNumbers), `Invalid review-unit pages: ${unit.id}`);
     check(!unit.footnoteRefs.some(([footnoteId, offset]) => footnoteId < 0 || offset < 0 || offset > unit.text.length),
       `Invalid footnote reference anchor: ${unit.id}`);
     if (unit.source) {
-      const source = unit.source;
+      const source = unit.source, lineIds = new Set(source.lineIds);
       let prior = 0;
       const invalid = source.mappings.some((mapping, index) => {
         const range = source.ranges[index];
         const badMapping = mapping.start < prior || mapping.end <= mapping.start || mapping.end > unit.text.length ||
           mapping.sourceStart < 0 || mapping.sourceEnd - mapping.sourceStart !== mapping.end - mapping.start ||
-          !source.lineIds.includes(mapping.lineId) || range?.start !== mapping.sourceStart || range?.end !== mapping.sourceEnd;
+          !lineIds.has(mapping.lineId) || range?.start !== mapping.sourceStart || range?.end !== mapping.sourceEnd;
         prior = mapping.end;
         return badMapping;
       });

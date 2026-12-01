@@ -887,13 +887,14 @@ export function createDraftStateEngine({
 
   function applyAuthoritiesInitialSettings(draft, settings) {
     if (!settings) return draft;
-    let changed = settings.profileId ? reduceAuthoritiesDraft(draft, { type: "set-profile", profileId: settings.profileId }) : draft;
+    const editor = editAuthoritiesDraft(draft);
+    if (settings.profileId) editor.apply({ type: "set-profile", profileId: settings.profileId });
     const { profileId: _profile, outputMode, insertIntoDocument, ...raw } = settings;
     const build = Object.fromEntries(Object.entries(raw).filter(([, value]) => value !== undefined));
-    if (Object.keys(build).length) changed = reduceAuthoritiesDraft(changed, { type: "set-settings", settings: build });
-    if (outputMode) changed = reduceAuthoritiesDraft(changed, { type: "set-output-mode", outputMode });
-    if (insertIntoDocument !== undefined) changed = reduceAuthoritiesDraft(changed, { type: "set-document-output", enabled: insertIntoDocument });
-    return changed;
+    if (Object.keys(build).length) editor.apply({ type: "set-settings", settings: build });
+    if (outputMode) editor.apply({ type: "set-output-mode", outputMode });
+    if (insertIntoDocument !== undefined) editor.apply({ type: "set-document-output", enabled: insertIntoDocument });
+    return editor.result();
   }
 
   function applyGatheredActions(draft, actions) {

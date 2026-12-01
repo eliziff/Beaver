@@ -1,4 +1,4 @@
-import { canonicalJson } from "../../../../shared/canonical-json.mjs";
+import { createSha256 } from "../../../../shared/sha256.mjs";
 import { applyPureAuthoritiesAction, same } from "../../../../shared/authorities-draft.mjs";
 import { authorityCitation as citationOf, authorityCitations as citationsOf, authorityProcedure } from "../../../../shared/authorities-order.mjs";
 import { attachedAuthoritySources, authoritiesInputPlan, authorityPdfRequired, authoritySourceRequirement,
@@ -112,11 +112,11 @@ export function changedSettings(
 
 /** What decides a draft's sources: its authorities, as cited and kept, and how sources are made.
  *  Gathered sources serve the Sources step while these hold, whatever else was saved since. */
-export const sourcesInputs = (product: AuthoritiesProduct) => canonicalJson([product.state.settings.sourceMode,
-  product.state.authorityOrder.map((id) => {
+export const sourcesInputs = (product: AuthoritiesProduct) =>
+  `${product.state.settings.sourceMode}\0${product.state.authorityOrder.map((id) => {
     const { citation, excluded, kind } = product.state.authorities[id];
-    return [id, citation, excluded, kind];
-  })]);
+    return `${id}\x1f${citation}\x1f${excluded ? 1 : 0}\x1f${kind}`;
+  }).join("\0")}`;
 
 const withProfile = (value: StartPreferences, profileId: AuthoritiesProfileId): StartPreferences =>
   ({ ...value, profileId, passageMarking: authoritiesProfile(profileId).requirements?.markedPassages &&
@@ -180,19 +180,28 @@ export function discrepancyKey(draft?: AuthoritiesProduct) {
   if (!Object.values(occurrences).some(({ authorityId, pinpoints, unitId }) => authorityId &&
       footnotes.has(unitId) && pinpoints.length === 1 &&
       authorities[authorityId]?.sourceIdentity?.provider === "a2aj")) return "";
-  return JSON.stringify([
-    units.map(({ id, kind, ordinal, footnoteId, footnoteRefs, text, occurrenceIds }) =>
-      [id, kind, ordinal, footnoteId, footnoteRefs, text, occurrenceIds]),
-    Object.keys(occurrences).sort().map((id) => {
-      const { unitId, authorityId, pinpoints, citation } = occurrences[id];
-      return [id, unitId, authorityId, pinpoints, citation];
-    }),
-    Object.keys(authorities).sort().map((id) => {
-      const { kind, citation, name, sourceIdentity } = authorities[id];
-      return [id, kind, citation, name, sourceIdentity];
-    }),
-    discrepancyDecisions,
-  ]);
+  const h = createSha256();
+  for (const u of units) {
+    h.update(`${u.id}\x1f${u.kind}\x1f${u.ordinal}\x1f${u.footnoteId ?? ""}\x1f`).update(u.text).update("\x1f");
+    for (const [fn, at] of u.footnoteRefs) h.update(`${fn}:${at},`);
+    h.update("\x1f");
+    for (const id of u.occurrenceIds) h.update(`${id},`);
+    h.update("\0");
+  }
+  for (const id of Object.keys(occurrences).sort()) {
+    const { unitId, authorityId, pinpoints, citation } = occurrences[id];
+    h.update(`${id}\x1f${unitId}\x1f${authorityId ?? ""}\x1f${citation}\x1f`);
+    for (const p of pinpoints) h.update(`${p.kind}\x1e${p.text}\x1e${p.start ?? ""}\x1e${p.end ?? ""}\x1e${p.first ?? ""}\x1e${p.last ?? ""}\x1f`);
+    h.update("\0");
+  }
+  for (const id of Object.keys(authorities).sort()) {
+    const { kind, citation, name, sourceIdentity: s } = authorities[id];
+    h.update(`${id}\x1f${kind}\x1f${citation}\x1f${name ?? ""}\x1f`);
+    if (s) h.update(`${s.provider}\x1e${s.stableSourceId}\x1e${s.sourceSha256}\x1e${s.version ?? ""}\x1e${s.externalUrl ?? ""}\x1e${s.canliiUrl ?? ""}\x1e${s.citationForms?.join(",") ?? ""}`);
+    h.update("\0");
+  }
+  for (const key of Object.keys(discrepancyDecisions).sort()) h.update(`${key}:${discrepancyDecisions[key]}\0`);
+  return h.digest();
 }
 
 export function metadata({ state: _state, ...item }: AuthoritiesProduct) { return item; }
@@ -202,8 +211,16 @@ export const sourcePageLabels = (draft: AuthoritiesProduct | undefined, role: st
   Object.values(draft.state.authorities).flatMap((authority) => attachedAuthoritySources(authority.source))
     .find((source) => source.bindingRole === role)?.pageLabels;
 
-export const sourceIssueKey = (draft?: AuthoritiesProduct) => draft
-  ? canonicalJson([draft.id, draft.state.bindings]) : "";
+export function sourceIssueKey(draft?: AuthoritiesProduct) {
+  if (!draft) return "";
+  const { bindings } = draft.state;
+  return `${draft.id}\0${Object.keys(bindings).sort().map((role) => {
+    const input = bindings[role];
+    if (input.kind === "local-file") return `${role}=local:${input.handleId}:${input.lastSeen.name}:${input.lastSeen.size}:${input.lastSeen.modified}:${input.lastSeen.sha256 ?? ""}`;
+    if (input.kind === "document") return `${role}=doc:${input.documentId}:${input.version === "latest" ? "latest" : `${input.version.versionId}:${input.version.sha256}`}`;
+    return `${role}=out:${input.workProductId}:${input.role}`;
+  }).join("\0")}`;
+}
 
 export const errorText = (error: unknown) => errorMessage(error, "Authorities could not be updated.");
 export const isAbortError = (caught: unknown) => (caught as { name?: string })?.name === "AbortError";
