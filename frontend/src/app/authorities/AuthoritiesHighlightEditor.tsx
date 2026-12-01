@@ -464,7 +464,7 @@ function AuthoritiesHighlightEditor({ product, choices: initialChoices, host, oc
   // The source on screen opens first and its neighbours once it is drawn; a source moved away from
   // is closed after the switch, not in it.
   const opening = useRef(new Map<string, AbortController>());
-  const wantedKey = JSON.stringify(wanted), keptKey = JSON.stringify(kept);
+  const wantedKey = drawn.has(role) ? nearKey : role, keptKey = keptRaw;
   useEffect(() => {
     const startChoice = (choice: Choice) => {
       const key = choice.bindingRole;

@@ -34,7 +34,7 @@ export default defineConfig(async ({ mode, command }): Promise<UserConfig> => {
                     : { main: pages.main };
     return {
         // Development and staging use Oxc; delivery adds React Compiler and precompression.
-        plugins: [react(), tailwindcss(), ...deliveryPlugins, {
+        plugins: [react(), ...(mode === "test" ? [] : [tailwindcss()]), ...deliveryPlugins, {
             name: "shared-schema-entry",
             config(config, { command }) {
                 const output = config.build?.rolldownOptions?.output;

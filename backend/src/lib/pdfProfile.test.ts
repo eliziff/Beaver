@@ -39,13 +39,14 @@ describe("installed native OCR profiles", () => {
     vi.stubEnv("LEGALPDF_OCR_DPI", "192");
     expect(profileFor("indra", false).ocr?.settings).toMatchObject({ backend: "cpu", threads: 2, tier: "quality", dpi: 192 });
   });
-  it("selects installed pure-Rust DOC structure model even without ONNX runtime and omits it when doc is false", () => {
+  it("selects installed pure-Rust DOC structure model only when opted in with doc: true", () => {
     rmSync(path.join(root, "runtime/onnx"), { recursive: true, force: true });
     mkdirSync(path.join(root, "runtime/doc"), { recursive: true });
     writeFileSync(path.join(root, "runtime/doc/doc.safetensors"), "placeholder");
-    expect(profileFor(null, false).structure).toEqual({ provider: "doc", settings: {
+    expect(profileFor(null, false)).toEqual({});
+    expect(profileFor(null, false, false)).toEqual({});
+    expect(profileFor(null, false, true).structure).toEqual({ provider: "doc", settings: {
       model_pack: path.join(root, "runtime/doc"),
     } });
-    expect(profileFor(null, false, false)).toEqual({});
   });
 });

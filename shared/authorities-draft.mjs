@@ -56,7 +56,14 @@ export class StandaloneAuthoritiesDomainError extends Error {
 
 export const AUTHORITIES_PROFILES = new Map(profiles.map((profile) => [profile.id, profile]));
 export const authoritiesProfileIds = profiles.map(({ id }) => id);
-export const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
+export const same = (left, right) => {
+  if (Object.is(left, right)) return true;
+  if (!left || !right || typeof left !== "object" || typeof right !== "object") return false;
+  if (Array.isArray(left) !== Array.isArray(right)) return false;
+  if (Array.isArray(left)) return left.length === right.length && left.every((item, i) => same(item, right[i]));
+  const keys = Object.keys(left);
+  return keys.length === Object.keys(right).length && keys.every((key) => Object.hasOwn(right, key) && same(left[key], right[key]));
+};
 export const exactSourceHash = (value) => /^(?:sha256:)?[a-f0-9]{64}$/u.test(value);
 export const sameSnapshot = (left, right) =>
   left.documentId === right.documentId && left.versionId === right.versionId && left.sha256 === right.sha256;
@@ -941,7 +948,7 @@ export function createDraftStateEngine({
   function applyGatheredActions(draft, actions) {
     if (!actions.length) return draft;
     const editor = editAuthoritiesDraft(draft);
-    for (const action of actions) editor.apply(structuredClone(action));
+    for (const action of actions) editor.apply(action);
     const applied = editor.result();
     return applied.stage === draft.stage ? applied : { ...applied, stage: draft.stage };
   }
@@ -960,7 +967,7 @@ export function createDraftStateEngine({
     if (ordered.some((pin) => intersects(pin.start, pin.end, current.authoritySpan)))
       throw new DomainError("Select the pinpoint without the authority");
     const span = ordered.length ? { start: ordered[0].start, end: ordered.at(-1).end } : null;
-    const { pinpointPhrase, pinpointManual: _manual, ...rest } = structuredClone(current);
+    const { pinpointPhrase, pinpointManual: _manual, ...rest } = current;
     const occurrence = { ...rest, pinpoints: ordered, ...manual && { pinpointManual: true }, reviewed: true,
       pinpointSpan: span && { ...span, text: unit.text.slice(span.start, span.end) },
       ...(span && pinpointPhrase && pinpointPhrase.start <= span.start && pinpointPhrase.end >= span.end && { pinpointPhrase }) };

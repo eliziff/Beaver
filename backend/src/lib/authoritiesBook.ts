@@ -501,27 +501,21 @@ export async function gatherAuthoritySources(current: AuthoritiesDraft, options:
       await report(actions, attachment);
     });
   };
-  const arrived: Array<{ attachment: PreparedAuthoritySource; pdf: KeptPdf;
-    action: Extract<AuthoritiesAction, { type: "attach-source" }> }> = [];
   await options.resolve(current, (made) => "actions" in made ? enqueue(async () => ({ actions: made.actions }))
     : enqueue(async () => {
       const pdf = await options.keep(made.attachment);
-      const action = attachSourceAction(current, current.authorities[made.attachment.authorityId], pdf.binding,
-        pdf.filename ?? made.attachment.filename, made.attachment.sourceSha256, made.attachment.language,
-        made.attachment) as Extract<AuthoritiesAction, { type: "attach-source" }>;
-      arrived.push({ attachment: made.attachment, pdf, action });
-      return { actions: [action], attachment: made.attachment };
+      const { attachment } = made;
+      const pages = attachment.origin === "reconstructed" && attachment.pageCount
+        ? { pageLabels: Array.from({ length: attachment.pageCount }, (_, page) => String(page + 1)), pagesNeedingOcr: [] }
+        : undefined;
+      const action = attachSourceAction(current, current.authorities[attachment.authorityId], pdf.binding,
+        pdf.filename ?? attachment.filename, attachment.sourceSha256, attachment.language,
+        { ...attachment, ...pages });
+      return { actions: [action], attachment };
     }));
   await steps;
   options.signal?.throwIfAborted();
   options.found();
-  for (const [index, { attachment, pdf, action }] of arrived.entries()) {
-    options.signal?.throwIfAborted();
-    options.progress?.(`Reading the page numbers of ${attachment.filename.replace(/\.pdf$/iu, "")} · ${index + 1} of ${arrived.length}`);
-    const pages = await sourcePageLabels(attachment.reading, attachment, attachment.bytes, pdf.reference);
-    enqueue(async () => ({ actions: [{ ...action, ...pages, pageCount: attachment.pageCount ?? pages.pageLabels.length }] }));
-  }
-  await steps;
 }
 
 

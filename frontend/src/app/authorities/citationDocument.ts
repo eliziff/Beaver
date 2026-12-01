@@ -351,17 +351,11 @@ export function paintCitations(scroller: HTMLElement, { active, range, pins: pin
     return box.bottom > view.top - view.height && box.top < view.bottom + view.height;
   }) : [scroller];
   const shown = pages.map(page => all.indexOf(page)).join();
-  const overlay = scroller.querySelector<HTMLElement>(':scope>.citation-overlay') ?? (() => {
-    const created = scroller.appendChild(Object.assign(document.createElement('div'), { className: 'citation-overlay' }));
-    created.dataset.citationUi = ''; created.setAttribute('aria-hidden', 'true');
-    created.append(document.createElement('div'), document.createElement('div'));
-    return created;
-  })();
-  const [layer, own] = overlay.children as unknown as [HTMLElement, HTMLElement];
-  let pageLines = measured.get(overlay);
-  if (!pageLines || mode === 'layout') measured.set(overlay, pageLines = new Map());
+  const existingOverlay = scroller.querySelector<HTMLElement>(':scope>.citation-overlay');
+  let pageLines = existingOverlay ? measured.get(existingOverlay) : undefined;
+  if (!pageLines || mode === 'layout') pageLines = new Map();
   const unmeasured = pages.filter(page => !pageLines.has(page) || remarked.has(page));
-  const moved = overlay.dataset.pages !== shown;
+  const moved = existingOverlay?.dataset.pages !== shown;
   if (mode === 'scroll' && !moved && !unmeasured.length) return;
   // Shapes are kept in content coordinates, which scrolling leaves alone: a grip drawn after a scroll
   // from bands measured before it lands on its citation's edge.
@@ -375,6 +369,17 @@ export function paintCitations(scroller: HTMLElement, { active, range, pins: pin
     }
     pageLines.set(page, [...groups].flatMap(([id, marks]) => lineBoxes(ink(marks)).map(line => ({ id, ...pad(line) }))));
   }
+  const rangeLines = range ? lineBoxes(ink(range)).map(pad) : null;
+  const pins = active ? (pinned?.() ?? []).filter(pin => scroller.contains(pin.commonAncestorContainer))
+    .flatMap(pin => lineBoxes(ink(pin)).map(pad)) : [];
+  const overlay = existingOverlay ?? (() => {
+    const created = scroller.appendChild(Object.assign(document.createElement('div'), { className: 'citation-overlay' }));
+    created.dataset.citationUi = ''; created.setAttribute('aria-hidden', 'true');
+    created.append(document.createElement('div'), document.createElement('div'));
+    return created;
+  })();
+  measured.set(overlay, pageLines);
+  const [layer, own] = overlay.children as unknown as [HTMLElement, HTMLElement];
   if (moved || unmeasured.length) {
     overlay.dataset.pages = shown;
     const bands = pages.flatMap(page => pageLines.get(page)!.map(band => ({ ...band })));
@@ -386,9 +391,7 @@ export function paintCitations(scroller: HTMLElement, { active, range, pins: pin
     band.toggleAttribute('data-active', band.dataset.id === active);
     band.hidden = !!range && band.dataset.id === active;
   }
-  const lines = range ? lineBoxes(ink(range)).map(pad) : (drawn.get(overlay) ?? []).filter(band => band.id === active);
-  const pins = active ? (pinned?.() ?? []).filter(pin => scroller.contains(pin.commonAncestorContainer))
-    .flatMap(pin => lineBoxes(ink(pin)).map(pad)) : [];
+  const lines = rangeLines ?? (drawn.get(overlay) ?? []).filter(band => band.id === active);
   // Each grip is a slim bar the height of its line with a round cap: the start cap sits above the
   // line and the end cap below. The hit area is 16px wide, mostly outside the text so a selection
   // can still start at its first letter, and a line plus its cap tall.

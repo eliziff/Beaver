@@ -21,17 +21,26 @@ const pickFiles = async (page, trigger, files) => {
   await chooser.setFiles(files);
 };
 
-const finishImportWizard = async (page, briefFile) => {
+const finishImportWizard = async (page, briefFile, { assertPreviews = false } = {}) => {
+  const start = Date.now();
   await pickFiles(page, () => page.getByRole("button", { name: "Add file" }).click(), [briefFile]);
   const setup = page.getByRole("dialog", { name: "Import" });
   await setup.waitFor({ timeout: 15_000 });
   const stepBtn = (name) => setup.getByRole("list", { name: "Steps", exact: true }).getByRole("button", { name, exact: true });
   for (const s of ["Cover", "Index", "Pages", "Marking"]) {
-    if (await stepBtn(s).count()) await stepBtn(s).click();
+    if (!await stepBtn(s).count()) continue;
+    await stepBtn(s).click();
+    if (assertPreviews && (s === "Cover" || s === "Index")) {
+      const region = setup.locator(`[aria-label="Preview: ${s}"]`);
+      await region.locator("canvas").first().waitFor({ timeout: 15_000 });
+      const alerts = await setup.locator("[role=alert]").allInnerTexts();
+      assert.deepEqual(alerts.map((a) => a.trim()).filter(Boolean), [], `Import preview ${s} showed alert`);
+    }
   }
   await setup.getByRole("button", { name: "Next", exact: true }).click();
   await setup.waitFor({ state: "detached", timeout: 25_000 });
   await page.locator(".citation-document .citation-band[data-active]").first().waitFor({ timeout: 60_000 });
+  return Date.now() - start;
 };
 
 const dismissGotIt = async (page) => {
@@ -205,21 +214,26 @@ try {
     results.automaticScanOcr = { ms: Date.now() - t0 };
   }
 
-  // 5. Word DOCX + Table of Authorities build
+  // 5. Word DOCX + Previews + CanLII .pdf links + Court of Appeal UX + Table of Authorities build
   {
     const t0 = Date.now();
     await page.getByRole("button", { name: "New" }).click();
     await page.getByRole("tab", { name: "Automatic" }).click();
-    await finishImportWizard(page, fx.varietyDocx);
+    const importMs = await finishImportWizard(page, fx.varietyDocx, { assertPreviews: true });
+    assert.ok(importMs < 25_000, `DOCX import exceeded 25s budget: ${importMs} ms`);
     await page.getByRole("button", { name: "Next", exact: true }).click();
     await page.getByRole("tab", { name: "Sources", selected: true }).waitFor({ timeout: 15_000 });
     await dismissGotIt(page);
+    const canliiHrefs = await page.locator('a[href*="canlii.org"]').evaluateAll((els) => els.map((e) => e.getAttribute("href") || ""));
+    for (const href of canliiHrefs) {
+      assert.ok(!/\.html(?:$|[?#])/iu.test(href), `CanLII link must not use .html: ${href}`);
+    }
     await page.getByRole("button", { name: "Next", exact: true }).click();
     await page.getByRole("tab", { name: "Highlights", selected: true }).waitFor({ timeout: 15_000 });
     await page.getByRole("button", { name: "Next", exact: true }).click();
     await page.getByRole("tab", { name: /Build/, selected: true }).waitFor({ timeout: 15_000 });
     await buildAndWait(page);
-    results.docxBuild = { ms: Date.now() - t0, built: true };
+    results.docxBuild = { ms: Date.now() - t0, importMs, canliiCount: canliiHrefs.length, previewsOk: true, built: true };
   }
 
   // 6. Drafts tab -> list multiple drafts and switch to an earlier draft
@@ -242,6 +256,8 @@ try {
   console.error(JSON.stringify({ ok: false, results, consoleErrors, pageErrors, error: String(error?.stack || error) }, null, 2));
   process.exitCode = 1;
 } finally {
-  await browser.close().catch(() => {});
+  await Promise.race([browser.close().catch(() => {}), new Promise((r) => setTimeout(r, 5000))]);
+  try { browser.process()?.kill(); } catch {}
   await fs.rm(TMP_DIR, { recursive: true, force: true }).catch(() => {});
+  process.exit(process.exitCode ?? 0);
 }

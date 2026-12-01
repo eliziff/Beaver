@@ -1,4 +1,5 @@
 import { canonicalJson } from "../../../../shared/canonical-json.mjs";
+import { applyPureAuthoritiesAction } from "../../../../shared/authorities-draft.mjs";
 import { authorityCitation as citationOf, authorityCitations as citationsOf, authorityProcedure } from "../../../../shared/authorities-order.mjs";
 import { attachedAuthoritySources, authoritiesInputPlan, authorityPdfRequired, authoritySourceRequirement,
   bilingualEnactmentRequired } from "../../../../shared/authorities-sources.mjs";
@@ -300,15 +301,13 @@ function previewRangeEdit(unitText: string, item: AuthorityOccurrence, rawStart:
 
 function previewOccurrenceEdit(
   product: AuthoritiesProduct,
-  action: Extract<AuthoritiesAction, { type: "add-occurrence" | "set-citation-range" | "remove-occurrence" | "restore-occurrence" | "set-pinpoints" | "set-reference" }>,
+  action: Extract<AuthoritiesAction, { type: "add-occurrence" | "set-citation-range" | "set-pinpoints" }>,
 ): AuthoritiesProduct | null {
   const state = product.state, occurrences = { ...state.occurrences };
   const item = "occurrenceId" in action ? occurrences[action.occurrenceId] : undefined;
-  const unitId = action.type === "add-occurrence" ? action.unitId : action.type === "restore-occurrence"
-    ? state.dismissedOccurrences?.[action.occurrenceId]?.occurrence.unitId : item?.unitId;
-  const unit = state.units.find(({ id }) => id === unitId);
-  if (!unit || (action.type !== "add-occurrence" && action.type !== "restore-occurrence" && !item)) return null;
-  let ids = [...unit.occurrenceIds], dismissed = state.dismissedOccurrences;
+  const unit = state.units.find(({ id }) => id === (action.type === "add-occurrence" ? action.unitId : item?.unitId));
+  if (!unit || (action.type !== "add-occurrence" && !item)) return null;
+  let ids = [...unit.occurrenceIds];
   if (action.type === "add-occurrence") {
     const span = trimmedCitationSpan(unit.text, action.start, action.end);
     const added: AuthorityOccurrence = { kind: "other", citation: span.text, authorityId: null, reference: null, evidenceIds: [],
@@ -318,23 +317,12 @@ function previewOccurrenceEdit(
     occurrences[added.id] = added; ids.push(added.id);
   } else if (action.type === "set-citation-range") {
     ids = previewRangeEdit(unit.text, item!, action.start, action.end, occurrences, ids);
-  } else if (action.type === "remove-occurrence") {
-    delete occurrences[item!.id]; ids = ids.filter((id) => id !== item!.id);
-    dismissed = { ...dismissed, [item!.id]: { occurrence: item!, authority: null } };
-  } else if (action.type === "restore-occurrence") {
-    const saved = dismissed?.[action.occurrenceId];
-    if (!saved) return null;
-    occurrences[saved.occurrence.id] = saved.occurrence; ids.push(saved.occurrence.id);
-    dismissed = { ...dismissed }; delete dismissed[action.occurrenceId];
-  } else if (action.type === "set-pinpoints") {
-    occurrences[item!.id] = previewPinpoints(unit.text, item!, action);
   } else {
-    occurrences[item!.id] = { ...item!, kind: "reference", reference: action.reference,
-      authorityId: action.reference?.targetAuthorityId ?? null };
+    occurrences[item!.id] = previewPinpoints(unit.text, item!, action);
   }
   const units = state.units.map((u) => u.id === unit.id
     ? { ...u, occurrenceIds: ids.sort((a, b) => occurrences[a].start - occurrences[b].start) } : u);
-  return { ...product, state: { ...state, units, occurrences, dismissedOccurrences: dismissed } };
+  return { ...product, state: { ...state, units, occurrences } };
 }
 
 function previewPinpoints(unitText: string, item: AuthorityOccurrence,
@@ -351,19 +339,11 @@ function previewPinpoints(unitText: string, item: AuthorityOccurrence,
 
 /** Immediate local preview for interactive switches, citation edits, and pinpoints while host.act saves asynchronously. */
 export function previewEdit(product: AuthoritiesProduct, action: AuthoritiesAction): AuthoritiesProduct | null {
-  const state = product.state;
-  if (action.type === "set-settings" && action.settings.sourceMode === undefined)
-    return { ...product, state: { ...state, settings: { ...state.settings, ...action.settings } } };
-  if (action.type === "set-document-output") return { ...product, state: { ...state, insertIntoDocument: action.enabled } };
-  if (action.type === "set-stage") return { ...product, state: { ...state, stage: action.stage } };
-  if (action.type === "set-output-mode") return { ...product, state: { ...state, outputMode: action.outputMode } };
-  if (action.type === "set-authority-excerpt") {
-    const authority = state.authorities[action.authorityId];
-    return authority ? { ...product, state: { ...state, authorities: { ...state.authorities,
-      [authority.id]: { ...authority, excerpt: action.excerpt } } } } : null;
-  }
-  if (action.type === "add-occurrence" || action.type === "set-citation-range" || action.type === "remove-occurrence" ||
-      action.type === "restore-occurrence" || action.type === "set-pinpoints" || action.type === "set-reference")
-    return previewOccurrenceEdit(product, action);
-  return null;
+  if (action.type === "set-settings" && action.settings.sourceMode !== undefined) return null;
+  if (action.type === "add-occurrence" || action.type === "set-citation-range") return previewOccurrenceEdit(product, action);
+  try {
+    const next = applyPureAuthoritiesAction(product.state, action);
+    if (next) return { ...product, state: next };
+  } catch { return null; }
+  return action.type === "set-pinpoints" ? previewOccurrenceEdit(product, action) : null;
 }

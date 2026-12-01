@@ -20,12 +20,12 @@ export type GatherWork = { kind: "idle" } | { kind: "working"; label: string; mo
   { kind: "building"; request: AbortController };
 
 export function useSourceGathering({
-  host, draft, draftRef, settled, citationKey, stage, busy, projectId, manualTitle, preferences,
+  host, draft, draftRef, settled, stage, busy, projectId, manualTitle, preferences,
   missingPdfsCount, app, appFinding, latestWork, setWork, adopt, adoptSourceWrite, run, doing,
   setMessage, setFailure, setLanguageDialog, setSourceIssueState,
 }: {
   host: AuthoritiesHost; draft?: AuthoritiesProduct; draftRef: MutableRefObject<AuthoritiesProduct | undefined>;
-  settled?: AuthoritiesProduct; citationKey: string; stage: Step; busy: boolean; projectId?: string;
+  settled?: AuthoritiesProduct; stage: Step; busy: boolean; projectId?: string;
   manualTitle: string; preferences: StartPreferences; missingPdfsCount: number; app?: boolean; appFinding?: boolean;
   latestWork: MutableRefObject<GatherWork>; setWork: (next: GatherWork) => void;
   adopt: (next?: AuthoritiesProduct, navigate?: boolean, preserveTab?: boolean) => boolean;
@@ -79,17 +79,17 @@ export function useSourceGathering({
     } finally { sourcesNote.current = ""; found(); }
   });
 
-  const gatheredKey = useRef("");
+  const gatheredId = useRef("");
   useEffect(() => {
-    const current = draftRef.current, key = `${draftId}\0${citationKey}`;
+    const current = draftRef.current;
     // An app's documents find their sources at once (startImport), not behind a review.
     if (app || !settled || !current || current.id !== draftId || current.state.stage !== "citations" ||
-        current.state.import.kind !== "document" || key === gatheredKey.current) return;
-    gatheredKey.current = key;
+        current.state.import.kind !== "document" || draftId === gatheredId.current) return;
+    gatheredId.current = draftId ?? "";
     let found = () => {};
     sourcesFound.current = new Promise((resolve) => { found = resolve; });
     gatherQueue.current = gatherQueue.current.then(() => gatherSources(found));
-  }, [app, settled, draftId, citationKey, draft?.state.stage, draftRef]);
+  }, [app, settled, draftId, draft?.state.stage, draftRef]);
 
   function findSources() {
     if (!draftRef.current) return;

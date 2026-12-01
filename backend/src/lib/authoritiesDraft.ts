@@ -1117,7 +1117,7 @@ export function applyAuthoritiesUserAction(
 
 
 /** How every reading of an authority's PDF reads it, so one parse serves page numbers, text, passages, and builds. */
-export const AUTHORITY_PDF = { ocrProvider: null, layout: false } as const;
+export const AUTHORITY_PDF = { ocrProvider: null, layout: false, doc: false } as const;
 
 export const bindingExpectedSha256 = (binding: WorkProductInput | undefined) =>
   binding?.kind === "local-file" ? binding.lastSeen.sha256
