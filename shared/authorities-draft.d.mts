@@ -89,6 +89,7 @@ export declare const exactSourceHash: (value: string) => boolean;
 export declare const sameSnapshot: (left: AuthoritiesDraft["import"] extends never ? never : NonNullable<Extract<AuthoritiesDraft["import"], { kind: "document" }>["snapshot"]>, right: NonNullable<Extract<AuthoritiesDraft["import"], { kind: "document" }>["snapshot"]>) => boolean;
 export declare const normalizeWhitespace: (text: string) => string;
 export declare const isObservedSourceUrl: (value: unknown) => value is string;
+export declare const canliiCasePdfUrl: (url: string | null | undefined) => string | null;
 export declare const canliiCasePage: (authority: AuthorityIdentity, language?: string) => string | null;
 export declare const dismiss: (draft: AuthoritiesDraft, item: AuthorityOccurrence) => void;
 export declare const authoritiesReview: (draft: AuthoritiesDraft) => AuthoritiesFreshReview;

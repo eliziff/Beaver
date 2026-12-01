@@ -12,7 +12,7 @@ import {
 
 /** A draft's sources, gathered as its citations are read: its rows look for PDFs until every source is found, and its
  *  quotation check and Sources' help wait for the gathering to end. `inputs`: what was gathered for (sourcesInputs). */
-export type Gathering = { id: string; inputs: string; phase: "running" | "found" | "done" | "failed" };
+export type Gathering = { id: string; inputs: string; phase: "running" | "found" | "done" | "failed"; note?: string };
 const NOT_GATHERING: Gathering = { id: "", inputs: "", phase: "done" };
 
 export type GatherWork = { kind: "idle" } | { kind: "working"; label: string; movingTo?: Step } |
@@ -47,9 +47,11 @@ export function useSourceGathering({
   const sourcesNote = useRef("");
   const noteSources = useCallback((note: string) => {
     sourcesNote.current = note;
+    const active = latestGathering.current;
+    if (active.phase === "running" || active.phase === "found") setGathering({ ...active, note });
     const now = latestWork.current;
-    if (now.kind === "searching" && now.movingTo) setWork({ ...now, note });
-  }, [latestWork, setWork]);
+    if (now.kind === "searching") setWork({ ...now, note });
+  }, [latestGathering, latestWork, setGathering, setWork]);
 
   /** The PDFs a draft cites are gathered as soon as its citations are known, not on request; `found` once every
    *  source is found or not. */
@@ -58,17 +60,20 @@ export function useSourceGathering({
     if (!current || current.state.import.kind !== "document") return found();
     let mine: Gathering = { id: current.id, inputs: sourcesInputs(current), phase: "running" };
     const move = (phase: Gathering["phase"], inputs = mine.inputs) => {
-      if (latestGathering.current === mine) setGathering(mine = { ...mine, inputs, phase });
+      if (latestGathering.current === mine)
+        setGathering(mine = { ...mine, inputs, phase, ...(phase !== "running" && { note: "" }) });
     };
     setGathering(mine);
     try {
       const next = await host.prepareSources(current.id, {
         progress: noteSources, saved: adopt,
-        found: () => { move("found"); found(); },
+        found: () => { sourcesNote.current = ""; move("found"); found(); },
       });
       adopt(next);
+      sourcesNote.current = "";
       move("done", sourcesInputs(next));
     } catch (caught) {
+      sourcesNote.current = "";
       move("failed");
       setFailure({ text: `The sources could not be looked up. ${errorText(caught)}` });
     } finally { sourcesNote.current = ""; found(); }

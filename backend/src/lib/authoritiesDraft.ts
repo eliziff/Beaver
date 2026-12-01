@@ -2,7 +2,7 @@ import { ApplicationError, reject } from "./applicationError";
 import { decodeAnnotationSet } from "mike/shared/pdf-annotations.mjs";
 import { isJsonRecord, closed, dictionary, flag, hash, integer as checkInteger, jsonRecord, list, literal, natural, maybe, nonempty, nullable, oneOf, plain as checkPlain, tagged, text as checkText, trimmed, type Check, type FieldTable } from "./value";
 import { attachedAuthoritySources, authorityPdfRequired, type AuthoritiesBookSlot, type AuthoritySourceLanguage, type AttachedAuthoritySource, type AuthoritySourceDecision, type AuthoritiesBoundPdf, type AuthoritiesBookParts } from "mike/shared/authorities-sources.mjs";
-import { AUTHORITIES_PROFILES, authoritiesProfileIds, same, exactSourceHash, isObservedSourceUrl, canliiCasePage, dismiss, authoritiesReview, createDraftStateEngine, type AuthoritiesFreshReview, type AuthoritiesInitialSettings, type AuthoritiesAction } from "mike/shared/authorities-draft.mjs";
+import { AUTHORITIES_PROFILES, authoritiesProfileIds, same, exactSourceHash, isObservedSourceUrl, canliiCasePage, canliiCasePdfUrl, dismiss, authoritiesReview, createDraftStateEngine, type AuthoritiesFreshReview, type AuthoritiesInitialSettings, type AuthoritiesAction } from "mike/shared/authorities-draft.mjs";
 import { sha256, canonicalJsonSha256 } from "./hash";
 import { a2ajStorePath } from "./legalDataPath";
 import { structureNative, pdfFailureKind } from "./structureNative";
@@ -226,7 +226,7 @@ export function decodeAuthoritiesDiscrepancyAction(value: unknown): {
 export type { AuthoritiesBuildSettings, AuthoritiesCover, AuthoritiesDocumentSnapshot, AuthoritiesDraft, AuthoritiesImport, AuthoritiesSourceMode, AuthorityCitedCase, AuthorityIdentity, AuthorityOccurrence, AuthoritySourceIdentity, AuthoritySourceLookupFailure, AuthorityTextSpan, AuthoritiesDiscrepancyAction, AuthorityCitationLedger, AuthoritiesUserAction };
 export { attachedAuthoritySources, authorityBytesRequired, authoritySourceRequirement, bilingualEnactmentRequired } from "mike/shared/authorities-sources.mjs";
 export type { AuthoritySourceLanguage, AttachedAuthoritySource } from "mike/shared/authorities-sources.mjs";
-export { same, canliiCasePage, dismiss, authoritiesReview, type AuthoritiesFreshReview, type AuthoritiesInitialSettings, type AuthoritiesAction };
+export { same, canliiCasePage, canliiCasePdfUrl, dismiss, authoritiesReview, type AuthoritiesFreshReview, type AuthoritiesInitialSettings, type AuthoritiesAction };
 
 export class AuthoritiesDomainError extends ApplicationError {
   constructor(message: string, status = 400) { super(status, message); }

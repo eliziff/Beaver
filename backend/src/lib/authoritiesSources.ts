@@ -1,4 +1,4 @@
-import { authorityCitationForms, authorityCitationServices, canliiCasePage, caseNameMismatch, citationForms, editAuthoritiesDraft, updateAuthoritiesDraft,
+import { authorityCitationForms, authorityCitationServices, canliiCasePage, canliiCasePdfUrl, caseNameMismatch, citationForms, editAuthoritiesDraft, updateAuthoritiesDraft,
   type AuthoritiesAction, type AuthoritiesDraft, type AuthorityCitedCase, type AuthorityIdentity,
   type AuthorityOccurrence, type AuthoritySourceIdentity, type AuthoritySourceLookupFailure,
   type AuthoritiesDiscrepancyAction } from "./authoritiesDraft";
@@ -381,7 +381,7 @@ export function canliiHandoffs({ editor, draft, retrying, resolvedSources }: Awa
     if (authority?.kind !== "case" || authority.sourceVerificationUrl || attached.has(id) ||
         authority.source.kind === "attached" || (textOnly && authority.sourceIdentity)) continue;
     const source = resolvedSources.get(authority.sourceIdentity?.stableSourceId ?? "");
-    const pageUrl = source?.canliiUrl ?? canliiCasePage(authority, source?.language);
+    const pageUrl = canliiCasePdfUrl(source?.canliiUrl) ?? canliiCasePage(authority, source?.language);
     if (pageUrl) editor.apply({ type: "begin-canlii-handoff", authorityId: id, pageUrl });
   }
 }
