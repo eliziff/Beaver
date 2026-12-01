@@ -12,7 +12,6 @@ from pathlib import Path
 
 os.environ["UNSLOTH_DISABLE_PINNED_MEMORY"] = "1"
 
-from unsloth import FastVisionModel
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -21,7 +20,7 @@ from torch.utils.checkpoint import checkpoint as grad_checkpoint
 from torch.utils.data import Dataset, DataLoader, WeightedRandomSampler
 from peft import LoraConfig, PeftModel, get_peft_model
 import bitsandbytes as bnb
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers import AutoModelForCausalLM, AutoProcessor, AutoTokenizer, Qwen3VLForConditionalGeneration
 from transformers.models.qwen3.modeling_qwen3 import create_causal_mask as create_qwen3_causal_mask
 from transformers.models.qwen3_vl.modeling_qwen3_vl import create_causal_mask
 
@@ -91,8 +90,8 @@ def focal_bce_with_logits(logits: torch.Tensor, targets: torch.Tensor, pos_weigh
 
 
 class SinglePassLegalHead(nn.Module):
-    """Multi-layer fusion (L24+L30+L36) + geometric 2L bidirectional line Transformer + residual native-order + line marker/ref head."""
-    def __init__(self, d_in=4096, d_hid=384, n_regions=15, drop=0.25):
+    """Multi-layer fusion (tap1+tap2+top) + geometric bidirectional line Transformer + pairwise 2D-geometry order head."""
+    def __init__(self, d_in=4096, d_hid=384, n_regions=15, drop=0.25, enc_layers=2):
         super().__init__()
         self.layer_weights = nn.Parameter(torch.tensor([0.2, 0.3, 0.5], dtype=torch.float32))
         self.in_drop = nn.Dropout(drop)
@@ -102,13 +101,13 @@ class SinglePassLegalHead(nn.Module):
             d_model=d_hid, nhead=8, dim_feedforward=d_hid * 4,
             dropout=0.15, activation="gelu", batch_first=True, norm_first=True,
         )
-        self.enc = nn.TransformerEncoder(enc_layer, num_layers=2)
+        self.enc = nn.TransformerEncoder(enc_layer, num_layers=enc_layers)
         self.region_head = nn.Linear(d_hid, n_regions)
         self.starts_head = nn.Linear(d_hid, 1)
         self.mref_head = nn.Sequential(nn.Linear(d_hid, 128), nn.GELU(), nn.Linear(128, 2))
         self.ord_q = nn.Linear(d_hid, 128)
         self.ord_k = nn.Linear(d_hid, 128)
-        self.ord_pair_bias = nn.Sequential(nn.Linear(5, 32), nn.GELU(), nn.Linear(32, 1))
+        self.ord_pair_bias = nn.Sequential(nn.Linear(11, 64), nn.GELU(), nn.Linear(64, 1))
         self.native_ord_logit = nn.Parameter(torch.tensor(2.5, dtype=torch.float32))
         self.reorder_gate = nn.Sequential(nn.Linear(d_hid * 2, 128), nn.GELU(), nn.Linear(128, 1))
 
@@ -131,13 +130,17 @@ class SinglePassLegalHead(nn.Module):
 
         g = geom[0, off:off + n_cur].float()
         x0_g, y0_g = g[:, 0], g[:, 1]
-        dx = x0_g[None, :] - x0_g[:, None]
-        dy = y0_g[None, :] - y0_g[:, None]
+        xi = x0_g[:, None].expand(n_cur, n_cur)
+        yi = y0_g[:, None].expand(n_cur, n_cur)
+        xj = x0_g[None, :].expand(n_cur, n_cur)
+        yj = y0_g[None, :].expand(n_cur, n_cur)
+        dx = xj - xi
+        dy = yj - yi
         idx = torch.arange(n_cur, device=g.device, dtype=torch.float32)
         di = (idx[None, :] - idx[:, None]) / max(n_cur - 1, 1)
         i_lt_j = (idx[:, None] < idx[None, :]).float()
         same_col = (dx.abs() < 0.08).float()
-        pair_f = torch.stack([i_lt_j, di, dx, dy, same_col], dim=-1).to(h_lines.dtype)
+        pair_f = torch.stack([i_lt_j, di, dx, dy, dx.abs(), dy.abs(), same_col, xi, yi, xj, yj], dim=-1).to(h_lines.dtype)
         delta_ord = delta_ord + self.ord_pair_bias(pair_f)[..., 0]
         delta_skew = 0.5 * (delta_ord - delta_ord.T)
         native_sign = (idx[None, :] - idx[:, None]).sign()
@@ -573,6 +576,10 @@ def main():
     ap.add_argument("--flip-weight", type=float, default=4.0, help="Reading-order loss multiplier on pairs reversing native PDF order")
     ap.add_argument("--strip-prevnext", action="store_true", help="Drop PREV_PAGE_TAIL and NEXT_PAGE_HEAD sections")
     ap.add_argument("--text-only", action="store_true", help="Train CausalLM text+geometry student without vision branch or images")
+    ap.add_argument("--bf16", action="store_true", help="Load unquantized BF16 VLM with standard Transformers+PEFT (no 4-bit QLoRA)")
+    ap.add_argument("--lora-r", type=int, default=32)
+    ap.add_argument("--d-hid", type=int, default=384)
+    ap.add_argument("--enc-layers", type=int, default=2)
     ap.add_argument("--eval-every", type=int, default=100)
     args = ap.parse_args()
     args.out_dir.mkdir(parents=True, exist_ok=True)
@@ -588,8 +595,8 @@ def main():
             model = PeftModel.from_pretrained(base, args.ckpt_dir, is_trainable=True)
         else:
             lora_cfg = LoraConfig(
-                r=32,
-                lora_alpha=32,
+                r=args.lora_r,
+                lora_alpha=args.lora_r,
                 lora_dropout=0.0,
                 bias="none",
                 target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
@@ -598,7 +605,39 @@ def main():
         processor = None
         lm_layers = model.base_model.model.model.layers
         img_tok_id = -1
+    elif args.bf16:
+        processor = AutoProcessor.from_pretrained(args.base_model)
+        base = Qwen3VLForConditionalGeneration.from_pretrained(
+            args.base_model,
+            dtype=torch.bfloat16,
+            device_map="cuda:0",
+        )
+        if args.ckpt_dir and Path(args.ckpt_dir).exists():
+            model = PeftModel.from_pretrained(base, args.ckpt_dir, is_trainable=True)
+        else:
+            lora_cfg = LoraConfig(
+                r=args.lora_r,
+                lora_alpha=args.lora_r,
+                lora_dropout=0.0,
+                bias="none",
+                target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+            )
+            model = get_peft_model(base, lora_cfg)
+        if args.grad_ckpt and args.freeze_below == 0:
+            model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+            if hasattr(model, "enable_input_require_grads"):
+                model.enable_input_require_grads()
+        if hasattr(model.base_model.model, "lm_head"):
+            model.base_model.model.lm_head = None
+        if args.max_pixels > 0 and hasattr(processor, "image_processor"):
+            processor.image_processor.size["longest_edge"] = args.max_pixels
+            print(f"Set image_processor.size['longest_edge'] = {args.max_pixels}", flush=True)
+        tokenizer = processor.tokenizer
+        tokenizer.padding_side = "right"
+        lm_layers = model.base_model.model.model.language_model.layers
+        img_tok_id = getattr(processor, "image_token_id", None) or tokenizer.convert_tokens_to_ids("<|image_pad|>")
     else:
+        from unsloth import FastVisionModel
         use_gc = False if selective_ckpt else ("unsloth" if (args.grad_ckpt or args.freeze_below == 0) else False)
         base, processor = FastVisionModel.from_pretrained(
             args.base_model,
@@ -614,8 +653,8 @@ def main():
                 finetune_language_layers=True,
                 finetune_attention_modules=True,
                 finetune_mlp_modules=True,
-                r=32,
-                lora_alpha=32,
+                r=args.lora_r,
+                lora_alpha=args.lora_r,
                 lora_dropout=0.0,
                 bias="none",
                 use_rslora=False,
@@ -654,14 +693,14 @@ def main():
     tap1 = (n_layers * 2) // 3
     tap2 = (n_layers * 5) // 6
     d_in = int(getattr(getattr(model.config, "text_config", model.config), "hidden_size", 4096))
-    print(f"Model architecture: base={args.base_model} text_only={args.text_only} n_layers={n_layers} taps=({tap1},{tap2},{n_layers}) d_in={d_in} strip_prevnext={args.strip_prevnext}", flush=True)
+    print(f"Model architecture: base={args.base_model} bf16={args.bf16} text_only={args.text_only} n_layers={n_layers} taps=({tap1},{tap2},{n_layers}) d_in={d_in} d_hid={args.d_hid} enc_layers={args.enc_layers} lora_r={args.lora_r} strip_prevnext={args.strip_prevnext}", flush=True)
 
     hook_buf = {}
     if args.freeze_below == 0:
         lm_layers[tap1].register_forward_hook(lambda m, inp, out: hook_buf.__setitem__(tap1, out[0] if isinstance(out, tuple) else out))
         lm_layers[tap2].register_forward_hook(lambda m, inp, out: hook_buf.__setitem__(tap2, out[0] if isinstance(out, tuple) else out))
 
-    head = SinglePassLegalHead(d_in=d_in, d_hid=384, n_regions=len(REGIONS)).to("cuda:0", dtype=torch.bfloat16)
+    head = SinglePassLegalHead(d_in=d_in, d_hid=args.d_hid, enc_layers=args.enc_layers, n_regions=len(REGIONS)).to("cuda:0", dtype=torch.bfloat16)
     if args.init_head is not None and args.init_head.exists():
         sd = torch.load(args.init_head, map_location="cuda:0")
         head.load_state_dict(sd, strict=False)

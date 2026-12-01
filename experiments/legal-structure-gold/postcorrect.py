@@ -224,6 +224,47 @@ def section_captions(gold, edge=None):
 
 
 CLAUSE = re.compile(r"^\s*\d+(\.\d+)*\.?\s+\S")
+OPENING_ENUM = re.compile(r"^\s*(?:\([0-9a-zA-Z]{1,4}\)|\[[0-9a-zA-Z]{1,4}\]|[0-9]{1,3}(?:\.[0-9]{1,3})*[.)]|[ivxlcdm]{1,5}[.)]|[a-zA-Z][.)])(?:\s|$)")
+
+
+def blank_pages(gold, edge=None):
+    """Any page with >=5 typed lines where every typed line has empty corrected/author text is blank
+    bleed-through noise, so every item on it becomes furniture outside prose units."""
+    by_page = collections.defaultdict(list)
+    for idx, entry in enumerate(gold["typed"]):
+        by_page[entry["page"]].append(idx)
+    blank_ts = set()
+    done = []
+    for pno, idxs in sorted(by_page.items()):
+        if len(idxs) >= 5 and all(not (gold["typed"][i].get("text") or "").strip() for i in idxs):
+            if any(gold["typed"][i].get("region") != "furniture" for i in idxs):
+                blank_ts.update(idxs)
+                for i in idxs:
+                    gold["typed"][i]["region"] = "furniture"
+                    gold["typed"][i]["start"] = False
+                    gold["typed"][i]["markers"] = []
+                    gold["typed"][i]["references"] = []
+                done.append({"rule": "blank_page", "page": pno, "lines": len(idxs)})
+    if blank_ts:
+        new_units = []
+        old_to_new = {}
+        for old_u, unit in enumerate(gold["units"]):
+            kept = [t for t in unit["lines"] if t not in blank_ts]
+            split_out = [t for t in unit["lines"] if t in blank_ts]
+            if kept:
+                old_to_new[old_u] = len(new_units)
+                u2 = dict(unit)
+                u2["lines"] = kept
+                new_units.append(u2)
+            for t in split_out:
+                if old_u not in old_to_new:
+                    old_to_new[old_u] = len(new_units)
+                new_units.append({"lines": [t], "starts_document": False})
+        for u in new_units:
+            if "parent" in u and u["parent"] is not None:
+                u["parent"] = old_to_new.get(u["parent"])
+        gold["units"] = new_units
+    return done
 
 
 def numbered_captions(gold, edge=None):
@@ -276,6 +317,11 @@ def type_regions(gold, edge=None):
         if region not in BODY:
             continue
         numbered = bool(printed_markers(gold, unit, texts))
+        if not numbered and unit["lines"]:
+            first_t = gold["typed"][unit["lines"][0]]
+            first_said = (first_t.get("text") or "").strip()
+            if OPENING_ENUM.match(first_said):
+                numbered = True
         if kind[u] in INSTRUMENTS:
             to = "provision" if numbered else "text" if region == "provision" else region
         else:
@@ -493,7 +539,7 @@ def duplicate_references(gold, edge=None):
     return done
 
 
-RULES = (running_heads, section_captions, numbered_captions, type_regions, bracket_number_lines, concurrence_lines, margin_numbers, quoted_numbers,
+RULES = (blank_pages, running_heads, section_captions, numbered_captions, type_regions, bracket_number_lines, concurrence_lines, margin_numbers, quoted_numbers,
          note_labels, duplicate_references)
 
 
