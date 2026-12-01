@@ -20,7 +20,6 @@ import type { AuthoritiesBookSlot, AuthoritiesFile, AuthoritiesHost, Authorities
 import type { AuthoritiesAction, AuthoritiesBuildReceipt, AuthoritiesBuildSettings, AuthoritiesProduct,
   AuthoritiesDiscrepancy, AuthoritiesDiscrepancyRequest } from "./types";
 import { authorityProcedure } from "../../../../shared/authorities-order.mjs";
-import { canonicalJson } from "../../../../shared/canonical-json.mjs";
 import { AuthoritiesHighlights } from "./AuthoritiesHighlightEditor";
 import { BuildPanel, type ActionHandler } from "./BuildPanel";
 import { useSourceGathering, type GatherWork } from "./useSourceGathering";
@@ -678,15 +677,14 @@ function workspaceStepMeta(app: AuthoritiesApp | undefined, draft: AuthoritiesPr
   return { steps, stepNext, citationsVisible: reviewing && !findingId && tab !== "drafts", stepping: !!draft && tab !== "drafts" };
 }
 
-function useWorkspaceSideEffects(draft: AuthoritiesProduct | undefined, busy: boolean, reviewing: boolean, reviewed: string,
-  setReviewed: (id: string) => void, fixed: AuthoritiesApp["sourceSettings"], selectedId: string | undefined,
+function useWorkspaceSideEffects(draft: AuthoritiesProduct | undefined, busy: boolean,
+  fixed: AuthoritiesApp["sourceSettings"], selectedId: string | undefined,
   onFocusChange: WorkspaceProps["onFocusChange"], act: ActionHandler) {
   useEffect(() => { if (!selectedId) onFocusChange?.(); }, [selectedId, onFocusChange]);
   useEffect(() => {
     if (draft && fixed && !busy && Object.entries(fixed).some(([key, value]) =>
       draft.state.settings[key as keyof typeof fixed] !== value)) act({ type: "set-settings", settings: fixed });
   }, [draft?.id, draft?.state.settings.sourceMode, draft?.state.settings.scannedPdfPolicy, busy, fixed]); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => { if (reviewing && draft && reviewed !== draft.id) setReviewed(draft.id); }, [reviewing, draft, reviewed, setReviewed]);
 }
 
 function useWorkspaceActions({ host, draftRef, modeDrafts, dialog, inspectionRequest,
@@ -1075,7 +1073,8 @@ function useAuthoritiesModel({ host, headerActions, onDraftChange, initialDraftI
     app, draft, tab, reached, stage, reviewing, preview, findingId, gather, viewStep, advance,
   );
   const [reviewed, setReviewed] = useState("");
-  useWorkspaceSideEffects(draft, busy, reviewing, reviewed, setReviewed, app?.sourceSettings, selected?.id, onFocusChange, act);
+  if (reviewing && draft && reviewed !== draft.id) setReviewed(draft.id);
+  useWorkspaceSideEffects(draft, busy, app?.sourceSettings, selected?.id, onFocusChange, act);
   const citationsCheck = reviewStatusOf(!!(currentReview || reviewError), reviewKey, !!app, gather.gathered, gather.gathering.phase);
 
   return {

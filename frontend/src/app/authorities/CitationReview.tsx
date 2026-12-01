@@ -487,7 +487,13 @@ function useReviewSelectionState(product: AuthoritiesProduct, sourceVersion: num
   selected?: AuthorityOccurrence) {
   const { units } = product.state, imported = product.state.import;
   const pdf = imported.kind === 'document' && imported.fileType === 'pdf';
-  const sourceKey = JSON.stringify([product.id, product.state.bindings.source, sourceVersion]);
+  const src = product.state.bindings.source;
+  const bindingKey = !src ? '' : src.kind === 'local-file'
+    ? `local:${src.handleId}:${src.lastSeen.sha256 ?? ''}:${src.lastSeen.modified}:${src.lastSeen.size}:${src.lastSeen.name}`
+    : src.kind === 'document'
+      ? `doc:${src.documentId}:${src.version === 'latest' ? 'latest' : `${src.version.versionId}:${src.version.sha256}`}`
+      : `out:${src.workProductId}:${src.role}`;
+  const sourceKey = `${product.id}\0${sourceVersion}\0${bindingKey}`;
   const derived = useMemo(() => {
     const unitById = new Map(units.map(unit => [unit.id, unit]));
     const authorityById = new Map(authorities.map(authority => [authority.id, authority]));
@@ -503,7 +509,7 @@ function useReviewSelectionState(product: AuthoritiesProduct, sourceVersion: num
   const unit = selected && derived.unitById.get(selected.unitId);
   const index = derived.occurrenceIndex.get(selected?.id ?? '') ?? 0;
   const pins = selected ? placedPins(selected) : [];
-  const pinKey = selected && JSON.stringify(pins.map(({ start, end }) => [start, end]));
+  const pinKey = selected && pins.map(({ start, end }) => `${start}:${end}`).join(',');
   const reference = selected?.kind === 'reference';
   const referenceKind = selected?.reference?.kind ?? selected?.referenceKind ?? (reference ? 'short' : undefined);
   const linked = derived.authorityById.get(selected?.reference?.targetAuthorityId ?? selected?.authorityId ?? '');
