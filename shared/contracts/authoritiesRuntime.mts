@@ -7,7 +7,5 @@ export type AuthoritiesOperationOptions = { signal?: AbortSignal; progress?: (me
   /** Gathering's steps as it makes them ("sources"): its actions, and the PDF an attaching one keeps. */
   sourceProgress?: (value: AuthoritiesSourceStep) => void };
 export type AuthoritiesSourceStep = { actions: unknown[];
-  /** Every source found or not: what follows (each PDF's page map) changes no source. */
-  found?: boolean;
   attachment?: { authorityId: string; filename: string; sourceSha256: string; language: string; bytes: Uint8Array } };
 export type AuthoritiesOperationClient = (operation: AuthoritiesOperation, input: AuthoritiesOperationInput, options?: AuthoritiesOperationOptions) => Promise<AuthoritiesRuntimeResult>;

@@ -490,8 +490,6 @@ export async function gatherAuthoritySources(current: AuthoritiesDraft, options:
   progress?: (message: string) => void; signal?: AbortSignal;
   /** Each step's actions, with the PDF its attaching keeps where it attaches one. */
   report: (actions: AuthoritiesAction[], attachment?: PreparedAuthoritySource) => Promise<void> | void;
-  /** Every source found or not: what follows (each PDF's page numbers) changes no source. */
-  found: () => void;
 }) {
   const { report } = options;
   let steps = Promise.resolve();
@@ -515,7 +513,6 @@ export async function gatherAuthoritySources(current: AuthoritiesDraft, options:
     }));
   await steps;
   options.signal?.throwIfAborted();
-  options.found();
 }
 
 

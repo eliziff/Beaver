@@ -1,3 +1,4 @@
 #!/bin/sh
 set -e
 node scripts/check-authorities-canlii-pdf.mjs
+node scripts/check-authorities-patterns.mjs

@@ -44,9 +44,7 @@ type AuthoritiesCreate = {
 };
 export type GatheringOptions = { signal?: AbortSignal; authorityId?: string; progress?: (message: string) => void;
   /** Each draft gathering saves, as it saves it: its rows fill as the sources arrive. */
-  saved?: (product: AuthoritiesProduct) => void;
-  /** Every source found or not, once what was found is saved. */
-  found?: () => void };
+  saved?: (product: AuthoritiesProduct) => void };
 
 /** Each draft's changes, made one at a time in the order asked, each on the draft the last one saved. */
 export function draftChanges() {
@@ -68,14 +66,13 @@ export function gatheredSaves(save: (actions: unknown[]) => Promise<AuthoritiesP
   const waiting: unknown[] = [];
   let saving = Promise.resolve();
   return {
-    step(actions: unknown[], found?: boolean) {
+    step(actions: unknown[]) {
       const first = !waiting.length;
       waiting.push(...actions);
       if (first && waiting.length) saving = saving.then(async () => {
         for (const taken = waiting.splice(0); taken.length && !options.signal?.aborted;)
           options.saved?.(await save(taken.splice(0, 1000)));
       });
-      if (found) saving = saving.then(() => options.found?.());
     },
     done: () => saving,
   };

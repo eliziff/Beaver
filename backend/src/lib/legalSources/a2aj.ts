@@ -43,7 +43,12 @@ export function stableA2AJSourceId(source: Pick<A2AJDocument,
 
 const documents = new Map<string, { expires: number; value: A2AJCompiledDocument }>();
 // The documents kept by their reading, least recently used out first (see document()).
-const DOCUMENTS_KEPT = 256;
+const DOCUMENTS_KEPT = 32;
+function keepDocument(key: string, expires: number, value: A2AJCompiledDocument) {
+  documents.delete(key);
+  documents.set(key, { expires, value });
+  if (documents.size > DOCUMENTS_KEPT) documents.delete(documents.keys().next().value!);
+}
 
 export type A2AJFailureReason = RemoteUnavailable["reason"] | "local-only";
 /** A source did not answer a lookup: the authority was not checked, which is not the same as not found. `transient`:
@@ -127,7 +132,7 @@ async function document(args: {
         name: full.name }));
     const result = provision ? { ...full, native: provision } : full;
     if (inSqliteRun()) running.add(result);
-    documents.set(key, { expires: Date.now() + 60 * 60_000, value: result });
+    keepDocument(key, Date.now() + 60 * 60_000, result);
     return result;
   }
   const looked = await done(structureNative().a2ajLookup(a2ajStorePath(), lookup));
@@ -140,13 +145,7 @@ async function document(args: {
     : await structureNative().decisiaPdf(metadata.url);
   const result = compiled({ ...metadata, verifiedPdf }, native, searchNative);
   if (inSqliteRun()) running.add(result);
-  documents.set(key, {
-    expires: Date.now() + (docType === "cases" ? 24 * 60 * 60_000 : 60 * 60_000),
-    value: result,
-  });
-  // Enough for every authority one document cites (a long article cites a few hundred): its later steps (finding its
-  // sources, checking its quotations, its workbook) read them again, and an evicted one is parsed from the store again.
-  if (documents.size > DOCUMENTS_KEPT) documents.delete(documents.keys().next().value!);
+  keepDocument(key, Date.now() + (docType === "cases" ? 24 * 60 * 60_000 : 60 * 60_000), result);
   return result;
 }
 
