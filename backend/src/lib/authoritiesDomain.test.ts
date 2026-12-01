@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
+import { readFileSync } from "node:fs";
+import path from "node:path";
 
 vi.mock("./structureNative", () => ({
   structureNative: () => { throw new Error("citation scan must not run"); },
@@ -865,5 +867,12 @@ describe("authorities draft domain", () => {
     expect(draft.occurrences["french-supra"].reference)
       .toEqual({ kind: "supra", targetAuthorityId: "reporter" });
     expect(validateAuthoritiesDraft(draft)).toEqual([]);
+  });
+
+  it("keeps frontend previewBook.json valid for decodeAuthoritiesDraft", () => {
+    const raw = JSON.parse(
+      readFileSync(path.resolve(import.meta.dirname, "../../../frontend/src/app/authorities/previewBook.json"), "utf8"),
+    );
+    expect(decodeAuthoritiesDraft(raw)).not.toBeNull();
   });
 });
