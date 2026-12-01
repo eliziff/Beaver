@@ -349,13 +349,6 @@ function useWorkspaceLifecycle({ host, draft, draftRef, preview, busy, projectId
     return () => clearTimeout(timer);
   }, [draft, preview, idle]);
   const settled = idle && idle.id === draftId ? idle : undefined;
-  const citationKey = useMemo(() => settled ? canonicalJson([
-    settled.state.authorityOrder.map(id => {
-      const { citation, excluded, locators } = settled.state.authorities[id];
-      return [id, citation, excluded, locators];
-    }), Object.values(settled.state.occurrences).flatMap(({ authorityId, reference, pinpoints }) =>
-      authorityId || reference ? [[authorityId, reference, pinpoints]] : []), settled.state.settings.sourceMode,
-  ]) : "", [settled]);
   const scannedSources = useMemo(() => settled ? scannedPdfs(settled) : [], [settled]);
   const { tracked: ocrTracked, begin: beginOcr } = ocr;
   useEffect(() => {
@@ -391,7 +384,7 @@ function useWorkspaceLifecycle({ host, draft, draftRef, preview, busy, projectId
         (caught) => setFailure({ text: errorText(caught) }));
   }, [draftId, refreshToken, host, adopt, draftRef, setFailure]);
 
-  return { settled, citationKey, scannedSources, reviewKey };
+  return { settled, scannedSources, reviewKey };
 }
 
 function useDraftInspection({ host, draftId, draftRef, sourceKey, sourceAccessVersion, refreshToken, bumpInspection,
@@ -1024,7 +1017,7 @@ function useAuthoritiesModel({ host, headerActions, onDraftChange, initialDraftI
   });
 
   const draftId = draft?.id, sourceKey = useMemo(() => sourceIssueKey(draft), [draft]);
-  const { settled, citationKey, scannedSources, reviewKey } = useWorkspaceLifecycle({
+  const { settled, scannedSources, reviewKey } = useWorkspaceLifecycle({
     host, draft, draftRef, preview, busy, projectId, requested, initialNewDraft, restoredScope,
     setRestoredScope, load, newDraft, adopt, setDrafts, setDraftsLoading, setFailure, setWordToPdf,
     setReview, setReviewAbort, tabRef, latestWork, ocr, refreshToken, onDraftChange, onInitialConsumed,
@@ -1042,7 +1035,7 @@ function useAuthoritiesModel({ host, headerActions, onDraftChange, initialDraftI
   const missingPdfs = draft ? missingSources(draft, sourceIssues, authorityPlan) : [];
 
   const gather = useSourceGathering({
-    host, draft, draftRef, settled, citationKey, stage, busy, projectId, manualTitle, preferences,
+    host, draft, draftRef, settled, stage, busy, projectId, manualTitle, preferences,
     missingPdfsCount: missingPdfs.length, app: !!app, appFinding: app?.embedded?.finding, latestWork, setWork,
     adopt, adoptSourceWrite, run, doing, setMessage, setFailure,
     setLanguageDialog: (authorityId, selected) => setDialog({ kind: "language", authorityId, selected }),

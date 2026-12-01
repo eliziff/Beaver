@@ -856,8 +856,9 @@ function Review({ product, host, sourceVersion, occurrences, selected, authoriti
     const over = (event.target as Element).closest<HTMLElement>('[data-citation-id]')?.dataset.citationId;
     if (over === hot.current) return;
     hot.current = over;
-    documentRef.current?.querySelectorAll<HTMLElement>('.citation-band').forEach(band =>
-      band.toggleAttribute('data-hot', !!over && band.dataset.id === over));
+    const root = documentRef.current;
+    root?.querySelectorAll<HTMLElement>('.citation-band[data-hot]').forEach(band => band.removeAttribute('data-hot'));
+    if (over) root?.querySelectorAll<HTMLElement>(`.citation-band[data-id="${CSS.escape(over)}"]`).forEach(band => band.setAttribute('data-hot', ''));
   };
   /** A grip drags a citation edge from word to word. The band follows the pointer every frame;
    * release commits once and Escape cancels. */
