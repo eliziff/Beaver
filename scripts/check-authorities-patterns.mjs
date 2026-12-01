@@ -14,7 +14,6 @@ const serializationBudget = new Map([
   ["runtimeClient.ts", 2], // HTTP FormData / JSON request body boundary
   ["sourceOcr.tsx", 1],
   ["standaloneHost.ts", 1],
-  ["workspaceHelpers.ts", 3],
 ]);
 
 const uiDir = path.join(root, "frontend/src/app/authorities");
