@@ -416,6 +416,7 @@ export async function resolveAuthoritiesSources(
     let reconstructed: { bytes: Uint8Array; pageCount: number } | null = null;
     const text = reconstruct && !original ? source.searchText() : "";
     if (text.trim()) try {
+      progress?.(`Rendering ${source.name ?? source.citation} · ${started} of ${languageSources.length}`);
       reconstructed = await sources.render!({ kind: authority.kind,
         name: source.name, citation: source.citation, text,
         provider: (source.provider ?? "a2aj") === "a2aj" ? "A2AJ" : source.provider,
@@ -1047,16 +1048,16 @@ function boundPdf(part: AuthoritiesBoundPdf, label: string, attached: NonNullabl
  *  source whose passages are neither marked, linked nor excerpted has its cited pages alone placed), how they are
  *  marked, and how its excerpt is cut (a statute by its length, which the engine counts, where nothing else decides). */
 function authoritySourceRequest(draft: AuthoritiesDraft, authority: AuthorityIdentity, sources: AttachedAuthoritySource[],
-  extraPages = 0) {
+  extraPages = 0, marksOnly = false) {
   const copy = draft.settings.legislationCopy ?? "length", statute = authority.excerpt ?? (copy === "length" || copy === "excerpt");
   const targets = authorityPassageTargets(draft, authority.id), { pages, firstPage } = excerptContext(draft.settings);
   const placed = draft.settings.finalPdf && draft.settings.linkPinpoints || draft.settings.passageMarking !== "none" ||
     authority.kind === "legislation" || authorityExcerpt(draft, authority);
   return { targets: [...placed ? targets : targets.filter(({ locatorKind }) => locatorKind === "page"),
-    ...excerptContextTargets(draft, authority)], citations: authorityCitationForms(draft, authority.id),
+    ...marksOnly ? [] : excerptContextTargets(draft, authority)], citations: authorityCitationForms(draft, authority.id),
     style: draft.settings.passageMarking, requirePrinted: sources.some(({ origin }) => origin === "manual"),
     exclusions: (authority.highlightExclusions ?? []).map(({ kind, label }) => [kind, label] as [string, string]),
-    excerpt: authority.kind === "legislation" ? statute ? { rule: "statute" as const,
+    excerpt: marksOnly ? null : authority.kind === "legislation" ? statute ? { rule: "statute" as const,
       ...authority.excerpt === undefined && copy === "length" && { longerThan: STATUTE_EXCERPT_PAGES } } : null
       : !authorityExcerpt(draft, authority) ? null : courtExtract(draft, authority) ? { rule: "extract" as const }
         : { rule: "source" as const, pages, firstPage },
@@ -1068,7 +1069,7 @@ function authoritySourceRequest(draft: AuthoritiesDraft, authority: AuthorityIde
  *  the page the book holds in its place. */
 function readAuthoritySource(draft: AuthoritiesDraft, authority: AuthorityIdentity, sources: AttachedAuthoritySource[],
   attached: NonNullable<AuthoritiesBuildInput["sources"]>, { placeholders = false, regenerate = false, extraPages = 0,
-    bytes = [] as Array<Uint8Array | undefined> } = {}) {
+    marksOnly = false, bytes = [] as Array<Uint8Array | undefined> } = {}) {
   const parts = sources.map((source, index) => {
     const read = attached[source.bindingRole], reading = read?.reading;
     if (placeholders && read?.bytes === undefined) return null;
@@ -1077,7 +1078,7 @@ function readAuthoritySource(draft: AuthoritiesDraft, authority: AuthorityIdenti
       pagesOnly: !!reading.plain } : { pages: source.pageCount, bytes: bytes[index] },
       requirePrinted: source.origin === "manual", ...saved && { saved: saved.marks } };
   });
-  return structureNative().authorityReading(parts, authoritySourceRequest(draft, authority, sources, extraPages));
+  return structureNative().authorityReading(parts, authoritySourceRequest(draft, authority, sources, extraPages, marksOnly));
 }
 
 /** A source's highlights as a build marks it: as reviewed, else (and `regenerate`) as the engine first places them. */
@@ -1086,7 +1087,7 @@ export async function prepareAuthorityAnnotations(draft: AuthoritiesDraft, autho
   const saved = regenerate ? undefined : annotationSetForSource(authority.annotations, source.bindingRole, source.sourceSha256);
   if (saved) return { annotations: saved, pageMarked: [] };
   const [part] = reading ? (await readAuthoritySource(draft, authority, [source], { [source.bindingRole]: { reading } },
-    { regenerate: true })).parts : [];
+    { regenerate: true, marksOnly: true })).parts : [];
   return { annotations: { ...emptyAnnotationSet(source.sourceSha256), marks: part?.marks ?? [] },
     pageMarked: part?.pageMarked ?? [] };
 }

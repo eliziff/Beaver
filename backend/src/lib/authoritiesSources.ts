@@ -232,6 +232,8 @@ export async function lookUpAuthorities(initial: AuthoritiesDraft, sources: Sour
   async function resolveCandidate({ id, authority }: typeof candidates[number]) {
     signal?.throwIfAborted();
     if (authority.sourceIdentity && authority.sourceIdentity.provider !== "a2aj") return { source: null };
+    if ((authority.citationFormat === "database" || authority.citationFormat === "unreported") && formsOf(id).length <= 1)
+      return { source: null };
     const held = authority.sourceLookupFailure;
     if (held?.retryAfter && Date.parse(held.retryAfter) > Date.now()) return { failure: held };
     let failure: AuthoritySourceLookupFailure | undefined;

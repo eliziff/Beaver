@@ -39,12 +39,12 @@ const fronts = new Map<string, Uint8Array>();
 const drawing = new Map<string, Promise<Uint8Array>>();
 const frontKey = (draft: AuthoritiesProduct, actions: AuthoritiesAction[]) => JSON.stringify([draft.id, draft.revision, actions]);
 
-function drawFront(host: AuthoritiesHost, draft: AuthoritiesProduct, actions: AuthoritiesAction[], signal?: AbortSignal) {
+function drawFront(host: AuthoritiesHost, draft: AuthoritiesProduct, actions: AuthoritiesAction[]) {
   const key = frontKey(draft, actions), kept = fronts.get(key);
   if (kept) return Promise.resolve(kept);
   let asked = drawing.get(key);
   if (!asked) {
-    asked = host.bookFront!(draft, actions, signal).then((blob) => blob.arrayBuffer()).then((buffer) => {
+    asked = host.bookFront!(draft, actions).then((blob) => blob.arrayBuffer()).then((buffer) => {
       const bytes = new Uint8Array(buffer);
       fronts.delete(key); fronts.set(key, bytes);
       for (const old of [...fronts.keys()].slice(0, -8)) fronts.delete(old);
@@ -79,15 +79,15 @@ export function FrontPreview({ host, draft, actions, part, label, className }: {
     if (!current || !host.bookFront) return;
     const kept = fronts.get(key);
     if (kept) { setShown({ bytes: kept }); return; }
-    const stop = new AbortController();
-    void drawFront(host, current, currentActions, stop.signal)
-      .then((bytes) => { if (!stop.signal.aborted) setShown({ bytes }); })
+    let active = true;
+    void drawFront(host, current, currentActions)
+      .then((bytes) => { if (active) setShown({ bytes }); })
       .catch((error) => {
-        if (!stop.signal.aborted) setShown((prior) => ({
+        if (active) setShown((prior) => ({
           ...prior, error: errorMessage(error, "The preview could not be drawn."),
         }));
       });
-    return () => stop.abort();
+    return () => { active = false; };
   }, [key, host]);
   return <Preview className={className} label={`Preview: ${label}`}>
     {shown?.error && !shown.bytes ? <p role="alert" className="m-auto p-6 text-center text-sm text-red-800">{shown.error}</p>
@@ -131,6 +131,7 @@ export function PagesPreview({ bytes, pages, label, keep }: {
   const sheet = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(0);
   const [drawn, setDrawn] = useState<Drawn | undefined>(() => drawings.get(keep));
+  const [renderError, setRenderError] = useState<{ bytes?: Uint8Array; message: string }>();
   useEffect(() => {
     const element = sheet.current;
     if (!element) return;
@@ -177,15 +178,19 @@ export function PagesPreview({ bytes, pages, label, keep }: {
         setDrawn({ pages: made, total });
         if (old) setTimeout(() => old.pages.forEach((page) => { if (page && !made.includes(page)) page.bitmap.close(); }), 1000);
       } finally { await task.destroy(); }
-    })().catch(() => {});
+    })().catch((error) => {
+      if (active) setRenderError({ bytes, message: errorMessage(error, "The preview could not be drawn.") });
+    });
     return () => { active = false; };
   // Not redrawn for another pane's pages: every page is drawn, the pane's own first when it starts.
   }, [bytes, width, keep]); // eslint-disable-line react-hooks/exhaustive-deps
   const shown = chosen(drawn, pages)?.filter((page) => !!page) ?? [];
+  const shownError = renderError && renderError.bytes === bytes ? renderError.message : "";
   return <div className="min-h-0 flex-1 overflow-y-auto p-3">
     <div ref={sheet} className="grid gap-3">
       {shown.length ? shown.map((page, index) => <DrawnPageView key={index} page={page}
         label={shown.length > 1 ? `${label}, page ${index + 1}` : label} />)
+        : shownError ? <p role="alert" className="m-auto p-6 text-center text-sm text-red-800">{shownError}</p>
         : <div aria-hidden="true" className="aspect-[8.5/11] w-full animate-pulse bg-white/70" />}
     </div>
   </div>;

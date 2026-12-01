@@ -42,8 +42,14 @@ const recognitionWaitingCount = new Map<string, number>();
 /** Whether a recognition pass for this PDF is waiting behind another PDF's pass. */
 const recognitionWaiting = (hash: string) => (recognitionWaitingCount.get(hash) ?? 0) > 0;
 const doneCount = (message: string) => Number(message.split("/")[0]);
+const fileExt = (file: File) => file.name.split(".").at(-1)?.toLowerCase();
 const toFile = (bytes: Uint8Array, name: string, type = "application/pdf") =>
   new File([bytes.slice().buffer as ArrayBuffer], name, { type, lastModified: 0 });
+async function retainChecked(file: File, expectedSha256: string | undefined, message: string) {
+  const binding = await retainStandaloneFile(file);
+  if (!expectedSha256 || binding.lastSeen.sha256 !== expectedSha256) throw new Error(message);
+  return binding;
+}
 
 async function prepareSourceText(product: AuthoritiesProduct, role: string, file: File,
   priority: number[] | undefined, scanned: number[] | undefined, signal: AbortSignal,
@@ -226,8 +232,8 @@ async function gather(id: string, options: GatheringOptions, keptOnly = false) {
     sourceProgress: (step) => {
       kept = kept.then(async () => {
         const pdf = step.attachment;
-        if (pdf && (await retainStandaloneFile(toFile(pdf.bytes, pdf.filename))).lastSeen.sha256 !== pdf.sourceSha256)
-          throw new Error(`The downloaded bytes do not match ${pdf.filename}.`);
+        if (pdf) await retainChecked(toFile(pdf.bytes, pdf.filename), pdf.sourceSha256,
+          `The downloaded bytes do not match ${pdf.filename}.`);
         saves.step(step.actions);
       });
     },
@@ -291,11 +297,10 @@ const attachPdf = (id: string, selected: AuthoritiesFile, fields: Record<string,
   });
   // A PDF is kept as a copy, not by the file it was picked from: a copy is read on every later visit, where a picked
   // file must be allowed again first and is otherwise skipped.
-  const binding = await retainStandaloneFile(selected.file);
-  if (!role || state.bindings[role].kind !== "local-file" ||
-      state.bindings[role].lastSeen.sha256 !== binding.lastSeen.sha256)
-    throw new Error("The selected PDF changed while it was being added.");
-  state.bindings[role] = binding;
+  const binding = await retainChecked(selected.file,
+    role && state.bindings[role].kind === "local-file" ? state.bindings[role].lastSeen.sha256 : undefined,
+    "The selected PDF changed while it was being added.");
+  state.bindings[role!] = binding;
   return state;
 });
 
@@ -408,8 +413,7 @@ export const standaloneAuthoritiesHost: AuthoritiesHost = {
     }
     let state: AuthoritiesDraft;
     if (source.kind === "file") {
-      const extension = source.selected.file.name
-        .split(".").at(-1)?.toLowerCase();
+      const extension = fileExt(source.selected.file);
       if (extension !== "pdf" && extension !== "docx") throw new Error("Add a PDF or Word document.");
       const [imported, binding] = await Promise.all([
         runtimeDraft("import", {
@@ -450,12 +454,9 @@ export const standaloneAuthoritiesHost: AuthoritiesHost = {
     const state = (response.data as { draft: AuthoritiesDraft }).draft;
     const source = response.files.find(file => file.role === "source"), corrected = state.import;
     if (!source || corrected.kind !== "document" || corrected.fileType !== "docx") throw new Error("The corrected Word document was invalid.");
-    const file = toFile(source.bytes, corrected.filename, source.mimeType);
-    const binding = await retainStandaloneFile(file), expected = state.bindings[corrected.bindingRole];
-    if (expected?.kind !== "local-file" ||
-        expected.lastSeen.sha256 !== binding.lastSeen.sha256) {
-      throw new Error("The corrected Word document did not match the reviewed source.");
-    }
+    const file = toFile(source.bytes, corrected.filename, source.mimeType), expected = state.bindings[corrected.bindingRole];
+    const binding = await retainChecked(file, expected?.kind === "local-file" ? expected.lastSeen.sha256 : undefined,
+      "The corrected Word document did not match the reviewed source.");
     state.bindings[corrected.bindingRole] = binding;
     return state;
   }),
@@ -478,10 +479,16 @@ export const standaloneAuthoritiesHost: AuthoritiesHost = {
   // The cover and index are drawn by the previews' own runtime, with the pages each statute the book excerpts
   // keeps, counted where the sources are read.
   excerptPages,
-  bookFront: async (product, actions, signal) => (await authoritiesOperation("book-front", { draft: product.state, actions,
-    title: product.title, excerptPages: Object.fromEntries(Object.entries(await excerptPages(product))
-      .filter(([, pages]) => pages)) }, { signal }))
-    .files!.map(file => new Blob([file.bytes.slice().buffer as ArrayBuffer], { type: file.mimeType }))[0],
+  bookFront: async (product, actions, signal) => {
+    const pages = await Promise.race([
+      excerptPages(product).catch(() => ({} as Record<string, number | null>)),
+      new Promise<Record<string, number | null>>((resolve) => setTimeout(() => resolve({}), 250)),
+    ]);
+    return (await authoritiesOperation("book-front", { draft: product.state, actions,
+      title: product.title, excerptPages: Object.fromEntries(Object.entries(pages)
+        .filter(([, count]) => count)) }, { signal }))
+      .files!.map(file => new Blob([file.bytes.slice().buffer as ArrayBuffer], { type: file.mimeType }))[0];
+  },
   attach: (id, authorityId, selected, language = "en") =>
     attachPdf(id, selected, { authority_id: authorityId, language,
       ...(selected.autoFetched ? { auto_fetched: "true" } : {}) }),
@@ -549,7 +556,7 @@ export const standaloneAuthoritiesHost: AuthoritiesHost = {
     const current = resolved.input.lastSeen;
     if (!imported && !boundPdf) throw new Error("This source no longer exists.");
     if (imported) {
-      const extension = resolved.file.name.split(".").at(-1)?.toLowerCase();
+      const extension = fileExt(resolved.file);
       if (extension !== imported.fileType) throw new Error(
         `Choose a ${imported.fileType === "pdf" ? "PDF" : "Word document"}.`,
       );

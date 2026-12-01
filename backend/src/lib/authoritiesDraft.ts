@@ -239,27 +239,22 @@ const pair: Check = (value) => Array.isArray(value) && value.length === 2 &&
 const linkSpan: Check = (value) => Array.isArray(value) && value.length === 3 && checkInteger(value[0]) && checkInteger(value[1]) &&
   checkText(value[2]);
 
-const choiceCheck = (key: keyof typeof AUTHORITIES_SETTINGS_CHOICES): Check =>
-  oneOf(AUTHORITIES_SETTINGS_CHOICES[key]);
+const OPTIONAL_SETTINGS = new Set(["grouping", "indexShows", "bookmarks", "citationSuffix",
+  "filingMedium", "bookRole", "subsequentHistory", "caseCopy", "otherCopy", "legislationCopy", "supraLinking"]);
+const choiceSettings = Object.fromEntries(Object.entries(AUTHORITIES_SETTINGS_CHOICES).map(([key, values]) =>
+  [key, OPTIONAL_SETTINGS.has(key) ? maybe(oneOf(values)) : oneOf(values)])) as unknown as Record<
+    keyof typeof AUTHORITIES_SETTINGS_CHOICES, Check>;
 const maybeFlag = maybe(flag);
 const booleanSettings = Object.fromEntries(AUTHORITIES_BOOLEAN_SETTINGS.map((key) => [key, maybeFlag])) as unknown as Record<
   typeof AUTHORITIES_BOOLEAN_SETTINGS[number], typeof maybeFlag
 >;
 
 const settingsShape = closed<AuthoritiesSettings>({
-  profileId: checkText, sourceMode: choiceCheck("sourceMode"), tabStyle: choiceCheck("tabStyle"),
+  profileId: checkText, ...choiceSettings,
   tabStart: maybe((value) => checkInteger(value) && Number(value) >= 1 && Number(value) <= SETTINGS_LIMITS.tabStart),
   tabPrefix: maybe((value) => typeof value === "string" && value.length <= SETTINGS_LIMITS.tabPrefix && !/[\u0000-\u001f\u007f]/u.test(value)),
-  tableOrder: choiceCheck("tableOrder"), grouping: maybe(choiceCheck("grouping")),
-  indexShows: maybe(choiceCheck("indexShows")), bookmarks: maybe(choiceCheck("bookmarks")),
-  citationSuffix: maybe(choiceCheck("citationSuffix")), citationSuffixLabel: maybe(nonempty(SETTINGS_LIMITS.citationSuffixLabel)),
-  tableDelivery: choiceCheck("tableDelivery"), tableLocation: choiceCheck("tableLocation"),
-  passageMarking: choiceCheck("passageMarking"), scannedPdfPolicy: choiceCheck("scannedPdfPolicy"),
-  missingSourcePolicy: choiceCheck("missingSourcePolicy"), filingMedium: maybe(choiceCheck("filingMedium")),
-  bookRole: maybe(choiceCheck("bookRole")), subsequentHistory: maybe(choiceCheck("subsequentHistory")),
-  caseCopy: maybe(choiceCheck("caseCopy")), otherCopy: maybe(choiceCheck("otherCopy")),
-  legislationCopy: maybe(choiceCheck("legislationCopy")), contextParagraphs: maybe(natural), contextPages: maybe(natural),
-  supraLinking: maybe(choiceCheck("supraLinking")),
+  citationSuffixLabel: maybe(nonempty(SETTINGS_LIMITS.citationSuffixLabel)),
+  contextParagraphs: maybe(natural), contextPages: maybe(natural),
   ...booleanSettings,
 });
 /** Settings the chosen profile actually offers. */
@@ -290,9 +285,9 @@ const contactLines: Check = (value) => typeof value === "string" && value.length
   value.split("\n").every((line) => checkPlain(COVER_LIMITS.address)(line));
 const authoritiesCover = closed<AuthoritiesCover>({ courtFileNumber: checkPlain(COVER_LIMITS.courtFileNumber),
   applicationUnder: checkPlain(COVER_LIMITS.applicationUnder), title: checkPlain(COVER_LIMITS.title), partyGroups: list(COVER_LIMITS.maxParties, partyGroup),
-  judicialCentre: maybe(checkPlain(COVER_LIMITS.judicialCentre)), contact: maybe(closed<NonNullable<AuthoritiesCover["contact"]>>({
-    name: checkPlain(COVER_LIMITS.contact), address: contactLines, phone: checkPlain(COVER_LIMITS.contact),
-    fax: checkPlain(COVER_LIMITS.contact), email: checkPlain(COVER_LIMITS.contact) })) });
+  judicialCentre: maybe(checkPlain(COVER_LIMITS.judicialCentre)),
+  contact: maybe(closed<NonNullable<AuthoritiesCover["contact"]>>(Object.fromEntries(CONTACT_FIELDS.map((key) =>
+    [key, key === "address" ? contactLines : checkPlain(COVER_LIMITS.contact)])) as unknown as FieldTable<NonNullable<AuthoritiesCover["contact"]>>)) });
 
 const authorityKind = oneOf(authorityKinds);
 const pinpoint = closed<AuthorityOccurrence["pinpoints"][number]>({

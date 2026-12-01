@@ -12,7 +12,7 @@ import {
 
 /** A draft's sources, gathered as its citations are read: its rows look for PDFs until every source is found, and its
  *  quotation check and Sources' help wait for the gathering to end. `inputs`: what was gathered for (sourcesInputs). */
-export type Gathering = { id: string; inputs: string; phase: "running" | "done" | "failed"; note?: string };
+export type Gathering = { id: string; inputs: string; phase: "running" | "done" | "failed"; note?: string; run?: number };
 const NOT_GATHERING: Gathering = { id: "", inputs: "", phase: "done" };
 
 export type GatherWork = { kind: "idle" } | { kind: "working"; label: string; movingTo?: Step } |
@@ -52,14 +52,16 @@ export function useSourceGathering({
     if (now.kind === "searching") setWork({ ...now, note });
   }, [latestGathering, latestWork, setGathering, setWork]);
 
+  const gatherRun = useRef(0);
   /** The PDFs a draft cites are gathered as soon as its citations are known, not on request. */
   const gatherSources = useEffectEvent(async () => {
     const current = draftRef.current;
     if (!current || current.state.import.kind !== "document") return;
-    let mine: Gathering = { id: current.id, inputs: sourcesInputs(current), phase: "running" };
+    const runId = ++gatherRun.current;
+    const mine: Gathering = { id: current.id, inputs: sourcesInputs(current), phase: "running", run: runId };
     const move = (phase: Gathering["phase"], inputs = mine.inputs) => {
-      if (latestGathering.current === mine)
-        setGathering(mine = { ...mine, inputs, phase, ...(phase !== "running" && { note: "" }) });
+      if (latestGathering.current.run === runId)
+        setGathering({ ...latestGathering.current, inputs, phase, ...(phase !== "running" && { note: "" }) });
     };
     setGathering(mine);
     try {
