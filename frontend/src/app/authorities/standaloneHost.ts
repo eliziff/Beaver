@@ -1,7 +1,7 @@
 import type { PdfProgress } from "@/app/lib/pdfPreparation";
 import { oneAtATime } from "../../../../shared/one-at-a-time.mjs";
 import {
-  applyAuthoritiesInitialSettings, applyGatheredActions, applyPureAuthoritiesAction, createAuthoritiesDraft,
+  applyAuthoritiesInitialSettings, applyGatheredActions, applyPureAuthoritiesAction, createAuthoritiesDraft, same,
 } from "../../../../shared/authorities-draft.mjs";
 import type { PdfRecognizedText } from "@/app/lib/api/documents";
 import { attachedAuthoritySources, attachedSourceByRole, authoritiesInputPlan, authorityExcerpt } from "../../../../shared/authorities-sources.mjs";
@@ -359,14 +359,44 @@ function excerptPages(product: AuthoritiesProduct) {
   return counted;
 }
 
+/** Cached automatic highlight preparations, keyed by draft/authority/role and invalidated by shallow/structural comparison. */
+type CachedPreparation = {
+  sha?: string; marking: string; citation?: string; title?: string | null;
+  exclusions: unknown; occurrences: unknown; result: AnnotationPreparation;
+};
+const preparedAnnotations = new Map<string, CachedPreparation>();
+function annotationSnapshot(product: AuthoritiesProduct, authorityId: string, bindingRole: string) {
+  const authority = product.state.authorities[authorityId];
+  const source = authority ? attachedAuthoritySources(authority.source).find((item) => item.bindingRole === bindingRole) : undefined;
+  return {
+    sha: source?.sourceSha256,
+    marking: product.state.settings.passageMarking,
+    citation: authority?.citation,
+    title: authority?.displayName ?? authority?.name,
+    exclusions: authority?.highlightExclusions ?? null,
+    occurrences: Object.values(product.state.occurrences).filter((occ) => occ.authorityId === authorityId),
+  };
+}
+
 export const standaloneAuthoritiesHost: AuthoritiesHost = {
-  prepareAnnotations: async (product, authorityId, bindingRole, file, signal) =>
-    (await authoritiesOperation("annotations", {
+  prepareAnnotations: async (product, authorityId, bindingRole, file, signal) => {
+    const cacheId = `${product.id}\0${authorityId}\0${bindingRole}`;
+    const next = annotationSnapshot(product, authorityId, bindingRole);
+    const hit = preparedAnnotations.get(cacheId);
+    if (hit && hit.sha === next.sha && hit.marking === next.marking && hit.citation === next.citation &&
+        hit.title === next.title && same(hit.exclusions, next.exclusions) && same(hit.occurrences, next.occurrences)) {
+      keepBounded(preparedAnnotations, cacheId, hit, 64);
+      return hit.result;
+    }
+    const result = (await authoritiesOperation("annotations", {
       draft: supportedDraft(product.state),
       authorityId,
       bindingRole,
       files: [file instanceof Blob ? file : await file()],
-    }, { signal })).data as AnnotationPreparation,
+    }, { signal })).data as AnnotationPreparation;
+    keepBounded(preparedAnnotations, cacheId, { ...next, result }, 64);
+    return result;
+  },
   mode: "standalone",
   recognitionAvailable,
   wordToPdf: () => authoritiesOperation("capabilities").then(result => (result.data as { wordToPdf: boolean }).wordToPdf),

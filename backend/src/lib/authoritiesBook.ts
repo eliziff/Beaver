@@ -89,6 +89,9 @@ export async function authorityPdfReading(input: {
   pdfProfile?: PdfProfileSelection;
   /** The PDF is an instrument (`instrumentReading`). */
   instrument?: boolean;
+  /** Provision locators and instrument for single-pass outline-guided sparse extraction. */
+  targetLocators?: string[];
+  targetInstrument?: string;
   /** The passages a cited-pages scan setting recognizes the pages of. */
   ocrTargets?: PassageTarget[];
   scannedPdfPolicy?: AuthoritiesBuildSettings["scannedPdfPolicy"];
@@ -109,7 +112,9 @@ export async function authorityPdfReading(input: {
   // artifacts, including partial OCR, remain usable without expanding coverage. Read as its page numbers were
   // (AUTHORITY_PDF), so that one parse serves both.
   const retained = input.pdfProfile;
-  const native = await preparePdf({ ...options, ...(retained ? { pdfProfile: retained } : AUTHORITY_PDF) });
+  const native = await preparePdf({ ...options, ...(retained ? { pdfProfile: retained } : AUTHORITY_PDF),
+    ...(input.targetLocators?.length && { targetLocators: input.targetLocators,
+      ...(input.targetInstrument && { targetInstrument: input.targetInstrument }) }) });
   // A retained preparation of another kind of reading (one not read as an instrument) names none of this one's.
   if (retained && retained.profile.profile === native.profile.profile && native.cacheKey !== retained.cacheKey)
     throw new Error("Prepared authority PDF profile changed.");
@@ -170,6 +175,12 @@ function sourceReading(draft: AuthoritiesDraft,
     const brief = plan.briefPdf?.bindingRole === role;
     const filing = brief || !authority && draft.import.kind === "document" &&
       draft.import.fileType === "pdf" && role === draft.import.bindingRole;
+    const ocrTargets = authority ? authorityPassageTargets(draft, authority.id) : [];
+    const statuteLocators = authority?.kind === "legislation"
+      ? [...new Set(ocrTargets.filter((target) => target.locatorKind !== "page" && target.locatorKind !== "paragraph")
+        .map((target) => target.locator))]
+      : [];
+    const targetInstrument = authority?.kind === "legislation" ? (authority.displayName ?? authority.name)?.trim() || undefined : undefined;
     return { authority, brief, filing,
       // The book nests each authority's own headings and sections under its tab; a final PDF
       // without bookmarks of its own is outlined by the brief's headings.
@@ -177,13 +188,14 @@ function sourceReading(draft: AuthoritiesDraft,
       text: { scannedPdfPolicy: filing ? "page-margin" as const : bookScanPolicy(draft),
         instrument: instrumentReading(authority),
         citations: authority ? authorityCitationForms(draft, authority.id) : [],
-        ocrTargets: authority ? authorityPassageTargets(draft, authority.id) : [] } };
+        ocrTargets,
+        ...(statuteLocators.length && { targetLocators: statuteLocators, ...(targetInstrument && { targetInstrument }) }) } };
   };
   /** A role's reading as a build takes it. */
   const readText = async (role: string, input: ReadInput) => {
     input.signal?.throwIfAborted();
     const { filing, brief, text } = request(role);
-    const reading = await readPdf({ ...input, ...text });
+    const reading = await readPdf({ ...text, ...input });
     input.signal?.throwIfAborted();
     if (!filing) return reading ? { reading } : {};
     // A brief's citations are placed by its own text, as the draft reviewed them.
@@ -1558,11 +1570,25 @@ export async function authorityAnnotations(state: AuthoritiesDraft, input: {
   if (!authority || !source) return reject(400, "The authority PDF is not attached");
   const reading = input.recognize ? state
     : { ...state, settings: { ...state.settings, scannedPdfPolicy: "page-margin" as const } };
-  const read = state.settings.passageMarking !== "none" && authorityPassageTargets(state, authority.id).length
-    ? await authoritiesSourceText(reading)(source.bindingRole, { bytes: input.bytes,
-      sourceSha256: source.sourceSha256, ...input.reference, pdfProfile: input.pdfProfile, signal: input.signal }) : {};
-  input.signal?.throwIfAborted();
-  return prepareAuthorityAnnotations(state, authority, source, "reading" in read ? read.reading : undefined, true);
+  const targets = state.settings.passageMarking !== "none" ? authorityPassageTargets(state, authority.id) : [];
+  const caseParaLocators = authority.kind === "case" && input.bytes.byteLength > 100_000 && targets.length &&
+      targets.every((target) => target.locatorKind === "paragraph")
+    ? [...new Set(targets.map((target) => `para:${target.locator}`))]
+    : [];
+  const readSource = authoritiesSourceText(reading);
+  const run = async (extra?: { targetLocators?: string[] }) => {
+    const read = targets.length
+      ? await readSource(source.bindingRole, { bytes: input.bytes,
+        sourceSha256: source.sourceSha256, ...input.reference, pdfProfile: input.pdfProfile,
+        ...extra, signal: input.signal }) : {};
+    input.signal?.throwIfAborted();
+    return prepareAuthorityAnnotations(state, authority, source, "reading" in read ? read.reading : undefined, true);
+  };
+  const result = await run(caseParaLocators.length ? { targetLocators: caseParaLocators } : undefined);
+  if ((caseParaLocators.length || authority.kind === "legislation") && targets.length && !result.annotations.marks.length) {
+    return run({ targetLocators: [] });
+  }
+  return result;
 }
 
 /** A source a build reads, as its host holds it. */

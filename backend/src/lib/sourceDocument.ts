@@ -36,6 +36,9 @@ type OpenOptions = {
   mode?: "text" | "drafting" | "redline";
   /** A PDF read afresh: the pages it recognizes, and the profile it is read with in place of the prepared one. */
   pages?: number[];
+  /** Provision locators and optional instrument for single-pass outline-guided sparse extraction. */
+  targetLocators?: string[];
+  targetInstrument?: string;
   ocrProvider?: LegalPdfOcrProvider | null;
   layout?: boolean | null;
   /** DOC (the structure stage's tier 1) asked for or not (`profileFor`); undefined, the server's own. */
@@ -57,8 +60,12 @@ const keyFor = (selection: PdfProfileSelection | undefined, profile: LegalPdfPro
 /** A Word or PowerPoint binary, which the engine reads as the PDF converted from it. */
 const converted = (fileType: string) => fileType === "doc" || fileType === "ppt";
 
-const pdfRequest = (profile: LegalPdfProfile, pages?: number[], cacheKey?: string) => ({
-  cacheDir: CACHE_DIRECTORY, maxOutputBytes: MAX_OUTPUT_BYTES, ...profile, ...(pages && { pages }), ...(cacheKey && { cacheKey }),
+const pdfRequest = (profile: LegalPdfProfile, pages?: number[], cacheKey?: string,
+  targetLocators?: string[], targetInstrument?: string) => ({
+  cacheDir: CACHE_DIRECTORY, maxOutputBytes: MAX_OUTPUT_BYTES, ...profile,
+  ...(pages && { pages }), ...(cacheKey && { cacheKey }),
+  ...(targetLocators?.length && { targetLocators }),
+  ...(targetInstrument && { targetInstrument }),
 });
 
 const sourceRequest = ({ documentId, versionId, sourceSha256 }: Pick<Source, "documentId" | "versionId" | "sourceSha256">,
@@ -145,6 +152,9 @@ type PdfPrepareInput = {
   bytes: Uint8Array;
   sourceSha256?: string;
   pages?: number[];
+  /** Provision locators and optional instrument for single-pass outline-guided sparse extraction. */
+  targetLocators?: string[];
+  targetInstrument?: string;
   ocrProvider?: LegalPdfOcrProvider | null;
   layout?: boolean | null;
   doc?: boolean | null;
@@ -162,11 +172,14 @@ export async function preparePdf(input: PdfPrepareInput) {
   input.signal?.throwIfAborted();
   const profile = asRead(input.pdfProfile?.profile ?? profileFor(input.ocrProvider, input.layout, input.doc), input.instrument);
   const pages = input.pages?.length ? input.pages : undefined;
+  const cacheKey = !pages ? keyFor(input.pdfProfile, profile) : undefined;
+  const targetLocators = !cacheKey && input.targetLocators?.length ? input.targetLocators : undefined;
+  const targetInstrument = targetLocators && input.targetInstrument ? input.targetInstrument : undefined;
   await input.progress?.({ phase: "extracting", pages: pages ?? [] });
   const source = { ...input, sourceSha256: input.sourceSha256 ?? sha256(input.bytes), readBytes: () => input.bytes };
   // A prepared reading no longer kept is made again, as it was first made.
   const document = await read(source, sourceRequest(source, "pdf", "text",
-    pdfRequest(profile, pages, !pages ? keyFor(input.pdfProfile, profile) : undefined)), { recognize: !!profile.ocr, signal: input.signal,
+    pdfRequest(profile, pages, cacheKey, targetLocators, targetInstrument)), { recognize: !!profile.ocr, signal: input.signal,
     progress: input.progress && ((recognized, total) => void input.progress?.({ phase: "recognizing", recognized, total })) });
   return { ...structureNative().pdfDocumentSummary(document!), profile, document: document! };
 }
