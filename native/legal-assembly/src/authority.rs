@@ -141,11 +141,12 @@ fn mark_id(kind: &str, label: &str, excerpt: &str, fragments: &[AnnotationFragme
 /// each column it runs in, or its quotations highlighted; and a page's margin marked where a cited passage on it is
 /// not found itself. A bare reference another mark of its kind covers gets none of its own. Also the passages only
 /// a page's margin marks.
-fn first_marks(geometry: &[&PlacedPassage], sizes: &[(f64, f64)], request: &SourceRequest, require_printed: bool, cited_pages: &BTreeSet<usize>) -> (Vec<AnnotationMark>, Vec<String>) {
+fn first_marks(geometry: &[&PlacedPassage], sizes: &[(f64, f64)], request: &SourceRequest, require_printed: bool) -> (Vec<AnnotationMark>, Vec<String>) {
     let style = request.style.as_str();
     let marginal = matches!(style, "margin" | "sidelined");
     let mut marks: Vec<AnnotationMark> = Vec::new();
-    let mut unlocated = Vec::new();
+    let mut page_marked_labels: BTreeSet<String> = BTreeSet::new();
+    let mut page_fallbacks: BTreeMap<u32, (Vec<String>, bool)> = BTreeMap::new();
     let add = |marks: &mut Vec<AnnotationMark>, kind: &str, label: String, excerpt: &str, fragments: Vec<AnnotationFragment>| {
         let fragments = fragments.into_iter().map(|f| AnnotationFragment { rects: f.rects.into_iter().filter(valid).collect(), ..f })
             .filter(|f| !f.rects.is_empty()).collect::<Vec<_>>();
@@ -174,7 +175,21 @@ fn first_marks(geometry: &[&PlacedPassage], sizes: &[(f64, f64)], request: &Sour
                         (!rects.is_empty()).then_some(AnnotationFragment { page_number: page.page_number, rects })
                     }).collect::<Vec<_>>()
             } else { Vec::new() };
-            if fragments.is_empty() && target.locator_kind != "page" { unlocated.push(label.clone()); }
+            if fragments.is_empty() {
+                if target.locator_kind == "page" {
+                    let unread_page = matches!(target.status, PdfLookupStatus::Unavailable) && printed(target, require_printed);
+                    if found(target, require_printed) || unread_page {
+                        for page in &target.pages {
+                            page_fallbacks.entry(page.page_number).or_insert_with(|| (Vec::new(), false)).1 = true;
+                        }
+                    }
+                } else if found(target, require_printed) {
+                    for page in &target.pages {
+                        let entry = page_fallbacks.entry(page.page_number).or_insert_with(|| (Vec::new(), false));
+                        if !entry.0.contains(&label) { entry.0.push(label.clone()); }
+                    }
+                }
+            }
             if style == "paragraph" { add(&mut marks, "highlight", label.clone(), &excerpt, fragments.clone()); }
             if marginal {
                 // One line down the margin of each column the passage runs in: a line's bar joins the bar above it
@@ -208,24 +223,23 @@ fn first_marks(geometry: &[&PlacedPassage], sizes: &[(f64, f64)], request: &Sour
             }
         }
     }
-    // A cited page, and a passage found on a page, anchor the page's margin; so does a passage whose own extent could
-    // not be located: its page carries the mark.
-    if (marginal || !unlocated.is_empty()) && !(!geometry.is_empty() && targets.is_empty()) {
-        for (index, &(width, height)) in sizes.iter().enumerate() {
-            let number = index as u32 + 1;
-            let has_mark = marks.iter().any(|mark| mark.kind == "margin" && mark.fragments.iter().any(|f| f.page_number == number));
-            let has_target = marginal && targets.iter().any(|target| found(target, require_printed)
-                && target.pages.iter().any(|page| page.page_number == number));
-            if !has_mark && (cited_pages.contains(&index) || has_target) {
-                add(&mut marks, "margin", "Cited page".into(), "", vec![AnnotationFragment { page_number: number,
-                    rects: vec![[6.75 / width, 18.0 / height, 9.25 / width, 1.0 - 18.0 / height]] }]);
-            }
-        }
+    // Margin fallback only marks a page with no existing mark for that passage: either an explicit page citation
+    // ("Cited page") or a located passage whose line rects were empty (labeled with its own citation).
+    for (number, (labels, _explicit_page)) in page_fallbacks {
+        let Some((width, height)) = size(number) else { continue };
+        let has_mark = marks.iter().any(|mark| (!marginal || mark.kind == "margin")
+            && mark.fragments.iter().any(|f| f.page_number == number));
+        if has_mark { continue; }
+        let label = if labels.is_empty() {
+            "Cited page".to_owned()
+        } else {
+            for item in &labels { page_marked_labels.insert(item.clone()); }
+            labels.join(", ")
+        };
+        add(&mut marks, "margin", label, "", vec![AnnotationFragment { page_number: number,
+            rects: vec![[6.75 / width, 18.0 / height, 9.25 / width, 1.0 - 18.0 / height]] }]);
     }
-    let page_marked = if marks.iter().any(|mark| mark.label == "Cited page") {
-        let mut seen = BTreeSet::new();
-        unlocated.into_iter().filter(|label| seen.insert(label.clone())).collect()
-    } else { Vec::new() };
+    let page_marked = page_marked_labels.into_iter().collect();
     let inside = |a: &Rect, b: &Rect| a[0] >= b[0] - 1e-3 && a[1] >= b[1] - 1e-3 && a[2] <= b[2] + 1e-3 && a[3] <= b[3] + 1e-3;
     let covers = |outer: &AnnotationMark, inner: &AnnotationMark| !std::ptr::eq(outer, inner) && outer.kind == inner.kind
         && inner.fragments.iter().all(|f| f.rects.iter().all(|rect| outer.fragments.iter().any(|o| o.page_number == f.page_number && o.rects.iter().any(|b| inside(rect, b)))));
@@ -282,13 +296,10 @@ pub fn authority_reading(
         for target in around.iter().filter(|target| matches!(target.status, PdfLookupStatus::Found)) {
             context.extend(target.pages.iter().map(|page| offset + page.page_number as usize - 1));
         }
-        let mut cited_pages = BTreeMap::new();
-        located_pages(&own, count, 0, part.require_printed, &mut cited_pages);
         located_pages(&own, page_count, offset, request.require_printed, &mut placed);
-        let cited_pages = cited_pages.into_values().flatten().collect::<BTreeSet<_>>();
         let (marks, page_marked) = match part.saved {
             Some(saved) => (saved.to_vec(), Vec::new()),
-            None => first_marks(&own, &sizes, request, part.require_printed, &cited_pages),
+            None => first_marks(&own, &sizes, request, part.require_printed),
         };
         marked.extend(marks.iter().flat_map(|mark| mark.fragments.iter().map(|f| offset + f.page_number as usize - 1)));
         // One bookmark for each cited passage found, where it begins.
@@ -348,4 +359,31 @@ pub fn authority_reading(
     let (placed, missing, whole_unless_rebuilt) = statute;
     Ok(AuthorityReading { parts: readings, pages, placed, missing, whole_unless_rebuilt, bookmarks, header,
         ocr_text_by_page: ocr.iter().any(|text| !text.is_empty()).then_some(ocr) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use legalpdf::PassagePage;
+
+    fn page(number: u32, rects: Vec<Rect>) -> PassagePage {
+        PassagePage { page_number: number, width: 612.0, height: 792.0, text: "Section text".into(), source: "native",
+            passage_rects: rects, lines: Vec::new() }
+    }
+
+    #[test]
+    fn unrelated_unlocated_target_does_not_stamp_cited_page_on_highlighted_pages() {
+        let p8 = PlacedPassage { id: "1".into(), locator_kind: "section".into(), locator: "8".into(), status: PdfLookupStatus::Found,
+            printed: None, pages: vec![page(36, vec![[0.1, 0.2, 0.5, 0.25]])], quotes: Vec::new() };
+        let missing = PlacedPassage { id: "2".into(), locator_kind: "paragraph".into(), locator: "167-168".into(), status: PdfLookupStatus::NotFound,
+            printed: None, pages: Vec::new(), quotes: Vec::new() };
+        let req = SourceRequest { targets: Vec::new(), citations: Vec::new(), style: "paragraph".into(), require_printed: false,
+            exclusions: Vec::new(), excerpt: None, ocr: false, extra_pages: 0 };
+        let sizes = vec![(612.0, 792.0); 40];
+        let (marks, page_marked) = first_marks(&[&p8, &missing], &sizes, &req, false);
+        assert!(page_marked.is_empty());
+        assert_eq!(marks.len(), 1);
+        assert_eq!(marks[0].label, "s 8");
+        assert!(marks.iter().all(|m| m.label != "Cited page"));
+    }
 }
